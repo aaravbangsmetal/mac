@@ -1,7 +1,9 @@
 import SwiftUI
 
-/// Browser Bridge setup: validates the extension ID and installs or removes
-/// the native messaging host manifests in the folders the browser already has.
+/// Browser Bridge setup and configured MCP servers. The bridge section
+/// validates the extension ID and installs or removes native messaging host
+/// manifests. The MCP section lists servers from mcp.json and loads tools on
+/// request; every tool call still asks for approval.
 @MainActor
 struct ConnectionsSettingsPane: View {
     @State private var extensionID = ""
@@ -9,6 +11,11 @@ struct ConnectionsSettingsPane: View {
     @State private var isBusy = false
     @State private var noticeKey: L10nKey?
     @State private var noticeIsError = false
+    @State private var mcpServers: [MCPServerSummary] = []
+    @State private var mcpConfigError = false
+    @State private var mcpTools: [String: [MCPTool]] = [:]
+    @State private var mcpToolErrors: [String: L10nKey] = [:]
+    @State private var mcpLoadingServer: String?
 
     var body: some View {
         @Bindable var l10n = L10n.shared
@@ -69,12 +76,190 @@ struct ConnectionsSettingsPane: View {
             } header: {
                 Text(l10n.t(.connectionsUnpackedSection))
             }
+
+            mcpSection(l10n)
         }
         .formStyle(.grouped)
         .scrollContentBackground(.hidden)
         .contentMargins(.top, 8, for: .scrollContent)
         .task {
             refreshManifests()
+            reloadMCP()
+        }
+    }
+
+    // MARK: - MCP
+
+    @ViewBuilder
+    private func mcpSection(_ l10n: L10n) -> some View {
+        let registry = MCPStatusRegistry.shared
+        Section {
+            if mcpConfigError {
+                Text(l10n.t(.connectionsMCPConfigError))
+                    .font(.caption)
+                    .foregroundStyle(DesignTokens.Palette.danger)
+                    .fixedSize(horizontal: false, vertical: true)
+            } else if mcpServers.isEmpty {
+                Text(l10n.t(.connectionsMCPEmpty))
+                    .font(.callout)
+                    .foregroundStyle(DesignTokens.Palette.secondaryLabel)
+                    .fixedSize(horizontal: false, vertical: true)
+            } else {
+                ForEach(mcpServers, id: \.name) { server in
+                    mcpServerRow(l10n, server: server, status: registry.status(for: server.name))
+                }
+            }
+        } header: {
+            Text(l10n.t(.connectionsMCPSection))
+        } footer: {
+            VStack(alignment: .leading, spacing: DesignTokens.Spacing.xs) {
+                Text(l10n.t(.connectionsMCPDescription))
+                Text(l10n.t(.connectionsMCPApprovalNote))
+            }
+            .font(.caption)
+            .foregroundStyle(DesignTokens.Palette.secondaryLabel)
+            .fixedSize(horizontal: false, vertical: true)
+        }
+    }
+
+    @ViewBuilder
+    private func mcpServerRow(_ l10n: L10n, server: MCPServerSummary, status: MCPServerRecordStatus) -> some View {
+        VStack(alignment: .leading, spacing: DesignTokens.Spacing.xs) {
+            HStack(spacing: DesignTokens.Spacing.sm) {
+                Text(server.name)
+                    .font(.body.weight(.medium))
+                if server.disabled {
+                    Text(l10n.t(.connectionsMCPDisabled))
+                        .font(.caption)
+                        .foregroundStyle(DesignTokens.Palette.warning)
+                }
+                Spacer()
+                Text(l10n.t(.connectionsMCPTimeoutMs, server.timeoutMs))
+                    .font(.caption.monospacedDigit())
+                    .foregroundStyle(DesignTokens.Palette.secondaryLabel)
+            }
+            Text(server.commandName)
+                .font(.caption.monospaced())
+                .foregroundStyle(DesignTokens.Palette.secondaryLabel)
+            if !server.environmentKeys.isEmpty {
+                Text(l10n.t(.connectionsMCPEnvKeys, server.environmentKeys.joined(separator: ", ")))
+                    .font(.caption)
+                    .foregroundStyle(DesignTokens.Palette.secondaryLabel)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            HStack(spacing: 6) {
+                Circle()
+                    .fill(statusColor(status.lastCall))
+                    .frame(width: 8, height: 8)
+                Text(l10n.t(statusKey(status.lastCall)))
+                    .font(.caption)
+                    .foregroundStyle(DesignTokens.Palette.secondaryLabel)
+            }
+            .accessibilityElement(children: .combine)
+
+            HStack(spacing: DesignTokens.Spacing.sm) {
+                Button(l10n.t(.connectionsMCPLoadTools)) {
+                    loadTools(server)
+                }
+                .controlSize(.small)
+                .disabled(server.disabled || mcpLoadingServer == server.name)
+                if mcpLoadingServer == server.name {
+                    ProgressView()
+                        .controlSize(.small)
+                }
+                Spacer()
+            }
+            if let tools = mcpTools[server.name] {
+                if tools.isEmpty {
+                    Text(l10n.t(.connectionsMCPNoTools))
+                        .font(.caption)
+                        .foregroundStyle(DesignTokens.Palette.secondaryLabel)
+                } else {
+                    VStack(alignment: .leading, spacing: DesignTokens.Spacing.xs) {
+                        ForEach(tools, id: \.name) { tool in
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(tool.name)
+                                    .font(.caption.weight(.semibold))
+                                let description = MCPDiscovery.clean(tool.description, limit: MCPDiscovery.maxDescriptionLength)
+                                if !description.isEmpty {
+                                    Text(description)
+                                        .font(.caption)
+                                        .foregroundStyle(DesignTokens.Palette.secondaryLabel)
+                                        .fixedSize(horizontal: false, vertical: true)
+                                }
+                            }
+                        }
+                    }
+                    .padding(.leading, DesignTokens.Spacing.sm)
+                }
+            }
+            if let errorKey = mcpToolErrors[server.name] {
+                Text(l10n.t(errorKey))
+                    .font(.caption)
+                    .foregroundStyle(DesignTokens.Palette.danger)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+        .padding(.vertical, 2)
+    }
+
+    private func statusKey(_ outcome: MCPLastCall) -> L10nKey {
+        switch outcome {
+        case .never: .connectionsMCPStatusNever
+        case .ok: .connectionsMCPStatusOK
+        case .failed: .connectionsMCPStatusFailed
+        case .timeout: .connectionsMCPStatusTimeout
+        case .cancelled: .connectionsMCPStatusCancelled
+        }
+    }
+
+    private func statusColor(_ outcome: MCPLastCall) -> Color {
+        switch outcome {
+        case .never: DesignTokens.Palette.tertiaryLabel
+        case .ok: DesignTokens.Palette.success
+        case .timeout: DesignTokens.Palette.warning
+        case .failed, .cancelled: DesignTokens.Palette.danger
+        }
+    }
+
+    private func reloadMCP() {
+        do {
+            let configuration = try MCPConfiguration.load()
+            mcpConfigError = false
+            mcpServers = MCPDiscovery.summaries(
+                configuration: configuration,
+                statuses: MCPStatusRegistry.shared.all()
+            )
+        } catch {
+            mcpConfigError = true
+            mcpServers = []
+        }
+    }
+
+    private func loadTools(_ server: MCPServerSummary) {
+        guard mcpLoadingServer == nil else { return }
+        mcpLoadingServer = server.name
+        mcpToolErrors[server.name] = nil
+        Task { @MainActor in
+            do {
+                let configuration = try MCPConfiguration.load()
+                guard let config = configuration.server(named: server.name) else {
+                    mcpToolErrors[server.name] = .connectionsMCPToolsFailed
+                    mcpLoadingServer = nil
+                    return
+                }
+                let tools = try await MCPDiscovery.listTools(server: config)
+                mcpTools[server.name] = tools
+            } catch is MCPConfigurationError {
+                mcpToolErrors[server.name] = .connectionsMCPConfigError
+            } catch let error as MCPError {
+                mcpToolErrors[server.name] = error == .timeout
+                    ? .connectionsMCPToolsTimeout
+                    : .connectionsMCPToolsFailed
+            } catch {
+                mcpToolErrors[server.name] = .connectionsMCPToolsFailed
+            }
+            mcpLoadingServer = nil
         }
     }
 

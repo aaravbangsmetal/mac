@@ -20,6 +20,16 @@ enum MemoryChecks {
         check("memory.mcp.child-environment") { try await mcpChildEnvironment() }
         check("memory.mcp.start-cancellation") { try await mcpStartCancellation() }
         check("memory.mcp.closed-stdin") { try await mcpClosedStdin() }
+        check("memory.skillparameters.placeholders-and-preview") { try await skillParameterChecks() }
+        check("memory.skillsget.detail-without-execution") { try await skillsGetChecks() }
+        check("memory.skillrun.notice-mapping-and-message") { try await skillRunNoticeChecks() }
+        check("memory.notes.expiry-search-isolation") { try await notesExpirySearchIsolationChecks() }
+        check("memory.notes.get-payload-and-scoping") { try await notesGetPayloadChecks() }
+        check("memory.checkpoints.consent-roundtrip-redaction") { try await checkpointStoreChecks() }
+        check("memory.checkpoints.tool-payloads") { try await checkpointToolChecks() }
+        check("memory.mcp.config-timeout-disabled") { try await mcpConfigurationExtensionChecks() }
+        check("memory.mcp.argument-validation") { try await mcpArgumentValidationChecks() }
+        check("memory.mcp.discovery-summaries") { try await mcpDiscoverySummaryChecks() }
     }
 
     // MARK: - Temporary directories
@@ -1032,5 +1042,695 @@ enum MemoryChecks {
             MCPTool(name: "a", description: "", inputSchema: [:]) != MCPTool(name: "b", description: "", inputSchema: [:]),
             "MCPTool name difference"
         )
+    }
+
+    // MARK: - Skills parameters and replay helpers
+
+    @MainActor
+    private static func skillParameterChecks() async throws {
+        let skill = Skill(name: "Order", summary: "", steps: [
+            SkillStep(op: "app_open", label: "Open", arguments: ["name": "{{app_1}}"]),
+            SkillStep(op: "window_focus", label: "Focus", arguments: [
+                "title": "{{window_2}}", "app": "{{app_1}}",
+            ]),
+            SkillStep(
+                op: "ui_type",
+                label: "Type",
+                arguments: ["text": "Hi {{ name }}, meet {{name}} and {{missing}}"],
+                expect: "text is typed"
+            ),
+        ])
+
+        try expectEqual(
+            SkillParameters.placeholders(in: skill),
+            ["app_1", "window_2", "name", "missing"],
+            "placeholders in first-appearance order with stable argument order"
+        )
+        try expect(SkillParameters.keys(in: "no placeholders").isEmpty, "plain text has no placeholders")
+        try expect(SkillParameters.keys(in: "{{}} {{   }}").isEmpty, "blank placeholders ignored")
+        try expect(SkillParameters.keys(in: "{{unclosed").isEmpty, "unclosed placeholder ignored")
+        try expectEqual(SkillParameters.keys(in: "{{a}} {{a}} {{ b }}"), ["a", "b"], "duplicate keys once, trimmed")
+
+        let partial: [String: String] = ["app_1": "Notes", "window_2": "   ", "name": "Ada"]
+        try expectEqual(
+            SkillParameters.missing(in: skill, values: partial),
+            ["window_2", "missing"],
+            "blank and absent parameters are missing"
+        )
+        try expect(!SkillParameters.isComplete(skill: skill, values: partial), "incomplete with missing parameter")
+        let full = partial.merging(["window_2": "Draft", "missing": "you"]) { _, new in new }
+        try expect(SkillParameters.isComplete(skill: skill, values: full), "complete when every parameter has a value")
+        try expectEqual(
+            SkillParameters.trimmed(["a": "  x ", "b": "   ", "c": "y"]),
+            ["a": "x", "c": "y"],
+            "trimmed values drop blanks"
+        )
+
+        let rawPreview = SkillParameters.preview(skill: skill)
+        try expectEqual(rawPreview.count, 3, "one preview row per step")
+        try expectEqual(rawPreview.map(\.number), [1, 2, 3], "one-based step numbers")
+        try expectEqual(rawPreview[1].arguments.map(\.key), ["app", "title"], "sorted argument keys")
+        try expectEqual(rawPreview[1].arguments[1].value, "{{window_2}}", "template shown without parameters")
+        try expectEqual(rawPreview[2].expect, "text is typed", "expectation shown in preview")
+
+        let filledPreview = SkillParameters.preview(skill: skill, parameters: ["name": "Ada"])
+        try expectEqual(filledPreview[2].arguments[0].value, "Hi Ada, meet Ada and {{missing}}", "preview substitutes supplied parameters only")
+
+        // Existing runner refusal still holds before any action for absent parameters.
+        var calls = 0
+        let runner = SkillRunner(store: SkillStore(directory: FileManager.default.temporaryDirectory.appendingPathComponent("unused-\(UUID().uuidString)")))
+        let result = await runner.run(skill: skill, parameters: ["app_1": "Notes"], execute: { _, _ in
+            calls += 1
+            return ToolResult(ok: true)
+        })
+        try expect(!result.completed && calls == 0, "missing parameters run zero actions")
+        try expect(result.message.contains("invalidParameters"), "runner reports missing parameters")
+    }
+
+    @MainActor
+    private static func skillsGetChecks() async throws {
+        let saved = Skill(name: "Open Notes", summary: "Opens Notes", steps: [
+            SkillStep(op: "app_open", label: "Open", arguments: ["name": "{{app_1}}"]),
+            SkillStep(op: "ui_keys", label: "New note", arguments: ["keys": "cmd+n"], expect: "a new note is visible"),
+        ])
+        let detail = SkillsTools.detailPayload(saved)
+        try expectEqual(detail["found"] as? Bool, true, "detail is found")
+        try expectEqual(detail["name"] as? String, "Open Notes", "detail name")
+        try expectEqual(detail["summary"] as? String, "Opens Notes", "detail summary")
+        try expectEqual(detail["parameters"] as? [String], ["app_1"], "detail lists placeholders")
+        let steps = try require(detail["steps"] as? [[String: Any]], "detail steps")
+        try expectEqual(steps.count, 2, "detail step count")
+        try expectEqual(steps[1]["expect"] as? String, "a new note is visible", "detail keeps expectation")
+        try expect((detail["text"] as? String ?? "").contains("Open Notes"), "detail text names the skill")
+
+        let missing = SkillsTools.notFoundPayload(name: "Nope")
+        try expectEqual(missing["found"] as? Bool, false, "missing skill payload")
+        try expectEqual((missing["steps"] as? [[String: Any]])?.count, 0, "missing skill has no steps")
+        try expectEqual((missing["parameters"] as? [String])?.count, 0, "missing skill has no parameters")
+
+        let registry = ToolRegistry()
+        let unknown = await registry.execute(name: "skills_get", arguments: ["name": "Missing \(UUID().uuidString)"])
+        try expect(unknown.ok, "skills_get returns found:false for unknown names")
+        try expectEqual(unknown.output["found"] as? Bool, false, "unknown skill not found")
+        let bad = await registry.execute(name: "skills_get", arguments: [:])
+        try expect(!bad.ok, "skills_get requires a name")
+        try expectEqual(bad.error, ToolErrorCode.badArguments, "skills_get bad arguments code")
+    }
+
+    @MainActor
+    private static func skillRunNoticeChecks() async throws {
+        let message = SkillRunState.invocationMessage(
+            name: "Routine",
+            parameters: ["a": " 1 ", "blank": "   "]
+        )
+        try expectEqual(message["type"] as? String, "skill.invoke", "invocation type")
+        try expectEqual(message["name"] as? String, "Routine", "invocation name")
+        let parameters = try require(message["parameters"] as? [String: String], "invocation parameters")
+        try expectEqual(parameters, ["a": "1"], "blanks omitted and values trimmed")
+
+        let mapping: [(String, L10nKey)] = [
+            ("skill_blocked", .skillsNoticeBlocked),
+            ("skill_declined", .skillsNoticeDeclined),
+            ("skill_failed", .skillsNoticeFailed),
+            ("skill_done", .skillsNoticeCompleted),
+            ("skill_cancelled", .skillsNoticeCancelled),
+            ("cancelled", .skillsNoticeCancelled),
+        ]
+        for (code, key) in mapping {
+            try expectEqual(SkillRunState.explanationKey(for: code), key, "explanation key for \(code)")
+        }
+        try expect(SkillRunState.explanationKey(for: "timeout") == nil, "non-skill codes have no skill explanation")
+        try expect(SkillRunState.isSkillNotice(code: "skill_blocked"), "skill notice recognized")
+        try expect(SkillRunState.isSkillNotice(code: "skill_step_failed"), "skill-prefixed notice recognized")
+        try expect(!SkillRunState.isSkillNotice(code: "provider_error"), "provider notice is not a skill notice")
+        try expectEqual(SkillRunState.fallbackNoticeCode(forTurnStatus: "ok"), "skill_done", "ok fallback")
+        try expectEqual(SkillRunState.fallbackNoticeCode(forTurnStatus: "cancelled"), "skill_cancelled", "cancel fallback")
+        try expectEqual(SkillRunState.fallbackNoticeCode(forTurnStatus: "failed"), "skill_failed", "failure fallback")
+
+        let prompt = AppCoordinator.resumePrompt(TaskCheckpoint(
+            goal: "Finish the report",
+            completedSteps: ["ui_scroll"],
+            remainingSteps: ["ui_type"],
+            targetApp: "Notes",
+            consent: true
+        ))
+        try expect(prompt.contains("Finish the report"), "resume prompt names the goal")
+        try expect(prompt.contains("ui_scroll") && prompt.contains("ui_type"), "resume prompt carries structural steps")
+        try expect(prompt.contains("Read the current screen first"), "resume prompt requires reading the screen first")
+    }
+
+    // MARK: - Notes context
+
+    @MainActor
+    private static func notesExpirySearchIsolationChecks() async throws {
+        try await withTempDirectory { dir in
+            var now = Date(timeIntervalSince1970: 1_800_000_000)
+            let store = NotesStore(directory: dir.appendingPathComponent("notes", isDirectory: true), clock: { now })
+            try expectEqual(store.expiryDays, 30, "default note expiry is 30 days")
+            try expect(store.retrievalEnabled, "app note retrieval defaults on")
+
+            try store.setNote(app: "Notes", note: "Draft reply is open")
+            try store.setNote(app: "Safari", note: "Checkout tab for the order")
+            try expectEqual(store.note(for: "notes"), "Draft reply is open", "per-app lookup")
+            try expectEqual(store.retrievableNote(for: "Notes")?.note, "Draft reply is open", "retrievable notes returns the app's note")
+            try expect(store.retrievableNote(for: "Safari")?.note != "Draft reply is open", "notes stay isolated per app")
+            try expect(store.retrievableNote(for: "Mail") == nil, "unrelated app has no note")
+
+            try expectEqual(store.search("draft").map(\.app), ["Notes"], "search finds note text")
+            try expectEqual(store.search("safari").map(\.app), ["Safari"], "search matches the app name")
+            try expectEqual(store.search("checkout order").map(\.app), ["Safari"], "search requires every token")
+            try expect(store.search("draft checkout").isEmpty, "mixed tokens match nothing")
+            try expectEqual(store.search("   ").count, 2, "blank search returns all live notes")
+
+            let notesFile = dir.appendingPathComponent("notes/notes.json")
+            let decoder = JSONDecoder()
+            decoder.dateDecodingStrategy = .iso8601
+            let stored = try decoder.decode([WorkingNote].self, from: Data(contentsOf: notesFile))
+            try expect(stored.allSatisfy { $0.expiresAt != nil }, "saved notes carry an expiry")
+            try expectEqual(store.note(for: "Notes"), "Draft reply is open", "note live inside the expiry window")
+
+            store.setRetrievalEnabled(false)
+            try expect(store.retrievableNote(for: "Notes") == nil, "retrieval toggle hides notes from the model")
+            try expectEqual(store.note(for: "Notes"), "Draft reply is open", "notes remain editable when retrieval is off")
+            store.setRetrievalEnabled(true)
+
+            // Explicit expiry.
+            try store.setNote(app: "Temp", note: "Short lived", expiresAt: now.addingTimeInterval(60))
+            try expectEqual(store.note(for: "Temp"), "Short lived", "explicit expiry still live")
+            now = now.addingTimeInterval(61)
+            try expect(store.note(for: "Temp") == nil, "explicit expiry prunes on load")
+
+            // Default expiry prunes on load and writes back.
+            now = now.addingTimeInterval(31 * 86_400)
+            try expect(store.note(for: "Notes") == nil, "notes expire after the configured window")
+            let afterExpiry = try decoder.decode([WorkingNote].self, from: Data(contentsOf: notesFile))
+            try expect(afterExpiry.isEmpty, "expired notes removed from disk on load")
+
+            // Change expiry and check stricter/looser windows.
+            let changeDir = dir.appendingPathComponent("change", isDirectory: true)
+            now = Date(timeIntervalSince1970: 1_900_000_000)
+            let changeStore = NotesStore(directory: changeDir, clock: { now })
+            try changeStore.setExpiryDays(1)
+            try expectEqual(changeStore.expiryDays, 1, "expiry setting persisted")
+            try changeStore.setNote(app: "Mail", note: "Follow up")
+            now = now.addingTimeInterval(2 * 86_400)
+            try expect(changeStore.note(for: "Mail") == nil, "shorter window expires the note")
+            try changeStore.setExpiryDays(30)
+            try expect(changeStore.note(for: "Mail") == nil, "loosening expiry never resurrects an expired note")
+
+            let strictStore = NotesStore(directory: dir.appendingPathComponent("strict", isDirectory: true), clock: { now })
+            try strictStore.setNote(app: "Mail", note: "Two days old")
+            now = now.addingTimeInterval(2 * 86_400)
+            try strictStore.setExpiryDays(1)
+            try expect(strictStore.note(for: "Mail") == nil, "tightening expiry prunes existing notes")
+
+            let purgeStore = NotesStore(directory: dir.appendingPathComponent("purge", isDirectory: true), clock: { now })
+            try purgeStore.setExpiryDays(1)
+            try purgeStore.setNote(app: "Mail", note: "Purge me")
+            now = now.addingTimeInterval(2 * 86_400)
+            try expectEqual(purgeStore.purgeExpired(), 1, "purgeExpired reports removed notes")
+            try expect(purgeStore.note(for: "Mail") == nil, "purgeExpired removes the note")
+
+            // Legacy notes without expiresAt adopt the current window.
+            let legacyDir = dir.appendingPathComponent("legacy", isDirectory: true)
+            try FileManager.default.createDirectory(at: legacyDir, withIntermediateDirectories: true)
+            struct LegacyNote: Codable { var app: String; var note: String; var updatedAt: Date }
+            let encoder = JSONEncoder()
+            encoder.dateEncodingStrategy = .iso8601
+            let legacyDate = Date(timeIntervalSince1970: 1_700_000_000)
+            let legacyData = try encoder.encode([LegacyNote(app: "Old", note: "Legacy note", updatedAt: legacyDate)])
+            try legacyData.write(to: legacyDir.appendingPathComponent(NotesStore.fileName))
+            let legacyStore = NotesStore(directory: legacyDir, clock: { legacyDate.addingTimeInterval(31 * 86_400) })
+            try expect(legacyStore.all().isEmpty, "legacy notes older than the window are pruned")
+        }
+    }
+
+    @MainActor
+    private static func notesGetPayloadChecks() async throws {
+        try expectEqual(NotesTools.deliveryApp(requested: nil, frontmost: "Notes"), "Notes", "frontmost app used by default")
+        try expectEqual(NotesTools.deliveryApp(requested: "notes", frontmost: "Notes"), "notes", "matching requested app allowed")
+        try expect(NotesTools.deliveryApp(requested: "Safari", frontmost: "Notes") == nil, "other app refused")
+        try expect(NotesTools.deliveryApp(requested: "Notes", frontmost: nil) == "Notes", "requested app used when no frontmost is known")
+        try expect(NotesTools.deliveryApp(requested: nil, frontmost: "   ") == nil, "no app available")
+        try expect(NotesTools.deliveryApp(requested: "   ", frontmost: "Notes") == "Notes", "blank requested falls back to frontmost")
+
+        let updated = Date(timeIntervalSince1970: 1_800_000_000)
+        let long = WorkingNote(app: "Notes", note: String(repeating: "a", count: 800), updatedAt: updated, expiresAt: updated.addingTimeInterval(3600))
+        let found = NotesTools.payload(app: "notes", note: long, retrievalEnabled: true)
+        try expectEqual(found["found"] as? Bool, true, "note found")
+        try expectEqual(found["app"] as? String, "Notes", "note app")
+        try expectEqual((found["note"] as? String)?.count, NotesStore.maxNoteLength, "note capped to 500 characters")
+        let text = try require(found["text"] as? String, "note text")
+        try expect(text.contains("untrusted"), "note framed as untrusted")
+        try expect(text.count <= NotesTools.outputLimit, "note text capped")
+        try expect(found["updated_at"] is String, "updated timestamp present")
+        try expect(found["expires_at"] is String, "expiry timestamp present")
+
+        let mismatch = NotesTools.payload(app: "Safari", note: long, retrievalEnabled: true)
+        try expectEqual(mismatch["found"] as? Bool, false, "note for another app is refused")
+        let disabled = NotesTools.payload(app: "Notes", note: long, retrievalEnabled: false)
+        try expectEqual(disabled["found"] as? Bool, false, "disabled retrieval hides notes")
+        try expect((disabled["text"] as? String ?? "").contains("turned off"), "disabled note explains the toggle")
+        let absent = NotesTools.payload(app: "Notes", note: nil, retrievalEnabled: true)
+        try expectEqual(absent["found"] as? Bool, false, "absent note is not found")
+    }
+
+    // MARK: - Task checkpoints
+
+    @MainActor
+    private static func checkpointStoreChecks() async throws {
+        try await withTempDirectory { dir in
+            let checkpointsDir = dir.appendingPathComponent("checkpoints", isDirectory: true)
+            var now = Date(timeIntervalSince1970: 1_800_000_500)
+            let store = TaskCheckpointStore(directory: checkpointsDir, clock: { now })
+            try expect(!store.isEnabled, "task checkpoints default off")
+            do {
+                _ = try store.save(goal: "Blocked", consent: true)
+                throw CheckFailure("disabled store should refuse saves")
+            } catch let error as TaskCheckpointError {
+                try expectEqual(error, .disabled, "disabled store error")
+            }
+            store.setEnabled(true)
+            do {
+                _ = try store.save(goal: "No consent", consent: false)
+                throw CheckFailure("missing consent should refuse saves")
+            } catch let error as TaskCheckpointError {
+                try expectEqual(error, .consentRequired, "consent required error")
+            }
+            do {
+                _ = try store.save(goal: "   ", consent: true)
+                throw CheckFailure("blank goal should be refused")
+            } catch let error as TaskCheckpointError {
+                try expectEqual(error, .invalidGoal, "invalid goal error")
+            }
+
+            let saved = try store.save(
+                goal: "  Finish the report password: hunter2  ",
+                completedSteps: ["Open Notes", "token=abc123", "  "],
+                remainingSteps: ["Send the summary"],
+                targetApp: "Notes",
+                targetTitle: "Report",
+                consent: true
+            )
+            let expectedStamp = Date(timeIntervalSince1970: now.timeIntervalSince1970.rounded(.down))
+            try expectEqual(saved.createdAt, expectedStamp, "createdAt from clock")
+            try expectEqual(saved.updatedAt, expectedStamp, "updatedAt from clock")
+            try expect(saved.consent, "saved checkpoint carries consent")
+            try expect(!saved.goal.contains("hunter2"), "goal secret redacted")
+            try expect(saved.goal.contains("[redacted]"), "goal redaction marker")
+            try expectEqual(saved.completedSteps.count, 2, "blank completed steps dropped")
+            try expect(!saved.completedSteps[1].contains("abc123"), "completed step secret redacted")
+            try expectEqual(saved.remainingSteps, ["Send the summary"], "remaining steps kept")
+            try expectEqual(saved.targetApp, "Notes", "target app kept")
+            try expectEqual(saved.targetTitle, "Report", "target title kept")
+
+            let fileURL = checkpointsDir.appendingPathComponent(TaskCheckpointStore.fileName)
+            let rawFile = try String(contentsOf: fileURL, encoding: .utf8)
+            try expect(!rawFile.contains("hunter2") && !rawFile.contains("abc123"), "secrets absent from disk")
+            try expectEqual(store.list().count, 1, "one saved checkpoint")
+            try expectEqual(store.find(id: saved.id), saved, "find by id")
+            try expectEqual(store.recent(forApp: "notes", limit: 1).map(\.id), [saved.id], "case-insensitive app match")
+            try expect(store.recent(forApp: "Safari").isEmpty, "other app has no checkpoint")
+
+            // A fresh instance defaults off, so retrieval is hidden until opted in.
+            let reopened = TaskCheckpointStore(directory: checkpointsDir)
+            try expect(!reopened.isEnabled, "new instance defaults off")
+            try expectEqual(reopened.list().count, 1, "stored checkpoints remain reviewable")
+            try expect(reopened.retrievable().isEmpty, "disabled store exposes no checkpoints to tools")
+            reopened.setEnabled(true)
+            try expectEqual(reopened.retrievable().map(\.id), [saved.id], "enabled store exposes checkpoints")
+
+            // Bounds: goal 200, step 160, 20 steps per list, 50 checkpoints.
+            let longGoal = String(repeating: "g", count: 300)
+            let longStep = String(repeating: "s", count: 300)
+            let bounded = try store.save(
+                goal: longGoal,
+                completedSteps: Array(repeating: longStep, count: 25),
+                remainingSteps: [],
+                consent: true
+            )
+            try expectEqual(bounded.goal.count, TaskCheckpointStore.maxGoalLength, "goal capped")
+            try expectEqual(bounded.completedSteps.count, TaskCheckpointStore.maxStepsPerList, "step list capped")
+            try expect(bounded.completedSteps.allSatisfy { $0.count == TaskCheckpointStore.maxStepLength }, "steps capped")
+
+            store.clear()
+            try expect(store.list().isEmpty, "clear removes checkpoints")
+
+            let bulk = TaskCheckpointStore(directory: dir.appendingPathComponent("bulk", isDirectory: true), clock: { now })
+            bulk.setEnabled(true)
+            var ids: [UUID] = []
+            for index in 0..<(TaskCheckpointStore.maxCheckpoints + 2) {
+                now = now.addingTimeInterval(1)
+                let item = try bulk.save(goal: "Task \(index)", consent: true)
+                ids.append(item.id)
+            }
+            let all = bulk.list()
+            try expectEqual(all.count, TaskCheckpointStore.maxCheckpoints, "checkpoint cap enforced")
+            try expect(!all.contains(where: { $0.id == ids[0] || $0.id == ids[1] }), "oldest checkpoints evicted")
+            try expectEqual(all.first?.id, ids.last, "newest checkpoint first")
+
+            do {
+                try bulk.delete(id: UUID())
+                throw CheckFailure("deleting a missing checkpoint should throw")
+            } catch let error as TaskCheckpointError {
+                try expectEqual(error, .notFound, "missing checkpoint error")
+            }
+            try bulk.delete(id: try require(ids.last, "last id"))
+            try expect(bulk.find(id: try require(ids.last, "last id")) == nil, "deleted checkpoint gone")
+
+            let corruptDir = dir.appendingPathComponent("corrupt", isDirectory: true)
+            try FileManager.default.createDirectory(at: corruptDir, withIntermediateDirectories: true)
+            try Data("{ not json".utf8).write(to: corruptDir.appendingPathComponent(TaskCheckpointStore.fileName))
+            let corrupt = TaskCheckpointStore(directory: corruptDir)
+            try expect(corrupt.list().isEmpty, "corrupt checkpoint file reads empty")
+
+            // Records without consent are ignored when loading.
+            let noConsentDir = dir.appendingPathComponent("noconsent", isDirectory: true)
+            try FileManager.default.createDirectory(at: noConsentDir, withIntermediateDirectories: true)
+            let encoder = JSONEncoder()
+            encoder.dateEncodingStrategy = .iso8601
+            let hidden = TaskCheckpoint(goal: "Hidden", consent: false)
+            try encoder.encode([hidden]).write(to: noConsentDir.appendingPathComponent(TaskCheckpointStore.fileName))
+            let noConsentStore = TaskCheckpointStore(directory: noConsentDir)
+            try expect(noConsentStore.list().isEmpty, "non-consented records are not loaded")
+        }
+    }
+
+    @MainActor
+    private static func checkpointToolChecks() async throws {
+        let empty = CheckpointTools.listPayload([])
+        try expect(empty.items.isEmpty, "empty checkpoint list payload")
+        try expectEqual(empty.text, "No saved task checkpoints.", "empty checkpoint list text")
+
+        let checkpoint = TaskCheckpoint(
+            goal: "Finish the report",
+            completedSteps: ["window_focus", "ui_scroll x2"],
+            remainingSteps: ["ui_type"],
+            targetApp: "Notes",
+            targetTitle: "Report",
+            createdAt: Date(timeIntervalSince1970: 1_800_000_000),
+            consent: true
+        )
+        let summary = CheckpointTools.summary(checkpoint)
+        try expectEqual(summary["id"] as? String, checkpoint.id.uuidString, "summary id")
+        try expectEqual(summary["goal"] as? String, "Finish the report", "summary goal")
+        try expectEqual(summary["app"] as? String, "Notes", "summary app")
+        try expectEqual(summary["completed"] as? [String], ["window_focus", "ui_scroll x2"], "summary completed")
+        try expectEqual(summary["remaining"] as? [String], ["ui_type"], "summary remaining")
+        try expect(summary["updated_at"] is String, "summary timestamp")
+
+        let detail = CheckpointTools.detail(checkpoint)
+        try expectEqual(detail["found"] as? Bool, true, "detail found")
+        let text = try require(detail["text"] as? String, "detail text")
+        try expect(text.contains("Finish the report") && text.contains("ui_type"), "detail text includes goal and remaining")
+        try expect(text.contains("Read the screen"), "detail text requires screen check")
+
+        var many: [TaskCheckpoint] = []
+        for index in 0..<12 {
+            many.append(TaskCheckpoint(goal: "Task \(index)", consent: true))
+        }
+        let listed = CheckpointTools.listPayload(many)
+        try expectEqual(listed.items.count, CheckpointTools.maxListed, "checkpoint list capped")
+        try expect(listed.text.contains("Task 0"), "list text includes checkpoint")
+        try expect(!listed.text.contains("Task 11"), "list text capped at limit")
+
+        let registry = ToolRegistry()
+        let invalid = await registry.execute(name: "checkpoints_get", arguments: ["id": "not-a-uuid"])
+        try expect(!invalid.ok, "checkpoints_get rejects invalid ids")
+        try expectEqual(invalid.error, ToolErrorCode.badArguments, "invalid checkpoint id code")
+        let absent = await registry.execute(name: "checkpoints_get", arguments: ["id": UUID().uuidString])
+        try expect(absent.ok, "unknown checkpoint returns found:false")
+        try expectEqual(absent.output["found"] as? Bool, false, "unknown checkpoint not found")
+        let list = await registry.execute(name: "checkpoints_list", arguments: [:])
+        try expect(list.ok, "checkpoints_list succeeds")
+        try expect(list.output["checkpoints"] is [[String: Any]], "checkpoints_list items array")
+    }
+
+    // MARK: - MCP configuration, validation and discovery
+
+    @MainActor
+    private static func expectMCPConfigError(
+        _ raw: String,
+        _ expected: MCPConfigurationError,
+        _ message: String
+    ) throws {
+        do {
+            _ = try MCPConfiguration.parse(data: Data(raw.utf8))
+            throw CheckFailure("\(message): expected \(expected), but parsing succeeded")
+        } catch let error as MCPConfigurationError {
+            try expectEqual(error, expected, message)
+        }
+    }
+
+    @MainActor
+    private static func mcpConfigurationExtensionChecks() async throws {
+        let data = Data("""
+        {"servers": {
+          "calendar": {"command": "/usr/bin/calendar-mcp", "args": ["--stdio", "--safe"],
+            "env": {"TZ": "UTC", "API_TOKEN": "super-secret-value"}, "timeoutMs": 30000},
+          "slow": {"command": "slow-mcp", "timeoutMs": 999999},
+          "quick": {"command": "quick-mcp", "timeoutMs": 50},
+          "off": {"command": "off-mcp", "disabled": true},
+          "defaults": {"command": "notes-mcp"}
+        }}
+        """.utf8)
+        let config = try MCPConfiguration.parse(data: data)
+        let calendar = try require(config.server(named: "calendar"), "calendar server")
+        try expectEqual(calendar.timeoutMs, 30_000, "configured timeout kept")
+        try expectEqual(calendar.effectiveTimeoutMs, 30_000, "configured timeout effective")
+        try expectEqual(calendar.timeoutSeconds, 30, "timeout seconds mapped")
+        try expect(!calendar.disabled, "server enabled by default")
+        try expectEqual(calendar.commandName, "calendar-mcp", "command basename only")
+        try expectEqual(calendar.environmentKeys, ["API_TOKEN", "TZ"], "sorted env keys")
+        try expectEqual(calendar.environment["API_TOKEN"], "super-secret-value", "env values kept for launch only")
+
+        let slow = try require(config.server(named: "slow"), "slow server")
+        try expectEqual(slow.effectiveTimeoutMs, MCPServerConfig.maxTimeoutMs, "timeout capped at 60 s")
+        try expectEqual(slow.timeoutSeconds, 60, "capped seconds")
+        let quick = try require(config.server(named: "quick"), "quick server")
+        try expectEqual(quick.timeoutMs, 50, "explicit short timeout stored")
+        try expectEqual(quick.effectiveTimeoutMs, MCPServerConfig.minTimeoutMs, "timeout floor applied")
+        try expectEqual(quick.timeoutSeconds, 0.1, "short timeout seconds")
+        let off = try require(config.server(named: "off"), "disabled server")
+        try expect(off.disabled, "disabled true parsed")
+        let defaults = try require(config.server(named: "defaults"), "defaults server")
+        try expectEqual(defaults.effectiveTimeoutMs, 10_000, "default timeout is 10 s")
+        try expectEqual(defaults.timeoutSeconds, 10, "default timeout seconds")
+        try expectEqual(defaults.commandName, "notes-mcp", "bare command basename")
+
+        let invalidTimeouts = [
+            #"{"servers":{"bad":{"command":"x","timeoutMs":0}}}"#,
+            #"{"servers":{"bad":{"command":"x","timeoutMs":-5}}}"#,
+            #"{"servers":{"bad":{"command":"x","timeoutMs":"100"}}}"#,
+            #"{"servers":{"bad":{"command":"x","timeoutMs":true}}}"#,
+            #"{"servers":{"bad":{"command":"x","timeoutMs":null}}}"#,
+            #"{"servers":{"bad":{"command":"x","timeoutMs":[]}}}"#,
+        ]
+        for raw in invalidTimeouts {
+            try expectMCPConfigError(raw, .invalidTimeout, "invalid timeout \(raw)")
+        }
+        let invalidDisabled = [
+            #"{"servers":{"bad":{"command":"x","disabled":"yes"}}}"#,
+            #"{"servers":{"bad":{"command":"x","disabled":1}}}"#,
+            #"{"servers":{"bad":{"command":"x","disabled":null}}}"#,
+            #"{"servers":{"bad":{"command":"x","disabled":[]}}}"#,
+        ]
+        for raw in invalidDisabled {
+            try expectMCPConfigError(raw, .invalidDisabled, "invalid disabled \(raw)")
+        }
+    }
+
+    @MainActor
+    private static func mcpArgumentValidationChecks() async throws {
+        let schema: [String: Any] = [
+            "type": "object",
+            "properties": [
+                "name": ["type": "string"],
+                "count": ["type": "integer"],
+                "ratio": ["type": "number"],
+                "flag": ["type": "boolean"],
+                "mode": ["type": "string", "enum": ["a", "b"]],
+                "list": ["type": "array", "items": ["type": "string"]],
+                "nested": [
+                    "type": "object",
+                    "properties": ["x": ["type": "string"]],
+                    "required": ["x"],
+                ],
+            ],
+            "required": ["name", "count"],
+            "additionalProperties": false,
+        ]
+        let valid: [String: Any] = [
+            "name": "ok",
+            "count": 2,
+            "ratio": 1.5,
+            "flag": true,
+            "mode": "a",
+            "list": ["x", "y"],
+            "nested": ["x": "y"],
+        ]
+        try expect(MCPArgumentValidator.validate(arguments: valid, schema: schema) == nil, "valid arguments pass")
+        try expectEqual(
+            MCPArgumentValidator.validate(arguments: ["count": 1], schema: schema),
+            .missingRequired("name"),
+            "missing required key"
+        )
+        try expectEqual(
+            MCPArgumentValidator.validate(arguments: ["name": "ok"], schema: schema),
+            .missingRequired("count"),
+            "second missing required key"
+        )
+        try expectEqual(
+            MCPArgumentValidator.validate(arguments: ["name": 3, "count": 1], schema: schema),
+            .wrongType("name", expected: "string"),
+            "wrong string type"
+        )
+        try expectEqual(
+            MCPArgumentValidator.validate(arguments: ["name": "ok", "count": 1.5], schema: schema),
+            .wrongType("count", expected: "integer"),
+            "fractional integer rejected"
+        )
+        try expectEqual(
+            MCPArgumentValidator.validate(arguments: ["name": "ok", "count": 1, "flag": 1], schema: schema),
+            .wrongType("flag", expected: "boolean"),
+            "number is not a boolean"
+        )
+        try expectEqual(
+            MCPArgumentValidator.validate(arguments: ["name": "ok", "count": 1, "mode": "c"], schema: schema),
+            .notInEnum("mode"),
+            "enum mismatch"
+        )
+        try expectEqual(
+            MCPArgumentValidator.validate(arguments: ["name": "ok", "count": 1, "list": ["x", 2]], schema: schema),
+            .wrongType("list[]", expected: "string"),
+            "array item type"
+        )
+        try expectEqual(
+            MCPArgumentValidator.validate(arguments: ["name": "ok", "count": 1, "nested": ["x": 2]], schema: schema),
+            .wrongType("nested.x", expected: "string"),
+            "nested property type"
+        )
+        try expectEqual(
+            MCPArgumentValidator.validate(arguments: ["name": "ok", "count": 1, "nested": [:]], schema: schema),
+            .missingRequired("nested.x"),
+            "nested required key"
+        )
+        try expectEqual(
+            MCPArgumentValidator.validate(arguments: ["name": "ok", "count": 1, "extra": true], schema: schema),
+            .unexpectedArgument("extra"),
+            "additional property refused"
+        )
+        try expect(MCPArgumentValidator.validate(arguments: ["anything": 1], schema: [:]) == nil, "empty schema accepts anything")
+        try expect(
+            MCPArgumentValidator.validate(
+                arguments: ["extra": 1],
+                schema: ["type": "object", "properties": [:], "additionalProperties": true]
+            ) == nil,
+            "additionalProperties true allows extras"
+        )
+        try expectEqual(
+            MCPArgumentValidator.validate(arguments: [:], schema: ["type": "string"]),
+            .wrongType("", expected: "string"),
+            "non-object schema refuses object arguments"
+        )
+        try expectEqual(
+            MCPArgumentValidator.validate(arguments: ["name": NSNull(), "count": 1], schema: schema),
+            .missingRequired("name"),
+            "null required value is missing"
+        )
+    }
+
+    @MainActor
+    private static func mcpDiscoverySummaryChecks() async throws {
+        let data = Data("""
+        {"servers": {
+          "calendar": {"command": "/usr/bin/calendar-mcp", "args": ["--stdio", "--safe"],
+            "env": {"TZ": "UTC", "API_TOKEN": "super-secret-value"}, "timeoutMs": 15000},
+          "notes": {"command": "notes-mcp", "disabled": true}
+        }}
+        """.utf8)
+        let config = try MCPConfiguration.parse(data: data)
+        let used = Date(timeIntervalSince1970: 1_800_000_000)
+        let statuses: [String: MCPServerRecordStatus] = [
+            "calendar": MCPServerRecordStatus(lastCall: .timeout, lastUsedAt: used, toolCount: 3),
+        ]
+        let summaries = MCPDiscovery.summaries(configuration: config, statuses: statuses)
+        try expectEqual(summaries.map(\.name), ["calendar", "notes"], "summaries sorted by name")
+        let calendar = summaries[0]
+        try expectEqual(calendar.commandName, "calendar-mcp", "summary command basename")
+        try expectEqual(calendar.argumentCount, 2, "summary argument count")
+        try expectEqual(calendar.environmentKeys, ["API_TOKEN", "TZ"], "summary env keys only")
+        try expectEqual(calendar.timeoutMs, 15000, "summary timeout")
+        try expectEqual(calendar.status.lastCall, .timeout, "summary status")
+        try expectEqual(calendar.status.toolCount, 3, "summary tool count")
+        try expect(summaries[1].disabled, "summary disabled flag")
+
+        let rows = MCPDiscovery.rows(summaries)
+        try expectEqual(rows[0]["command"] as? String, "calendar-mcp", "row command basename")
+        try expectEqual(rows[0]["env_keys"] as? [String], ["API_TOKEN", "TZ"], "row env keys")
+        try expectEqual(rows[0]["arg_count"] as? Int, 2, "row arg count")
+        try expectEqual(rows[0]["connected"] as? Bool, false, "row connected false")
+        try expectEqual(rows[0]["disconnected"] as? Bool, true, "row disconnected true")
+        try expectEqual(rows[0]["last_call"] as? String, "timeout", "row last call")
+        try expectEqual(rows[0]["tool_count"] as? Int, 3, "row tool count")
+        try expect(rows[0]["last_used_at"] is String, "row last used timestamp")
+        try expectEqual(rows[1]["disabled"] as? Bool, true, "row disabled flag")
+        try expectEqual(rows[1]["last_call"] as? String, "never", "row last call never")
+
+        let jsonData = try JSONSerialization.data(withJSONObject: rows, options: [.sortedKeys])
+        let jsonText = String(decoding: jsonData, as: UTF8.self)
+        try expect(!jsonText.contains("super-secret-value"), "env values absent from rows")
+        try expect(!jsonText.contains("--safe") && !jsonText.contains("--stdio"), "argument values absent from rows")
+        let text = MCPDiscovery.serversText(summaries)
+        try expect(!text.contains("super-secret-value"), "env values absent from server text")
+        try expect(!text.contains("--safe"), "args absent from server text")
+        try expect(text.contains("calendar-mcp") && text.contains("API_TOKEN"), "server text has safe fields")
+        try expectEqual(MCPDiscovery.serversText([]), "No MCP servers are configured.", "empty server text")
+
+        try expectEqual(MCPDiscovery.outcome(for: MCPError.timeout), .timeout, "timeout outcome")
+        try expectEqual(MCPDiscovery.outcome(for: MCPError.processFailed), .failed, "failure outcome")
+        try expectEqual(MCPDiscovery.outcome(for: CancellationError()), .cancelled, "cancel outcome")
+        try expectEqual(MCPDiscovery.outcome(for: NSError(domain: "test", code: 1)), .failed, "unknown outcome")
+
+        let serverFailure = ExtraTools.mcpDiscoveryFailure(.serverNotConfigured)
+        try expectEqual(serverFailure.code, ToolErrorCode.mcpServerNotConfigured, "unconfigured server error")
+        try expectEqual(ExtraTools.mcpDiscoveryFailure(.serverDisabled).code, ToolErrorCode.mcpFailed, "disabled server error")
+        try expectEqual(ExtraTools.mcpDiscoveryFailure(.toolNotConfigured).code, ToolErrorCode.mcpFailed, "missing tool error")
+        let argumentFailure = ExtraTools.mcpDiscoveryFailure(.invalidArguments(.missingRequired("name")))
+        try expectEqual(argumentFailure.code, ToolErrorCode.badArguments, "schema error code")
+
+        let smallSchema: [String: Any] = ["type": "object", "properties": ["q": ["type": "string"]]]
+        let hugeSchema: [String: Any] = [
+            "type": "object",
+            "description": String(repeating: "x", count: 5_000),
+        ]
+        var tools: [MCPTool] = [
+            MCPTool(
+                name: "search",
+                description: "  Find   items\n in the calendar ",
+                inputSchema: smallSchema
+            ),
+            MCPTool(
+                name: "huge",
+                description: String(repeating: "d", count: 400),
+                inputSchema: hugeSchema
+            ),
+        ]
+        for index in 2..<55 {
+            tools.append(MCPTool(name: "tool\(index)", description: "Tool \(index)", inputSchema: [:]))
+        }
+        let toolRows = MCPDiscovery.toolRows(tools)
+        try expectEqual(toolRows.count, MCPDiscovery.maxListedTools, "tool rows capped at 50")
+        try expectEqual(toolRows[0]["name"] as? String, "search", "tool name")
+        try expectEqual(toolRows[0]["description"] as? String, "Find items in the calendar", "description cleaned")
+        let preserved = try require(toolRows[0]["input_schema"] as? [String: Any], "small schema preserved")
+        try expectEqual(preserved["type"] as? String, "object", "small schema type")
+        let bounded = try require(toolRows[1]["input_schema"] as? [String: Any], "huge schema bounded")
+        try expectEqual(bounded["type"] as? String, "object", "huge schema replaced with object")
+        try expect(bounded["description"] == nil, "huge schema content dropped")
+        try expectEqual((toolRows[1]["description"] as? String)?.count, MCPDiscovery.maxDescriptionLength, "description capped")
+        let toolsText = MCPDiscovery.toolsText(serverName: "calendar", tools: tools)
+        try expect(toolsText.contains("50 tools"), "tool text reports capped count")
+        try expect(!toolsText.contains("tool54"), "tool text omits tools past the cap")
     }
 }

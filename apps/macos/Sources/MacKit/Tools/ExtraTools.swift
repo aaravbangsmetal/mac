@@ -1,3 +1,5 @@
+import AppKit
+import CoreFoundation
 import CoreGraphics
 import Foundation
 
@@ -26,21 +28,55 @@ public enum BrowserErrorMapping {
 
 /// One configured MCP stdio server from `mcp.json`.
 public struct MCPServerConfig: Equatable, Sendable {
+    public static let defaultTimeoutMs = 10_000
+    public static let maxTimeoutMs = 60_000
+    public static let minTimeoutMs = 100
+
     public let name: String
     public let command: String
     public let arguments: [String]
     public let environment: [String: String]
+    /// Configured per-request timeout in milliseconds; nil uses the 10 s default.
+    public let timeoutMs: Int?
+    public let disabled: Bool
 
     public init(
         name: String,
         command: String,
         arguments: [String] = [],
-        environment: [String: String] = [:]
+        environment: [String: String] = [:],
+        timeoutMs: Int? = nil,
+        disabled: Bool = false
     ) {
         self.name = name
         self.command = command
         self.arguments = arguments
         self.environment = environment
+        self.timeoutMs = timeoutMs
+        self.disabled = disabled
+    }
+
+    /// The configured timeout after defaults and the 60 s cap.
+    public var effectiveTimeoutMs: Int {
+        let raw = timeoutMs ?? Self.defaultTimeoutMs
+        return min(max(raw, Self.minTimeoutMs), Self.maxTimeoutMs)
+    }
+
+    public var timeoutSeconds: TimeInterval {
+        Double(effectiveTimeoutMs) / 1000.0
+    }
+
+    /// Only the command's file name is ever shown outside the launcher.
+    public var commandName: String {
+        let trimmed = command.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let slash = trimmed.lastIndex(of: "/") else { return trimmed }
+        let base = trimmed[trimmed.index(after: slash)...]
+        return base.isEmpty ? trimmed : String(base)
+    }
+
+    /// Environment variable names only; values never leave the launcher.
+    public var environmentKeys: [String] {
+        environment.keys.sorted()
     }
 }
 
@@ -52,11 +88,13 @@ public enum MCPConfigurationError: Error, Equatable, Sendable {
     case invalidCommand
     case invalidArguments
     case invalidEnvironment
+    case invalidTimeout
+    case invalidDisabled
 }
 
 /// Pure parser for `~/Library/Application Support/Mac/mcp.json`.
 ///
-/// Shape: `{"servers": {"name": {"command": string, "args"?: [string], "env"?: {string: string}}}}`.
+/// Shape: `{"servers": {"name": {"command": string, "args"?: [string], "env"?: {string: string}, "timeoutMs"?: number, "disabled"?: boolean}}}`.
 /// Invalid entries are rejected rather than guessed at so a typo can never
 /// launch the wrong command. Environment values are never logged or echoed.
 public struct MCPConfiguration: Equatable, Sendable {
@@ -137,11 +175,36 @@ public struct MCPConfiguration: Equatable, Sendable {
                     environment[key] = text
                 }
             }
+            var timeoutMs: Int?
+            if let rawTimeout = entry["timeoutMs"] {
+                guard !(rawTimeout is NSNull),
+                      let number = rawTimeout as? NSNumber,
+                      CFGetTypeID(number) != CFBooleanGetTypeID() else {
+                    throw MCPConfigurationError.invalidTimeout
+                }
+                let value = number.doubleValue
+                guard value.isFinite, value > 0 else {
+                    throw MCPConfigurationError.invalidTimeout
+                }
+                let capped = min(value.rounded(), Double(MCPServerConfig.maxTimeoutMs))
+                timeoutMs = Int(capped)
+            }
+            var disabled = false
+            if let rawDisabled = entry["disabled"] {
+                guard !(rawDisabled is NSNull),
+                      let number = rawDisabled as? NSNumber,
+                      CFGetTypeID(number) == CFBooleanGetTypeID() else {
+                    throw MCPConfigurationError.invalidDisabled
+                }
+                disabled = number.boolValue
+            }
             servers[name] = MCPServerConfig(
                 name: name,
                 command: command,
                 arguments: arguments,
-                environment: environment
+                environment: environment,
+                timeoutMs: timeoutMs,
+                disabled: disabled
             )
         }
         return MCPConfiguration(servers: servers)
@@ -261,6 +324,41 @@ public enum SkillsTools {
             blocks.append(lines.joined(separator: "\n"))
         }
         return blocks.joined(separator: "\n\n")
+    }
+
+    /// Detail payload for `skills_get`: the saved skill with its placeholders.
+    /// Building this never runs any step.
+    public static func detailPayload(_ skill: Skill) -> [String: Any] {
+        let steps: [[String: Any]] = skill.steps.prefix(maxSteps).map { step in
+            var item: [String: Any] = [
+                "op": step.op,
+                "label": step.label,
+                "arguments": step.arguments,
+            ]
+            if let expect = step.expect, !expect.isEmpty {
+                item["expect"] = expect
+            }
+            return item
+        }
+        return [
+            "found": true,
+            "name": skill.name,
+            "summary": skill.summary,
+            "parameters": SkillParameters.placeholders(in: skill),
+            "steps": steps,
+            "text": OutputCapper.cap(formatText([skill]), limit: textLimit),
+        ]
+    }
+
+    public static func notFoundPayload(name: String) -> [String: Any] {
+        [
+            "found": false,
+            "name": String(name.prefix(80)),
+            "summary": "",
+            "parameters": [String](),
+            "steps": [[String: Any]](),
+            "text": "Skill not found.",
+        ]
     }
 
     private static func clean(_ raw: String, limit: Int) -> String {
@@ -557,10 +655,138 @@ public enum ExtraTools {
         return ToolResults.success(["text": payload.text, "skills": payload.skills])
     }
 
+    /// Looks up one saved skill and returns its steps and placeholders without
+    /// executing anything. `skills_run` and `skill.invoke` are interpreted by
+    /// the engine so every step passes through the safety gate.
+    public static func skillsGet(_ args: ToolArguments) throws -> ToolResult {
+        let raw = try args.requiredString("name")
+        let name = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !name.isEmpty else {
+            throw ToolFailure(ToolErrorCode.badArguments, "'name' must not be empty.")
+        }
+        guard let skill = SkillStore.shared.find(named: name) else {
+            return ToolResults.success(SkillsTools.notFoundPayload(name: name))
+        }
+        return ToolResults.success(SkillsTools.detailPayload(skill))
+    }
+
+    // MARK: Notes and checkpoints
+
+    /// Returns the note saved for the current frontmost app only. The note is
+    /// user-authored context and is framed as untrusted data for the model.
+    public static func notesGet(_ args: ToolArguments) throws -> ToolResult {
+        let requested = try args.optionalString("app")
+        let frontmost = NSWorkspace.shared.frontmostApplication?.localizedName
+        guard let app = NotesTools.deliveryApp(requested: requested, frontmost: frontmost) else {
+            if let requested, !requested.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                throw ToolFailure(
+                    ToolErrorCode.badArguments,
+                    "App notes are only available for the frontmost app."
+                )
+            }
+            throw ToolFailure(ToolErrorCode.failed, "No frontmost app is available for app notes.")
+        }
+        let store = NotesStore.shared
+        let note = store.retrievableNote(for: app)
+        return ToolResults.success(NotesTools.payload(
+            app: app,
+            note: note,
+            retrievalEnabled: store.retrievalEnabled
+        ))
+    }
+
+    public static func checkpointsList() -> ToolResult {
+        let payload = CheckpointTools.listPayload(TaskCheckpointStore.shared.retrievable())
+        return ToolResults.success(["text": payload.text, "checkpoints": payload.items])
+    }
+
+    public static func checkpointsGet(_ args: ToolArguments) throws -> ToolResult {
+        let raw = try args.requiredString("id")
+        guard let id = UUID(uuidString: raw.trimmingCharacters(in: .whitespacesAndNewlines)) else {
+            throw ToolFailure(ToolErrorCode.badArguments, "'id' must be a checkpoint identifier.")
+        }
+        guard TaskCheckpointStore.shared.isEnabled,
+              let checkpoint = TaskCheckpointStore.shared.find(id: id) else {
+            return ToolResults.success([
+                "found": false,
+                "id": id.uuidString,
+                "text": "No saved checkpoint with that identifier.",
+            ])
+        }
+        return ToolResults.success(CheckpointTools.detail(checkpoint))
+    }
+
     // MARK: MCP
 
+    /// Lists configured MCP servers without launching any of them. Only the
+    /// command's file name, argument count and environment variable keys are
+    /// exposed — never argument text or environment values.
+    public nonisolated static func mcpServers(_ args: ToolArguments) async -> ToolResult {
+        let configuration: MCPConfiguration
+        do {
+            configuration = try MCPConfiguration.load()
+        } catch {
+            return ToolResults.failure(
+                ToolErrorCode.mcpFailed,
+                "The MCP configuration could not be read."
+            )
+        }
+        let statuses = await MainActor.run { MCPStatusRegistry.shared.all() }
+        let summaries = MCPDiscovery.summaries(configuration: configuration, statuses: statuses)
+        return ToolResults.success([
+            "text": MCPDiscovery.serversText(summaries),
+            "servers": MCPDiscovery.rows(summaries),
+        ])
+    }
+
+    /// Launches one configured server long enough to list its tools, capped at
+    /// 50 entries, then disconnects. Read-only and allowed by the gate.
+    public nonisolated static func mcpListTools(_ args: ToolArguments) async -> ToolResult {
+        let serverName: String
+        do {
+            serverName = try args.requiredString("server")
+        } catch let failure as ToolFailure {
+            return ToolResults.failure(failure.code, failure.message)
+        } catch {
+            return ToolResults.failure(ToolErrorCode.badArguments, "Missing or invalid 'server'.")
+        }
+        let configuration: MCPConfiguration
+        do {
+            configuration = try MCPConfiguration.load()
+        } catch {
+            return ToolResults.failure(
+                ToolErrorCode.mcpFailed,
+                "The MCP configuration could not be read."
+            )
+        }
+        guard let server = configuration.server(named: serverName) else {
+            return ToolResults.failure(
+                ToolErrorCode.mcpServerNotConfigured,
+                "That MCP server is not configured."
+            )
+        }
+        guard !server.disabled else {
+            return ToolResults.failure(ToolErrorCode.mcpFailed, "That MCP server is disabled.")
+        }
+        do {
+            let tools = try await MCPDiscovery.listTools(server: server)
+            return ToolResults.success([
+                "server": server.name,
+                "tools": MCPDiscovery.toolRows(tools),
+                "text": MCPDiscovery.toolsText(serverName: server.name, tools: tools),
+            ])
+        } catch let error as MCPDiscoveryError {
+            let failure = Self.mcpDiscoveryFailure(error)
+            return ToolResults.failure(failure.code, failure.message)
+        } catch {
+            let failure = MCPErrorMapping.failure(for: error)
+            return ToolResults.failure(failure.code, failure.message)
+        }
+    }
+
     /// Runs off the main actor so reading the config and waiting on the
-    /// server never blocks the UI.
+    /// server never blocks the UI. Validates the tool exists and the
+    /// arguments match its advertised schema before calling it.
     public nonisolated static func mcpCall(_ args: ToolArguments) async -> ToolResult {
         let serverName: String
         let toolName: String
@@ -595,23 +821,16 @@ public enum ExtraTools {
                 "That MCP server is not configured."
             )
         }
-
-        let client = MCPClient(
-            command: server.command,
-            arguments: server.arguments,
-            environment: server.environment
-        )
-        do {
-            try await client.start()
-        } catch {
-            await client.stop()
-            let failure = MCPErrorMapping.failure(for: error)
-            return ToolResults.failure(failure.code, failure.message)
+        guard !server.disabled else {
+            return ToolResults.failure(ToolErrorCode.mcpFailed, "That MCP server is disabled.")
         }
 
         do {
-            let result = try await client.callTool(name: toolName, arguments: callArguments)
-            await client.stop()
+            let result = try await MCPDiscovery.callTool(
+                server: server,
+                tool: toolName,
+                arguments: callArguments
+            )
             let text: String
             if let value = result.output["text"] as? String {
                 text = value
@@ -622,10 +841,25 @@ public enum ExtraTools {
             }
             let capped = OutputCapper.cap(text, limit: mcpTextLimit)
             return ToolResults.success(["ok": result.ok, "text": capped])
+        } catch let error as MCPDiscoveryError {
+            let failure = Self.mcpDiscoveryFailure(error)
+            return ToolResults.failure(failure.code, failure.message)
         } catch {
-            await client.stop()
             let failure = MCPErrorMapping.failure(for: error)
             return ToolResults.failure(failure.code, failure.message)
+        }
+    }
+
+    public nonisolated static func mcpDiscoveryFailure(_ error: MCPDiscoveryError) -> ToolFailure {
+        switch error {
+        case .serverNotConfigured:
+            return ToolFailure(ToolErrorCode.mcpServerNotConfigured, "That MCP server is not configured.")
+        case .serverDisabled:
+            return ToolFailure(ToolErrorCode.mcpFailed, "That MCP server is disabled.")
+        case .toolNotConfigured:
+            return ToolFailure(ToolErrorCode.mcpFailed, "That tool is not offered by the MCP server.")
+        case .invalidArguments:
+            return ToolFailure(ToolErrorCode.badArguments, "The arguments do not match the tool schema.")
         }
     }
 }

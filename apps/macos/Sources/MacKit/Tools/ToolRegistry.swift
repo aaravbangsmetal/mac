@@ -49,6 +49,36 @@ public final class ToolRegistry: ToolExecuting {
             return await ExtraTools.browserTabSelect(args)
         case "skills_list":
             return ExtraTools.skillsList()
+        case "skills_get":
+            do {
+                return try ExtraTools.skillsGet(args)
+            } catch let failure as ToolFailure {
+                return ToolResults.failure(failure.code, failure.message)
+            } catch {
+                return ToolResults.failure(ToolErrorCode.badArguments, "Invalid arguments for skills_get.")
+            }
+        case "notes_get":
+            do {
+                return try ExtraTools.notesGet(args)
+            } catch let failure as ToolFailure {
+                return ToolResults.failure(failure.code, failure.message)
+            } catch {
+                return ToolResults.failure(ToolErrorCode.badArguments, "Invalid arguments for notes_get.")
+            }
+        case "checkpoints_list":
+            return ExtraTools.checkpointsList()
+        case "checkpoints_get":
+            do {
+                return try ExtraTools.checkpointsGet(args)
+            } catch let failure as ToolFailure {
+                return ToolResults.failure(failure.code, failure.message)
+            } catch {
+                return ToolResults.failure(ToolErrorCode.badArguments, "Invalid arguments for checkpoints_get.")
+            }
+        case "mcp_servers":
+            return await ExtraTools.mcpServers(args)
+        case "mcp_list_tools":
+            return await ExtraTools.mcpListTools(args)
         case "mcp_call":
             return await ExtraTools.mcpCall(args)
         case "app_open":

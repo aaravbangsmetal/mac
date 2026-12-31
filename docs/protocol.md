@@ -170,7 +170,7 @@ Every tool call carries `name` and an `arguments` object. The engine defines the
 | `ui_set_value` | `{"target": "#3", "value": string}` | `{"changed": bool}` |
 | `ui_scroll` | `{"direction": "up"\|"down"\|"left"\|"right", "amount"?: n}` | `{"changed": bool}` |
 | `ui_move` | `{"x": n, "y": n}` | `{"moved": bool}` |
-| `wait` | `{"ms": n, "expect_text"?: string, "timeout_ms"?: n}` | `{"waited_ms": n, "matched"?: bool}` |
+| `wait` | `{"ms"?: n, "timeout_ms"?: n, "poll_ms"?: n, "expect_text"?: string, "gone_text"?: string, "expect_role"?: string, "expect_title"?: string, "expect_focus"?: string, "field"?: "#N", "value"?: string, "expect_window"?: string, "expect_app"?: string, "stable_ms"?: n, "region"?: {"x": n, "y": n, "w": n, "h": n}}` | `{"status": "satisfied"\|"timed_out"\|"target_changed"\|"cancelled"\|"unavailable", "waited_ms": n, "matched"?: bool}` |
 | `cursor_point` | `{"x": n, "y": n, "label"?: string}` | `{"pointed": true}` |
 | `draw_text` | `{"text": string, "x"?: n, "y"?: n}` | `{"drawn": true}` |
 | `draw_mark` | `{"shape": "circle"\|"box"\|"arrow"\|"highlight"\|"underline", "target"?: "#3", "x"?: n, "y"?: n, "label"?: string}` | `{"drawn": true}` |
@@ -187,6 +187,31 @@ Every tool call carries `name` and an `arguments` object. The engine defines the
 | `browser_tab_select` | `{"app"?: string, "title": string}` | `{"selected": bool}` |
 | `skills_list` | `{}` | `{"text": string, "skills": [{"name": string, "summary": string, "steps": [{"op": string, "label": string, "arguments": {..}, "expect"?: string}]}]}` |
 | `mcp_call` | `{"server": string, "tool": string, "arguments"?: object}` | `{"ok": bool, "text": string}` |
+| `ui_toggle` | `{"target": "#3", "on"?: bool}` | `{"changed": bool, "state": bool}` |
+| `ui_select` | `{"target": "#3", "option": string}` | `{"changed": bool, "selected": bool, "option": string}` |
+| `ui_expand` | `{"target": "#3"}` | `{"changed": bool, "expanded": bool}` |
+| `ui_collapse` | `{"target": "#3"}` | `{"changed": bool, "expanded": bool}` |
+| `app_list` | `{}` | `{"apps": [{"name": string, "path": string, "running": bool, "bundle_id"?: string}]}` |
+| `app_close` | `{"name": string}` | `{"closed": bool, "app"?: string, "needs_user_input"?: bool}` |
+| `window_close` | `{"app"?: string, "title"?: string}` | `{"closed": bool, "app"?: string, "title"?: string}` |
+| `window_restore` | `{"app"?: string, "title"?: string}` | `{"restored": bool, "minimized": bool, "frontmost": bool}` |
+| `file_scope_set` | `{"path"?: string}` | `{"selected": bool, "path"?: string, "scopes": [string]}` |
+| `file_list` | `{"path": string, "limit"?: n}` | `{"path": string, "entries": [{"name": string, "size": n, "is_dir": bool}], "truncated": bool}` |
+| `file_read` | `{"path": string, "offset"?: n, "limit"?: n}` | `{"path": string, "text": string, "offset": n, "bytes_read": n, "total_size": n, "truncated": bool}` |
+| `file_open` | `{"path": string}` | `{"opened": bool}` |
+| `file_copy` | `{"sources": [string], "destination": string, "mode": "copy"\|"move", "replace"?: bool}` | `{"mode": string, "count": n, "verified": true}` |
+| `file_clipboard_set` | `{"paths": [string]}` | `{"set": bool, "count": n}` |
+| `ui_drag` | `{"from_x"?: n, "from_y"?: n, "to_x"?: n, "to_y"?: n, "from_target"?: "#3", "to_target"?: "#4", "duration_ms"?: n}` | `{"dragged": bool, "from_x": n, "from_y": n, "to_x": n, "to_y": n}` |
+| `ui_hold` | `{"keys"?: string, "x"?: n, "y"?: n, "duration_ms"?: n}` | `{"held_ms": n, "released": bool}` |
+| `ui_move_relative` | `{"dx": n, "dy": n}` | `{"moved": true, "x": n, "y": n}` |
+| `draw_stroke` | `{"points": [{"x": n, "y": n}], "duration_ms"?: n}` | `{"stroked": true, "points": n, "duration_ms": n}` |
+| `ui_select_region` | `{"timeout_ms"?: n}` | `{"selected": bool, "x"?: n, "y"?: n, "w"?: n, "h"?: n, "status"?: "cancelled"\|"timed_out"\|"unavailable"}` |
+| `overlay_numbers` | `{"targets"?: ["#3"], "elements"?: [{"x": n, "y": n, "w": n, "h": n, "label"?: string}]}` | `{"numbered": n}` |
+| `clear_marks` | `{}` | `{"cleared": true}` |
+
+`wait` is state-based: it reads once, rechecks after a short debounce, then polls on a bounded interval against one monotonic deadline. Without a condition `ms` is a fixed delay (`{"waited_ms": n}`). With a condition, `ms` is an optional initial delay before the first check and `timeout_ms` bounds the condition wait (default 3000 ms, clamped to 0..15000). Condition names, in priority order: `expect_text` (text present), `gone_text` (text gone), `expect_role`/`expect_title`/`expect_focus` (focused element), `field` with optional `value` (field state; without `value` the wait ends when the field is readable), `expect_window`/`expect_app` (a window matches), `stable_ms` with optional `region` (the region stays unchanged for that long). `poll_ms` is clamped to 50..2000. The result always carries `status` and `waited_ms`; condition waits also carry `matched`. `timed_out` is never reported as a match. `target_changed` means the foreground app, window, display or scale changed; `unavailable` means the observation could not be read (permission, Secure Input, excluded app or target gone); `cancelled` means the turn or call was cancelled.
+
+Tool results from mutating tools may carry a top-level `effect` object beside `ok`, `output` and `error`: `{"status": "verified"\|"contradicted"\|"unknown", "evidence": "ax_value"\|"selection"\|"window"\|"visual"\|"none"}`. It records what the app observed locally and never contains screen text or typed content. `ui_type` and `ui_set_value` verify the intended editor and preserve user edits (`unexpected_edit`); `target_changed` means the target moved or changed before or during the action.
 
 ### `screen_read` and `#N` references
 

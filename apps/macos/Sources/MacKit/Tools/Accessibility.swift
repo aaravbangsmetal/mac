@@ -32,6 +32,12 @@ public enum AX {
     public static let mainAttr = kAXMainAttribute as String
     public static let minimizedAttr = kAXMinimizedAttribute as String
     public static let fullscreenAttr = "AXFullScreen"
+    public static let expandedAttr = "AXExpanded"
+    public static let disclosureLevelAttr = "AXDisclosureLevel"
+    public static let selectedAttr = "AXSelected"
+    public static let markCharAttr = "AXMenuItemMarkChar"
+    public static let identifierAttr = "AXIdentifier"
+    public static let closeButtonAttr = "AXCloseButton"
     public static let pressAction = kAXPressAction as String
     public static let raiseAction = kAXRaiseAction as String
     public static let toggleFullScreenAction = "AXToggleFullScreen"
@@ -67,6 +73,12 @@ public enum AX {
         guard let value = copyAttribute(element, attribute) else { return nil }
         if let number = value as? NSNumber { return number.boolValue }
         return value as? Bool
+    }
+
+    public static func intAttribute(_ element: AXUIElement, _ attribute: String) -> Int? {
+        guard let value = copyAttribute(element, attribute) else { return nil }
+        if let number = value as? NSNumber { return number.intValue }
+        return value as? Int
     }
 
     public static func elementAttribute(_ element: AXUIElement, _ attribute: String) -> AXUIElement? {

@@ -38,6 +38,29 @@ public enum OverlayGeometry {
         )
     }
 
+    /// AppKit global rect -> global top-left rect.
+    public static func topLeftRect(fromAppKit rect: CGRect, desktopFrame: CGRect) -> CGRect {
+        CGRect(
+            x: rect.minX - desktopFrame.minX,
+            y: desktopFrame.maxY - rect.maxY,
+            width: rect.width,
+            height: rect.height
+        )
+    }
+
+    /// Normalized global top-left selection rectangle between two AppKit
+    /// screen points (a drag in either direction).
+    public static func selectionRect(from start: CGPoint, to end: CGPoint, desktopFrame: CGRect) -> CGRect {
+        let a = topLeftPoint(fromAppKit: start, desktopFrame: desktopFrame)
+        let b = topLeftPoint(fromAppKit: end, desktopFrame: desktopFrame)
+        return CGRect(
+            x: min(a.x, b.x),
+            y: min(a.y, b.y),
+            width: abs(b.x - a.x),
+            height: abs(b.y - a.y)
+        ).integral
+    }
+
     /// AppKit origin for a panel of `size` centered horizontally at the top
     /// edge of `screenFrame` (full frame, not visibleFrame).
     public static func panelOriginTopCenter(screenFrame: CGRect, size: CGSize) -> CGPoint {

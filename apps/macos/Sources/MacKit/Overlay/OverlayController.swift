@@ -14,6 +14,8 @@ public final class OverlayController {
     private let cursor = CursorPanel()
     private let answerCard = AnswerCard()
     private let marks = MarkOverlay()
+    private let numbers = NumberOverlay()
+    private let regionSelector = RegionSelector()
 
     /// Last known cursor position in global top-left screen points. Kept
     /// while hidden so the next glide starts where Mac left off.
@@ -31,6 +33,16 @@ public final class OverlayController {
         }
         bridge.markHandler = { [weak self] arguments in
             self?.drawMark(arguments)
+        }
+        bridge.numberedTargetsHandler = { [weak self] items in
+            self?.showNumbers(items)
+        }
+        bridge.clearMarksHandler = { [weak self] in
+            self?.clearMarks()
+        }
+        bridge.selectRegionHandler = { [weak self] timeoutMs in
+            guard let self else { return ["selected": false, "status": "cancelled"] }
+            return await self.selectRegion(timeoutMs: timeoutMs)
         }
     }
 
@@ -162,15 +174,57 @@ public final class OverlayController {
         hideCursor()
         answerCard.clear()
         marks.clear()
+        numbers.clear()
+        regionSelector.cancel()
     }
 
-    // MARK: - Marks
+    /// Cancels any active region selection. Called on interrupt and stop so a
+    /// crosshair overlay can never outlive its turn.
+    public func cancelTransientInteractions() {
+        regionSelector.cancel()
+    }
+
+    // MARK: - Marks and numbered targets
 
     private func drawMark(_ arguments: [String: Any]) {
         guard let spec = MarkSpec.parse(arguments) else { return }
         guard spec.rect.origin.x.isFinite, spec.rect.origin.y.isFinite,
               spec.rect.width.isFinite, spec.rect.height.isFinite else { return }
         marks.add(spec)
+    }
+
+    private func showNumbers(_ items: [[String: Any]]) {
+        let targets = OverlayNumbers.parsePayload(items)
+        if targets.isEmpty {
+            numbers.clear()
+        } else {
+            numbers.show(targets)
+        }
+    }
+
+    /// Clears drawn marks and numbered targets. Called by `clear_marks` and
+    /// when a fresh snapshot invalidates numbered references.
+    public func clearMarks() {
+        marks.clear()
+        numbers.clear()
+    }
+
+    public func clearNumbers() {
+        numbers.clear()
+    }
+
+    // MARK: - Region selection
+
+    private func selectRegion(timeoutMs: Int) async -> [String: Any] {
+        let outcome = await regionSelector.select(timeoutMs: timeoutMs)
+        switch outcome {
+        case .selected(let selection):
+            return selection.dictionary(selected: true)
+        case .cancelled:
+            return ["selected": false, "status": "cancelled"]
+        case .timedOut:
+            return ["selected": false, "status": "timed_out"]
+        }
     }
 
     // MARK: - Helpers

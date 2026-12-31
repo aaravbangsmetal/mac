@@ -18,17 +18,29 @@ public struct ToolResult: @unchecked Sendable {
     public var ok: Bool
     public var output: [String: Any]
     public var error: String?
+    /// Structured evidence about the effect of a mutating tool, when one was
+    /// observed. Never holds screen content or typed text.
+    public var effect: [String: Any]?
 
-    public init(ok: Bool, output: [String: Any] = [:], error: String? = nil) {
+    public init(
+        ok: Bool,
+        output: [String: Any] = [:],
+        error: String? = nil,
+        effect: [String: Any]? = nil
+    ) {
         self.ok = ok
         self.output = output
         self.error = error
+        self.effect = effect
     }
 
     public var dictionary: [String: Any] {
         var result: [String: Any] = ["ok": ok, "output": output]
         if let error {
             result["error"] = error
+        }
+        if let effect {
+            result["effect"] = effect
         }
         return result
     }
@@ -97,6 +109,9 @@ public final class OverlayBridge {
     public var pointHandler: ((_ x: Double, _ y: Double, _ label: String?) -> Void)?
     public var textHandler: ((_ text: String, _ x: Double?, _ y: Double?) -> Void)?
     public var markHandler: ((_ arguments: [String: Any]) -> Void)?
+    public var numberedTargetsHandler: ((_ targets: [[String: Any]]) -> Void)?
+    public var clearMarksHandler: (() -> Void)?
+    public var selectRegionHandler: ((_ timeoutMs: Int) async -> [String: Any]?)?
 
     private init() {}
 }

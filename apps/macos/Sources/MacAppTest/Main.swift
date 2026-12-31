@@ -8,6 +8,7 @@ struct MacAppTestMain {
             SettingsChecks.register()
             ToolsChecks.register()
             PerceptionChecks.register()
+            NativeExecutionChecks.register()
             LocalizationChecks.register()
             UpdatesChecks.register()
             ShellChecks.register()

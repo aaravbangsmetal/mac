@@ -312,7 +312,10 @@ public enum ExtraTools {
 
     // MARK: Screen zoom
 
-    public static func screenZoom(_ args: ToolArguments) async -> ToolResult {
+    public static func screenZoom(
+        _ args: ToolArguments,
+        exclusions: PrivacyExclusions = PrivacyExclusions()
+    ) async -> ToolResult {
         do {
             let x = try args.requiredNumber("x")
             let y = try args.requiredNumber("y")
@@ -339,11 +342,16 @@ public enum ExtraTools {
             // PerceptionHub.captureZoom is fixed at 2x and returns only JPEG
             // data, so capture directly to honor 1...4 and report exact geometry.
             let region = CGRect(x: x, y: y, width: w, height: h)
-            switch await ScreenCapture.capture(region: region, promptIfDenied: true) {
+            switch await ScreenCapture.capture(region: region, promptIfDenied: true, exclusions: exclusions) {
             case .failure(.permissionDenied):
                 return ToolResults.failure(
                     ToolErrorCode.screenRecordingDenied,
                     "Screen Recording permission is off. Allow Mac in System Settings › Privacy & Security › Screen Recording."
+                )
+            case .failure(.blocked):
+                return ToolResults.failure(
+                    ToolErrorCode.targetExcluded,
+                    "The target is excluded from observation or Secure Input is active. Nothing was captured."
                 )
             case .failure(.noDisplay):
                 return ToolResults.failure(ToolErrorCode.failed, "No display is available to capture.")

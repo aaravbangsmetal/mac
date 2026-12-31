@@ -17,13 +17,15 @@ public final class AppCoordinator {
     public private(set) var recordedStepCount = 0
 
     private let core = CoreClient()
-    private let tools = ToolRegistry()
+    private let perception: PerceptionHub
+    private let tools: ToolRegistry
     private let voice = VoiceController()
     private let notch = NotchController()
     private let overlay = OverlayController.shared
 
     @ObservationIgnored private let recorder = SkillRecorder()
-    @ObservationIgnored private let perception = PerceptionHub()
+    @ObservationIgnored private let executions = ToolExecutionRegistry()
+    @ObservationIgnored private var approvals = ApprovalStore()
     @ObservationIgnored private var recordingState = SkillRecordingState()
     @ObservationIgnored private var pendingConfirmationIDs: Set<String> = []
     @ObservationIgnored private var perceptionRunning = false
@@ -33,7 +35,11 @@ public final class AppCoordinator {
     @ObservationIgnored private var scheduledLine: String?
     @ObservationIgnored private var notchHiddenByUser = false
 
-    public init() {}
+    public init() {
+        let hub = PerceptionHub()
+        self.perception = hub
+        self.tools = ToolRegistry(hub: hub)
+    }
 
     public var isSessionOpen: Bool { reducer.state.sessionOpen }
 
@@ -50,6 +56,10 @@ public final class AppCoordinator {
 
         wireVoice()
 
+        perception.onObservationChanged = { [weak self] state, change in
+            self?.tools.observationDidChange(state, change: change)
+        }
+
         core.onEvent = { [weak self] message in self?.handle(message) }
         core.start()
 
@@ -63,10 +73,12 @@ public final class AppCoordinator {
     public func stop() {
         guard started else { return }
         started = false
+        cancelActiveWork(.shutdown)
         lineTask?.cancel()
         lineTask = nil
         scheduledLine = nil
         SettingsStore.shared.onChange = nil
+        perception.onObservationChanged = nil
         stopPerceptionIfNeeded()
         voice.stop()
         core.stop()
@@ -159,6 +171,8 @@ public final class AppCoordinator {
 
         voice.onFinal = { [weak self] text in
             guard let self, self.started, self.reducer.state.sessionOpen else { return }
+            // A new request replaces any running turn and its tool work.
+            self.cancelActiveWork(.newRequest)
             self.reducer.beginTurn()
             self.state = self.reducer.state
             self.publishNotch()
@@ -214,10 +228,7 @@ public final class AppCoordinator {
         case .openApp(let name):
             let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !trimmed.isEmpty else { return }
-            Task { @MainActor [weak self] in
-                guard let self else { return }
-                _ = await self.tools.execute(name: "app_open", arguments: ["name": trimmed])
-            }
+            runLocalTool(name: "app_open", arguments: ["name": trimmed])
         case .endSession:
             endSession()
         case .interrupt:
@@ -231,16 +242,27 @@ public final class AppCoordinator {
             notchHiddenByUser = false
             publishNotch()
         case .scroll(let direction):
-            Task { @MainActor [weak self] in
-                guard let self else { return }
-                _ = await self.tools.execute(
-                    name: "ui_scroll",
-                    arguments: ["direction": direction.rawValue]
-                )
-            }
+            runLocalTool(name: "ui_scroll", arguments: ["direction": direction.rawValue])
         case .ignore:
             break
         }
+    }
+
+    /// Runs an instant local command under the same cancellable execution
+    /// owner as engine tool calls, without sending a tool.result anywhere.
+    private func runLocalTool(name: String, arguments: [String: Any]) {
+        let id = "local_\(UUID().uuidString)"
+        let token = executions.register(id: id, name: name)
+        let task = Task { @MainActor [weak self] in
+            guard let self else { return }
+            guard self.executions.markRunning(id: id, token: token) else {
+                _ = self.executions.finish(id: id, token: token)
+                return
+            }
+            _ = await self.tools.execute(name: name, arguments: arguments)
+            _ = self.executions.finish(id: id, token: token)
+        }
+        executions.attachTask(id: id, token: token, task: task)
     }
 
     // MARK: - Session actions
@@ -264,11 +286,11 @@ public final class AppCoordinator {
     /// Stops the session, ends voice capture and clears transient overlays.
     /// Screen memory is left as it is; it expires on its own settings.
     public func endSession() {
+        cancelActiveWork(.sessionStop)
         voice.stop()
         notchHiddenByUser = false
         reducer.markSessionStopped()
         state = reducer.state
-        pendingConfirmationIDs.removeAll()
         stopPerceptionIfNeeded()
         publish()
         overlay.clearEphemeral()
@@ -280,6 +302,7 @@ public final class AppCoordinator {
     public func sendTyped(_ text: String) {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
+        cancelActiveWork(.newRequest)
         ensureSessionStarted()
         reducer.beginTurn()
         state = reducer.state
@@ -288,8 +311,10 @@ public final class AppCoordinator {
         core.send(["type": "user.final", "text": trimmed, "source": "typed"])
     }
 
-    /// Cancels the active turn (Esc, Stop button, or barge-in).
+    /// Cancels the active turn (Esc, Stop button, or barge-in). Running tool
+    /// tasks are cancelled, held input released and approvals invalidated.
     public func interrupt() {
+        cancelActiveWork(.interrupt)
         voice.stopSpeaking()
         reducer.beginInterrupt()
         state = reducer.state
@@ -298,12 +323,29 @@ public final class AppCoordinator {
         core.send(["type": "user.interrupt"])
     }
 
-    /// Answers a gate confirmation shown in the notch and dismisses it.
+    /// Answers a gate confirmation shown in the notch and dismisses it. Late
+    /// decisions after an interrupt are ignored so an obsolete approval cannot
+    /// reach the engine.
     public func confirm(id: String, allow: Bool) {
         reducer.clearConfirmation(id: id)
         state = reducer.state
         publishNotch()
+        guard pendingConfirmationIDs.contains(id) else { return }
+        if !allow {
+            approvals.remove(id: id)
+        }
         core.send(["type": "permission.decision", "id": id, "allow": allow])
+    }
+
+    /// One owner for cancellation: cancels executing tool tasks, releases any
+    /// held keys or mouse buttons, invalidates pending approvals and cancels
+    /// transient overlay interactions.
+    private func cancelActiveWork(_ trigger: CancellationTrigger) {
+        _ = executions.cancelAll(trigger: trigger)
+        approvals.invalidateAll()
+        pendingConfirmationIDs.removeAll()
+        InputDriver.releaseAllHeldInputs()
+        overlay.cancelTransientInteractions()
     }
 
     private func ensureSessionStarted() {
@@ -338,9 +380,25 @@ public final class AppCoordinator {
         guard started else { return }
         if message.type == "confirm", let id = message.dictionary["id"] as? String {
             pendingConfirmationIDs.insert(id)
+            // Bind the approval to the exact call and the target revision the
+            // user saw when the prompt appeared.
+            let name = message.dictionary["name"] as? String ?? ""
+            let arguments = message.dictionary["arguments"] as? [String: Any] ?? [:]
+            let revision = tools.currentRevision()
+            approvals.store(ActionPolicy.makeApproval(
+                id: id,
+                name: name,
+                arguments: arguments,
+                revision: revision
+            ))
         }
         if message.type == "turn.done" {
             pendingConfirmationIDs.removeAll()
+            approvals.invalidateAll()
+            if (message.dictionary["status"] as? String) == "cancelled" {
+                cancelActiveWork(.turnDone)
+            }
+            executions.clearFinished()
         }
         let effects = reducer.apply(message)
         state = reducer.state
@@ -371,31 +429,51 @@ public final class AppCoordinator {
         }
     }
 
-    /// Runs one tool call and always answers the engine with a matching
-    /// `tool.result`, even if the registry fails or the turn was cancelled.
+    /// Runs one tool call under the execution registry and answers the engine
+    /// with a matching `tool.result` only while that execution is still
+    /// current. Cancelled or replaced calls are dropped and their state is
+    /// kept as uncertain when they had already started.
     private func executeTool(_ request: ToolCallRequest) {
         let recordingSession = recordingState.session
         let classification: SkillRecorder.Classification =
             pendingConfirmationIDs.remove(request.id) != nil ? .providerConfirmed : .providerAllowed
-        Task { @MainActor [weak self] in
+        let approval = approvals.consume(id: request.id)
+        let context = ToolExecutionContext(actionID: request.id, approval: approval)
+        let token = executions.register(id: request.id, name: request.name)
+        let task = Task { @MainActor [weak self] in
             guard let self else { return }
-            let result = await ToolTraceRecorder.shared.record {
-                await self.tools.execute(name: request.name, arguments: request.arguments)
+            guard self.executions.markRunning(id: request.id, token: token) else {
+                _ = self.executions.finish(id: request.id, token: token)
+                return
             }
-            self.recordCompletedTool(
-                request: request,
-                result: result,
-                classification: classification,
-                session: recordingSession
-            )
-            var message = result.dictionary
-            message["type"] = "tool.result"
-            message["id"] = request.id
-            self.core.send(message)
-            if request.name == "screen_read", result.ok, result.error == nil {
-                self.captureScreenMemory(from: result.output)
+            let result = await ToolTraceRecorder.shared.record {
+                await self.tools.execute(
+                    name: request.name,
+                    arguments: request.arguments,
+                    context: context
+                )
+            }
+            switch self.executions.finish(id: request.id, token: token) {
+            case .deliver:
+                self.recordCompletedTool(
+                    request: request,
+                    result: result,
+                    classification: classification,
+                    session: recordingSession
+                )
+                var message = result.dictionary
+                message["type"] = "tool.result"
+                message["id"] = request.id
+                self.core.send(message)
+                if request.name == "screen_read", result.ok, result.error == nil {
+                    self.captureScreenMemory(from: result.output)
+                }
+            case .cancelled, .uncertain, .stale:
+                // Late result for a cancelled or replaced execution: drop it.
+                return
             }
         }
+        executions.attachTask(id: request.id, token: token, task: task)
     }
 
     /// Screen memory is opt-in inside the manager, which rejects disabled

@@ -4,8 +4,9 @@ import CoreGraphics
 import Foundation
 
 /// The `ui_*` tools. Targeted actions resolve `#N` against the ElementStore;
-/// keyboard input is verified against the app from the last read and refuses
-/// secure fields. Coordinates are global top-left points.
+/// keyboard input is verified against the app, window and focused element
+/// from the last read and refuses secure fields. Coordinates are global
+/// top-left points.
 @MainActor
 public final class UITools {
     private let store: ElementStore
@@ -22,8 +23,11 @@ public final class UITools {
             if args.has("target") {
                 let target = try args.requiredString("target")
                 let entry = try resolveEntry(target)
+                if entry.isSecure {
+                    throw ToolFailure(ToolErrorCode.secureField, "Clicking a secure field is not allowed.")
+                }
                 if AX.perform(AX.pressAction, on: entry.element) {
-                    return ToolResults.success(["changed": true])
+                    return ToolResults.success(["changed": true], effect: .unknown(.axValue))
                 }
                 let point = CGPoint(x: entry.frame.midX, y: entry.frame.midY)
                 try requireFrontmostMatchesLastRead()
@@ -34,7 +38,7 @@ public final class UITools {
                     "changed": true,
                     "x": Int(point.x.rounded()),
                     "y": Int(point.y.rounded()),
-                ])
+                ], effect: .unknown(.none))
             }
             let x = try args.requiredNumber("x")
             let y = try args.requiredNumber("y")
@@ -47,7 +51,7 @@ public final class UITools {
                 "changed": true,
                 "x": Int(point.x.rounded()),
                 "y": Int(point.y.rounded()),
-            ])
+            ], effect: .unknown(.none))
         } catch let failure as ToolFailure {
             return ToolResults.failure(failure.code, failure.message)
         } catch {
@@ -66,14 +70,14 @@ public final class UITools {
                 throw ToolFailure(ToolErrorCode.secureField, "Pressing a secure field is not allowed.")
             }
             if AX.perform(AX.pressAction, on: entry.element) {
-                return ToolResults.success(["changed": true])
+                return ToolResults.success(["changed": true], effect: .unknown(.axValue))
             }
             let point = CGPoint(x: entry.frame.midX, y: entry.frame.midY)
             try requireFrontmostMatchesLastRead()
             guard InputDriver.click(at: point) else {
                 throw ToolFailure(ToolErrorCode.failed, "The press could not be sent.")
             }
-            return ToolResults.success(["changed": true])
+            return ToolResults.success(["changed": true], effect: .unknown(.none))
         } catch let failure as ToolFailure {
             return ToolResults.failure(failure.code, failure.message)
         } catch {
@@ -88,6 +92,9 @@ public final class UITools {
             try requireTrust()
             let target = try args.requiredString("target")
             let entry = try resolveEntry(target)
+            if entry.isSecure {
+                throw ToolFailure(ToolErrorCode.secureField, "Focusing a secure field is not allowed.")
+            }
             let focused = focusEntry(entry)
             return ToolResults.success(["focused": focused])
         } catch let failure as ToolFailure {
@@ -109,16 +116,52 @@ public final class UITools {
             let enter = args.bool("enter") ?? false
 
             var targetEntry: ElementStore.Entry?
+            var intendedIdentity: EditorIdentity?
+            var beforeValue: String?
             if let target = try args.optionalString("target") {
                 let entry = try resolveEntry(target)
                 if entry.isSecure {
                     throw ToolFailure(ToolErrorCode.secureField, "Typing into a secure field is not allowed.")
                 }
+                let current = AX.stringAttribute(entry.element, AX.valueAttr)
+                if replace, !DraftGuard.expectedMatches(current: current, expected: entry.value) {
+                    throw ToolFailure(
+                        ToolErrorCode.unexpectedEdit,
+                        "The field changed since it was read. Read the screen again before replacing its text."
+                    )
+                }
                 guard focusEntry(entry) else {
                     throw ToolFailure(ToolErrorCode.failed, "The target field could not be focused.")
                 }
                 targetEntry = entry
-                try await Task.sleep(for: .milliseconds(40))
+                beforeValue = current
+                intendedIdentity = EditorIdentity(
+                    pid: entry.pid ?? store.currentPID,
+                    windowTitle: store.windowTitle ?? "",
+                    role: entry.axRole,
+                    title: entry.title,
+                    frame: entry.frame
+                )
+                try await pause(40)
+                try verifyFocusedTarget(entry)
+            } else {
+                try requireFrontmostMatchesLastRead()
+                let snapshot = currentEditorSnapshot()
+                if snapshot.isSecure {
+                    throw ToolFailure(ToolErrorCode.secureField, "The focused element is a secure field.")
+                }
+                intendedIdentity = snapshot.identity
+                beforeValue = snapshot.value
+                if replace, let identity = snapshot.identity,
+                   let entry = matchingEntry(for: snapshot.element, identity: identity) {
+                    if !DraftGuard.expectedMatches(current: snapshot.value, expected: entry.value) {
+                        throw ToolFailure(
+                            ToolErrorCode.unexpectedEdit,
+                            "The field changed since it was read. Read the screen again before replacing its text."
+                        )
+                    }
+                    beforeValue = snapshot.value
+                }
             }
 
             try requireFrontmostMatchesLastRead()
@@ -127,32 +170,60 @@ public final class UITools {
                 throw ToolFailure(ToolErrorCode.secureField, "Typing into a secure field is not allowed.")
             }
 
-            if replace {
-                guard InputDriver.send(KeyChord(keyCode: CGKeyCode(kVK_ANSI_A), modifiers: .command)) else {
-                    throw ToolFailure(ToolErrorCode.failed, "Select all could not be sent.")
+            let plan = DraftPlan.steps(text: text, replace: replace, enter: enter)
+            let startPID = NSWorkspace.shared.frontmostApplication?.processIdentifier
+            for step in plan {
+                if Task.isCancelled {
+                    throw ToolFailure(ToolErrorCode.cancelled, "Typing was cancelled.")
                 }
-                try await Task.sleep(for: .milliseconds(30))
-            }
-
-            if text.isEmpty {
-                if replace {
+                try verifyDraftFocus(
+                    targetEntry: targetEntry,
+                    identity: intendedIdentity,
+                    startPID: startPID
+                )
+                try requireNoSecureInput()
+                switch step {
+                case .selectAll:
+                    guard InputDriver.send(KeyChord(keyCode: CGKeyCode(kVK_ANSI_A), modifiers: .command)) else {
+                        throw ToolFailure(ToolErrorCode.failed, "Select all could not be sent.")
+                    }
+                    try await pause(30)
+                case .delete:
                     guard InputDriver.send(KeyChord(keyCode: 51)) else {
                         throw ToolFailure(ToolErrorCode.failed, "The delete key could not be sent.")
                     }
-                }
-            } else {
-                guard await InputDriver.typeText(text) else {
-                    throw ToolFailure(ToolErrorCode.failed, "Typing could not be sent.")
+                case .type(let chunk):
+                    guard await InputDriver.typeText(chunk) else {
+                        if Task.isCancelled {
+                            throw ToolFailure(ToolErrorCode.cancelled, "Typing was cancelled.")
+                        }
+                        throw ToolFailure(ToolErrorCode.failed, "Typing could not be sent.")
+                    }
+                case .pressReturn:
+                    // Only an explicit enter=true plan contains Return.
+                    try await pause(20)
+                    try verifyDraftFocus(
+                        targetEntry: targetEntry,
+                        identity: intendedIdentity,
+                        startPID: startPID
+                    )
+                    guard InputDriver.send(KeyChord(keyCode: 36)) else {
+                        throw ToolFailure(ToolErrorCode.failed, "The return key could not be sent.")
+                    }
                 }
             }
 
-            if enter {
-                try await Task.sleep(for: .milliseconds(20))
-                guard InputDriver.send(KeyChord(keyCode: 36)) else {
-                    throw ToolFailure(ToolErrorCode.failed, "The return key could not be sent.")
-                }
+            let afterValue = targetEntry.flatMap { AX.stringAttribute($0.element, AX.valueAttr) }
+                ?? currentEditorValue()
+            let effect: EffectEvidence
+            if replace {
+                effect = DraftGuard.effectAfterWrite(before: beforeValue, expected: text, actual: afterValue)
+            } else if enter {
+                effect = .unknown(.axValue)
+            } else {
+                effect = DraftGuard.effectAfterInsert(before: beforeValue, typed: text, after: afterValue)
             }
-            return ToolResults.success(["changed": true])
+            return ToolResults.success(["changed": true], effect: effect)
         } catch let failure as ToolFailure {
             return ToolResults.failure(failure.code, failure.message)
         } catch {
@@ -174,7 +245,7 @@ public final class UITools {
             guard InputDriver.send(chord) else {
                 throw ToolFailure(ToolErrorCode.failed, "The keys could not be sent.")
             }
-            return ToolResults.success(["changed": true])
+            return ToolResults.success(["changed": true], effect: .unknown(.none))
         } catch let failure as ToolFailure {
             return ToolResults.failure(failure.code, failure.message)
         } catch {
@@ -193,30 +264,73 @@ public final class UITools {
             if entry.isSecure {
                 throw ToolFailure(ToolErrorCode.secureField, "Changing a secure field is not allowed.")
             }
+            let before = AX.stringAttribute(entry.element, AX.valueAttr)
+            if !DraftGuard.expectedMatches(current: before, expected: entry.value) {
+                throw ToolFailure(
+                    ToolErrorCode.unexpectedEdit,
+                    "The field changed since it was read. Read the screen again before replacing its value."
+                )
+            }
             if AX.setString(entry.element, AX.valueAttr, value) {
-                return ToolResults.success(["changed": true])
+                let after = AX.stringAttribute(entry.element, AX.valueAttr)
+                let effect = DraftGuard.effectAfterWrite(before: before, expected: value, actual: after)
+                let changed: Bool
+                if let after {
+                    changed = after == value
+                } else {
+                    changed = true
+                }
+                return ToolResults.success(["changed": changed], effect: effect)
             }
 
             guard focusEntry(entry) else {
                 throw ToolFailure(ToolErrorCode.failed, "The target field could not be focused.")
             }
-            try await Task.sleep(for: .milliseconds(40))
+            try await pause(40)
+            try verifyFocusedTarget(entry)
             try requireFrontmostMatchesLastRead()
             try requireNoSecureInput()
-            guard InputDriver.send(KeyChord(keyCode: CGKeyCode(kVK_ANSI_A), modifiers: .command)) else {
-                throw ToolFailure(ToolErrorCode.failed, "Select all could not be sent.")
-            }
-            try await Task.sleep(for: .milliseconds(30))
-            if value.isEmpty {
-                guard InputDriver.send(KeyChord(keyCode: 51)) else {
-                    throw ToolFailure(ToolErrorCode.failed, "The delete key could not be sent.")
+            let identity = EditorIdentity(
+                pid: entry.pid ?? store.currentPID,
+                windowTitle: store.windowTitle ?? "",
+                role: entry.axRole,
+                title: entry.title,
+                frame: entry.frame
+            )
+            let startPID = NSWorkspace.shared.frontmostApplication?.processIdentifier
+            let plan = DraftPlan.steps(text: value, replace: true, enter: false)
+            for step in plan {
+                if Task.isCancelled {
+                    throw ToolFailure(ToolErrorCode.cancelled, "Setting the value was cancelled.")
                 }
-            } else {
-                guard await InputDriver.typeText(value) else {
-                    throw ToolFailure(ToolErrorCode.failed, "Typing could not be sent.")
+                try verifyDraftFocus(targetEntry: entry, identity: identity, startPID: startPID)
+                try requireNoSecureInput()
+                switch step {
+                case .selectAll:
+                    guard InputDriver.send(KeyChord(keyCode: CGKeyCode(kVK_ANSI_A), modifiers: .command)) else {
+                        throw ToolFailure(ToolErrorCode.failed, "Select all could not be sent.")
+                    }
+                    try await pause(30)
+                case .delete:
+                    guard InputDriver.send(KeyChord(keyCode: 51)) else {
+                        throw ToolFailure(ToolErrorCode.failed, "The delete key could not be sent.")
+                    }
+                case .type(let chunk):
+                    guard await InputDriver.typeText(chunk) else {
+                        if Task.isCancelled {
+                            throw ToolFailure(ToolErrorCode.cancelled, "Setting the value was cancelled.")
+                        }
+                        throw ToolFailure(ToolErrorCode.failed, "Typing could not be sent.")
+                    }
+                case .pressReturn:
+                    // set_value never submits; Enter is not part of this plan.
+                    break
                 }
             }
-            return ToolResults.success(["changed": true])
+            let after = AX.stringAttribute(entry.element, AX.valueAttr)
+            let effect = DraftGuard.effectAfterWrite(before: before, expected: value, actual: after)
+            let changed = after.map { $0 == value } ?? true
+            return ToolResults.success(["changed": changed], effect: effect)
         } catch let failure as ToolFailure {
             return ToolResults.failure(failure.code, failure.message)
         } catch {
@@ -238,7 +352,7 @@ public final class UITools {
             guard InputDriver.scroll(direction: direction, amount: amount) else {
                 throw ToolFailure(ToolErrorCode.failed, "The scroll could not be sent.")
             }
-            return ToolResults.success(["changed": true])
+            return ToolResults.success(["changed": true], effect: .unknown(.none))
         } catch let failure as ToolFailure {
             return ToolResults.failure(failure.code, failure.message)
         } catch {
@@ -262,6 +376,136 @@ public final class UITools {
             return ToolResults.failure(failure.code, failure.message)
         } catch {
             return ToolResults.failure(ToolErrorCode.failed, "The pointer could not be moved.")
+        }
+    }
+
+    // MARK: - Draft focus helpers
+
+    private struct EditorSnapshot {
+        let element: AXUIElement?
+        let identity: EditorIdentity?
+        let value: String?
+        let isSecure: Bool
+    }
+
+    private func currentEditorSnapshot() -> EditorSnapshot {
+        guard let pid = NSWorkspace.shared.frontmostApplication?.processIdentifier, pid != getpid() else {
+            return EditorSnapshot(element: nil, identity: nil, value: nil, isSecure: false)
+        }
+        let appElement = AXUIElementCreateApplication(pid)
+        AXUIElementSetMessagingTimeout(appElement, AX.messagingTimeout)
+        guard let focused = AX.focusedUIElement(of: appElement) else {
+            return EditorSnapshot(element: nil, identity: nil, value: nil, isSecure: false)
+        }
+        AXUIElementSetMessagingTimeout(focused, AX.messagingTimeout)
+        let role = AX.stringAttribute(focused, AX.roleAttr) ?? ""
+        let subrole = AX.stringAttribute(focused, AX.subroleAttr)
+        let title = AX.stringAttribute(focused, AX.titleAttr)
+            ?? AX.stringAttribute(focused, AX.descriptionAttr)
+            ?? ""
+        let frame = AX.frame(of: focused) ?? .zero
+        var windowTitle = ""
+        if let window = AX.focusedWindow(of: appElement) {
+            windowTitle = AX.title(of: window)
+        }
+        let identity = EditorIdentity(
+            pid: pid,
+            windowTitle: windowTitle,
+            role: role,
+            title: title,
+            frame: frame
+        )
+        let secure = AX.isSecure(role: role, subrole: subrole)
+        let value = secure ? nil : AX.stringAttribute(focused, AX.valueAttr)
+        return EditorSnapshot(element: focused, identity: identity, value: value, isSecure: secure)
+    }
+
+    private func matchingEntry(for element: AXUIElement?, identity: EditorIdentity) -> ElementStore.Entry? {
+        guard let element else { return nil }
+        if let match = store.entries.first(where: { CFEqual($0.element, element) }) {
+            return match
+        }
+        return store.entries.first { entry in
+            guard let entryIdentity = entryIdentity(for: entry) else { return false }
+            return DraftGuard.identityMatches(intended: entryIdentity, current: identity)
+        }
+    }
+
+    private func entryIdentity(for entry: ElementStore.Entry) -> EditorIdentity? {
+        EditorIdentity(
+            pid: entry.pid ?? store.currentPID,
+            windowTitle: store.windowTitle ?? "",
+            role: entry.axRole,
+            title: entry.title,
+            frame: entry.frame
+        )
+    }
+
+    private func currentEditorValue() -> String? {
+        guard let pid = NSWorkspace.shared.frontmostApplication?.processIdentifier, pid != getpid() else {
+            return nil
+        }
+        let appElement = AXUIElementCreateApplication(pid)
+        AXUIElementSetMessagingTimeout(appElement, AX.messagingTimeout)
+        guard let focused = AX.focusedUIElement(of: appElement) else { return nil }
+        AXUIElementSetMessagingTimeout(focused, AX.messagingTimeout)
+        let role = AX.stringAttribute(focused, AX.roleAttr) ?? ""
+        let subrole = AX.stringAttribute(focused, AX.subroleAttr)
+        if AX.isSecure(role: role, subrole: subrole) { return nil }
+        return AX.stringAttribute(focused, AX.valueAttr)
+    }
+
+    /// Verifies the focused element is still the intended target right after
+    /// focusing it.
+    private func verifyFocusedTarget(_ entry: ElementStore.Entry) throws {
+        let pid = entry.pid ?? store.currentPID
+        if let pid, NSWorkspace.shared.frontmostApplication?.processIdentifier != pid {
+            throw ToolFailure(ToolErrorCode.targetNotFocused, "The target app is not frontmost.")
+        }
+        guard let pid else { return }
+        let appElement = AXUIElementCreateApplication(pid)
+        AXUIElementSetMessagingTimeout(appElement, AX.messagingTimeout)
+        guard let focused = AX.focusedUIElement(of: appElement) else { return }
+        if !CFEqual(focused, entry.element) {
+            throw ToolFailure(
+                ToolErrorCode.targetChanged,
+                "Keyboard focus is not on the intended field. Read the screen again."
+            )
+        }
+    }
+
+    /// Verifies the app, window and focused editor are unchanged before each
+    /// typing or Return step. Losing focus stops the draft instead of typing
+    /// into another field.
+    private func verifyDraftFocus(
+        targetEntry: ElementStore.Entry?,
+        identity: EditorIdentity?,
+        startPID: pid_t?
+    ) throws {
+        let frontPID = NSWorkspace.shared.frontmostApplication?.processIdentifier
+        if let startPID, frontPID != startPID {
+            throw ToolFailure(ToolErrorCode.targetChanged, "The frontmost app changed while typing.")
+        }
+        if let currentPID = store.currentPID, frontPID != currentPID {
+            throw ToolFailure(ToolErrorCode.targetChanged, "The app from the last read is no longer frontmost.")
+        }
+        guard let identity else { return }
+        let snapshot = currentEditorSnapshot()
+        if snapshot.isSecure {
+            throw ToolFailure(ToolErrorCode.secureField, "The focused element became a secure field.")
+        }
+        if let targetEntry, let element = snapshot.element, !CFEqual(element, targetEntry.element) {
+            throw ToolFailure(
+                ToolErrorCode.targetChanged,
+                "Keyboard focus moved away from the intended field. Typing stopped."
+            )
+        }
+        if snapshot.identity != nil, !DraftGuard.identityMatches(intended: identity, current: snapshot.identity) {
+            // If the editor moved because the window changed, stop as well.
+            throw ToolFailure(
+                ToolErrorCode.targetChanged,
+                "The intended editor or window changed while typing. Typing stopped."
+            )
         }
     }
 
@@ -324,5 +568,21 @@ public final class UITools {
             _ = AX.setElement(appElement, AX.focusedWindowAttr, window)
         }
         return attrOK || appOK
+    }
+
+    /// Cancellable pause: throws `cancelled` instead of swallowing it.
+    private func pause(_ ms: Int) async throws {
+        if Task.isCancelled {
+            throw ToolFailure(ToolErrorCode.cancelled, "The action was cancelled.")
+        }
+        guard ms > 0 else { return }
+        do {
+            try await Task.sleep(for: .milliseconds(ms))
+        } catch {
+            throw ToolFailure(ToolErrorCode.cancelled, "The action was cancelled.")
+        }
+        if Task.isCancelled {
+            throw ToolFailure(ToolErrorCode.cancelled, "The action was cancelled.")
+        }
     }
 }

@@ -64,14 +64,22 @@ public final class PerceptionHub {
     public var onScreenSettled: (() -> Void)?
     public var onScreenMoving: (() -> Void)?
     public var onAXEvent: ((PerceptionEvent) -> Void)?
+    /// Called on the main actor whenever the shared observation state changes
+    /// (app, window, display/scale, permission, secure input or exclusion).
+    public var onObservationChanged: ((_ state: ObservationState, _ change: ObservationChange) -> Void)?
 
     private let observerCenter = AXObserverCenter()
     private let screenWatcher = ScreenWatcher()
+    private var tracker = ObservationTracker()
+    public let exclusions: PrivacyExclusions
+    public private(set) var observation = ObservationState()
+    public private(set) var isRunning = false
     private var cachedDisplay: SCDisplay?
     private var cachedDisplayAt: TimeInterval = 0
     private static let displayCacheLifetime: TimeInterval = 10
 
-    public init() {
+    public init(exclusions: PrivacyExclusions = PrivacyExclusions()) {
+        self.exclusions = exclusions
         observerCenter.onChange = { [weak self] event in
             self?.handleAXEvent(event)
         }
@@ -81,18 +89,43 @@ public final class PerceptionHub {
         screenWatcher.frameProvider = { [weak self] in
             await self?.captureMainDisplayImage()
         }
+        _ = refreshObservation()
     }
 
-    /// Starts Accessibility observation and screen motion polling.
+    /// Starts Accessibility observation and screen motion polling. The
+    /// coordinator calls this only while a session is active, so idle time
+    /// takes no screenshots.
     public func start() {
+        isRunning = true
+        _ = refreshObservation()
         observerCenter.start()
         screenWatcher.start()
     }
 
     /// Stops both observers, keeping callbacks configured for a later start.
     public func stop() {
+        isRunning = false
         observerCenter.stop()
         screenWatcher.stop()
+    }
+
+    /// True while the screen watcher is polling. Used by checks to prove that
+    /// stopping a session leaves no active capture.
+    public var isCapturing: Bool {
+        screenWatcher.isRunning
+    }
+
+    /// Refreshes foreground app, focused window, display/scale and permission
+    /// state. Any change bumps the shared generation and notifies observers.
+    @discardableResult
+    public func refreshObservation() -> ObservationState {
+        let snapshot = ObservationReader.snapshot()
+        let change = tracker.apply(snapshot, excludedApps: exclusions)
+        observation = tracker.state
+        if change.isChange {
+            onObservationChanged?(observation, change)
+        }
+        return observation
     }
 
     /// Stops everything and releases callbacks, cached display and provider.
@@ -105,12 +138,15 @@ public final class PerceptionHub {
         onScreenSettled = nil
         onScreenMoving = nil
         onAXEvent = nil
+        onObservationChanged = nil
         cachedDisplay = nil
         cachedDisplayAt = 0
     }
 
     /// Structural context summary for the engine, capped around 600 chars.
     public func digest() async -> String {
+        let state = refreshObservation()
+        guard !state.excluded, !state.secureInputActive else { return "" }
         let focus = focusSnapshot()
         let tabs = BrowserTabs.listTabs(limitApps: 8)
         return PerceptionDigest.compose(
@@ -125,6 +161,8 @@ public final class PerceptionHub {
     /// Captures the main display, crops `region` (global top-left screen
     /// points), zooms 2x and returns JPEG data.
     public func captureZoom(region: CGRect) async -> Data? {
+        let state = refreshObservation()
+        guard !state.excluded, !state.secureInputActive else { return nil }
         guard CGPreflightScreenCaptureAccess() else { return nil }
         guard let display = await mainDisplay() else { return nil }
         guard let image = await captureImage(display: display) else { return nil }
@@ -153,6 +191,7 @@ public final class PerceptionHub {
             return
         case .appActivated, .focusedWindowChanged, .focusedElementChanged,
              .windowCreated, .titleChanged, .destroyed:
+            _ = refreshObservation()
             let focus = focusSnapshot()
             onFocusChanged?(focus.appName, focus.windowTitle)
         }
@@ -236,8 +275,12 @@ public final class PerceptionHub {
         return display
     }
 
-    private func captureImage(display: SCDisplay) async -> CGImage? {
-        let filter = SCContentFilter(display: display, excludingWindows: [])
+    private func captureImage(display: SCDisplay, excludingApplications: [SCRunningApplication] = []) async -> CGImage? {
+        let filter = SCContentFilter(
+            display: display,
+            excludingApplications: excludingApplications,
+            exceptingWindows: []
+        )
         let configuration = SCStreamConfiguration()
         configuration.width = display.width
         configuration.height = display.height
@@ -249,9 +292,26 @@ public final class PerceptionHub {
         )
     }
 
+    /// Applications whose windows must never contribute to watcher frames:
+    /// Mac's own overlays and any app the user excluded from observation.
+    private func excludedApplications(in content: SCShareableContent) -> [SCRunningApplication] {
+        let ownPID = getpid()
+        return content.applications.filter { app in
+            app.processID == ownPID
+                || exclusions.isExcluded(appName: app.applicationName, bundleID: app.bundleIdentifier)
+        }
+    }
+
     private func captureMainDisplayImage() async -> CGImage? {
-        guard CGPreflightScreenCaptureAccess() else { return nil }
+        guard isRunning, CGPreflightScreenCaptureAccess() else { return nil }
         guard let display = await mainDisplay() else { return nil }
-        return await captureImage(display: display)
+        var excluded: [SCRunningApplication] = []
+        if let content = try? await SCShareableContent.excludingDesktopWindows(
+            false,
+            onScreenWindowsOnly: true
+        ) {
+            excluded = excludedApplications(in: content)
+        }
+        return await captureImage(display: display, excludingApplications: excluded)
     }
 }

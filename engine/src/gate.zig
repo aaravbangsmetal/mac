@@ -124,6 +124,14 @@ fn jsonInt(v: ?std.json.Value) ?i64 {
     };
 }
 
+fn jsonBool(v: ?std.json.Value) ?bool {
+    const value = v orelse return null;
+    return switch (value) {
+        .bool => |b| b,
+        else => null,
+    };
+}
+
 /// Parses "#12" into 12. Anything else is not a target reference.
 pub fn parseTarget(target: []const u8) ?i64 {
     if (target.len < 2 or target[0] != '#') return null;
@@ -232,7 +240,11 @@ pub fn evaluate(name: []const u8, arguments_json: []const u8, screen: *const Scr
         return .{ .action = .ask, .reason = "Run a shell command" };
     }
 
-    const is_click = std.mem.eql(u8, name, "ui_click") or std.mem.eql(u8, name, "ui_press");
+    // State-aware controls press the same kind of labeled elements as
+    // ui_click/ui_press and carry the same asking-first rules.
+    const is_click = std.mem.eql(u8, name, "ui_click") or std.mem.eql(u8, name, "ui_press") or
+        std.mem.eql(u8, name, "ui_toggle") or std.mem.eql(u8, name, "ui_select") or
+        std.mem.eql(u8, name, "ui_expand") or std.mem.eql(u8, name, "ui_collapse");
     if (is_click) {
         // A coordinate or unclassified target could activate a control that
         // requires confirmation or belongs to protected system UI.
@@ -257,7 +269,22 @@ pub fn evaluate(name: []const u8, arguments_json: []const u8, screen: *const Scr
                 }
             }
         }
+        // Sending via Return is consequential: typing and submitting need an
+        // independent decision even without a labeled send button.
+        if (std.mem.eql(u8, name, "ui_type") and (jsonBool(obj.?.get("enter")) orelse false)) {
+            return .{ .action = .ask, .reason = "Press Return after typing, which may send or submit" };
+        }
         return allow_decision;
+    }
+
+    if (std.mem.eql(u8, name, "file_copy")) {
+        const reason = if (obj) |o| blk: {
+            if (jsonString(o.get("mode"))) |mode| {
+                if (std.ascii.eqlIgnoreCase(mode, "move")) break :blk "Move files";
+            }
+            break :blk "Copy files";
+        } else "Copy or move files";
+        return .{ .action = .ask, .reason = reason };
     }
 
     if (std.mem.eql(u8, name, "mcp_call")) {
@@ -483,6 +510,55 @@ test "gate allows ordinary actions" {
     try std.testing.expectEqual(Action.allow, evaluate("browser_tabs", "{}", &map).action);
     try std.testing.expectEqual(Action.allow, evaluate("browser_tab_select", "{\"title\":\"x\"}", &map).action);
     try std.testing.expectEqual(Action.allow, evaluate("skills_list", "{}", &map).action);
+}
+
+test "gate covers native controls, files and gestures" {
+    var map = try testMap();
+    defer map.deinit();
+
+    // New control tools follow the labeled-target rules of ui_click/ui_press.
+    try std.testing.expectEqual(Action.allow, evaluate("ui_toggle", "{\"target\":\"#2\",\"on\":true}", &map).action);
+    try std.testing.expectEqual(Action.ask, evaluate("ui_toggle", "{\"target\":\"#1\"}", &map).action);
+    try std.testing.expectEqual(Action.deny, evaluate("ui_toggle", "{}", &map).action);
+    try std.testing.expectEqual(Action.ask, evaluate("ui_toggle", "{\"target\":\"#3\"}", &map).action);
+    try std.testing.expectEqual(Action.allow, evaluate("ui_select", "{\"target\":\"#2\",\"option\":\"Blue\"}", &map).action);
+    try std.testing.expectEqual(Action.deny, evaluate("ui_select", "{\"option\":\"Blue\"}", &map).action);
+    try std.testing.expectEqual(Action.ask, evaluate("ui_select", "{\"target\":\"#1\",\"option\":\"Blue\"}", &map).action);
+    try std.testing.expectEqual(Action.allow, evaluate("ui_expand", "{\"target\":\"#2\"}", &map).action);
+    try std.testing.expectEqual(Action.allow, evaluate("ui_collapse", "{\"target\":\"#2\"}", &map).action);
+    try std.testing.expectEqual(Action.deny, evaluate("ui_expand", "{\"target\":\"#99\"}", &map).action);
+
+    // ui_type with enter=true needs an independent decision; draft-only does not.
+    try std.testing.expectEqual(Action.allow, evaluate("ui_type", "{\"text\":\"hi\",\"target\":\"#4\"}", &map).action);
+    try std.testing.expectEqual(Action.allow, evaluate("ui_type", "{\"text\":\"hi\",\"target\":\"#4\",\"enter\":false}", &map).action);
+    try std.testing.expectEqual(Action.ask, evaluate("ui_type", "{\"text\":\"hi\",\"target\":\"#4\",\"enter\":true}", &map).action);
+    try std.testing.expectEqual(Action.ask, evaluate("ui_type", "{\"text\":\"hi\",\"enter\":true}", &map).action);
+    try std.testing.expectEqual(Action.allow, evaluate("ui_set_value", "{\"target\":\"#4\",\"value\":\"x\"}", &map).action);
+
+    // File copy/move always asks; read-only and scope tools are allowed.
+    const copy = evaluate("file_copy", "{\"sources\":[\"/tmp/a\"],\"destination\":\"/tmp/b\",\"mode\":\"copy\"}", &map);
+    try std.testing.expectEqual(Action.ask, copy.action);
+    try std.testing.expectEqualStrings("Copy files", copy.reason);
+    const move = evaluate("file_copy", "{\"sources\":[\"/tmp/a\"],\"destination\":\"/tmp/b\",\"mode\":\"move\"}", &map);
+    try std.testing.expectEqual(Action.ask, move.action);
+    try std.testing.expectEqualStrings("Move files", move.reason);
+    try std.testing.expectEqual(Action.ask, evaluate("file_copy", "{}", &map).action);
+    try std.testing.expectEqual(Action.allow, evaluate("file_scope_set", "{}", &map).action);
+    try std.testing.expectEqual(Action.allow, evaluate("file_list", "{\"path\":\"/tmp\"}", &map).action);
+    try std.testing.expectEqual(Action.allow, evaluate("file_read", "{\"path\":\"/tmp/a\"}", &map).action);
+    try std.testing.expectEqual(Action.allow, evaluate("file_open", "{\"path\":\"/tmp/a\"}", &map).action);
+    try std.testing.expectEqual(Action.allow, evaluate("file_clipboard_set", "{\"paths\":[\"/tmp/a\"]}", &map).action);
+
+    // Apps, windows, gestures and overlay tools are allowed by default.
+    for ([_][]const u8{
+        "app_list",         "app_close",       "window_close",     "window_restore",
+        "ui_drag",          "ui_hold",         "ui_move_relative", "draw_stroke",
+        "ui_select_region", "overlay_numbers", "clear_marks",
+    }) |name| {
+        try std.testing.expectEqual(Action.allow, evaluate(name, "{}", &map).action);
+    }
+    try std.testing.expectEqual(Action.allow, evaluate("app_close", "{\"name\":\"Notes\"}", &map).action);
+    try std.testing.expectEqual(Action.allow, evaluate("window_close", "{\"title\":\"Main\"}", &map).action);
 }
 
 test "gate asks for every mcp_call with a bounded reason" {

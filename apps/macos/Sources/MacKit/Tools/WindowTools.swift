@@ -50,6 +50,31 @@ public enum WindowTools {
         return ToolResults.success(["windows": windows])
     }
 
+    /// Lightweight window summaries for the `new_window` wait condition.
+    /// Returns nil when the window server list is unavailable.
+    public static func waitWindows(limit: Int = 80) -> [WaitWindow]? {
+        let ownPID = getpid()
+        let options: CGWindowListOption = [.optionOnScreenOnly, .excludeDesktopElements]
+        guard let raw = CGWindowListCopyWindowInfo(options, kCGNullWindowID) as? [[String: Any]] else {
+            return nil
+        }
+        var result: [WaitWindow] = []
+        for info in raw {
+            guard result.count < limit else { break }
+            let layer = (info[kCGWindowLayer as String] as? NSNumber)?.intValue ?? -1
+            guard layer == 0 else { continue }
+            let ownerPID = (info[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value ?? 0
+            guard ownerPID > 0, ownerPID != ownPID else { continue }
+            let number = (info[kCGWindowNumber as String] as? NSNumber)?.intValue ?? 0
+            guard number > 0 else { continue }
+            let app = (info[kCGWindowOwnerName as String] as? String) ?? ""
+            guard !app.isEmpty else { continue }
+            let title = (info[kCGWindowName as String] as? String) ?? ""
+            result.append(WaitWindow(id: number, app: app, title: title))
+        }
+        return result
+    }
+
     /// Owner pid of the frontmost layer-0 window that is not `excluded`.
     /// Used when Mac's own panel is key and `frontmostApplication` points at
     /// Mac itself.

@@ -614,6 +614,14 @@ pub const Engine = struct {
             self.cfg_api_key.len > 0,
         ) catch return;
         _ = self.emitLocked(null, ev);
+        // Additive readiness event: route requirements and capabilities.
+        if (providers.readiness.encodeRouteReady(event_alloc, self.cfg_provider, .{
+            .base_url = self.cfg_base_url,
+            .model = self.cfg_model,
+            .has_key = self.cfg_api_key.len > 0,
+        })) |ready_ev| {
+            _ = self.emitLocked(null, ready_ev);
+        } else |_| {}
     }
 
     fn handleSessionStart(self: *Engine) void {
@@ -1241,7 +1249,7 @@ fn runTurn(job: *TurnJob) void {
             failTurn(job, oom_notice.code, oom_notice.message, null);
             return;
         },
-        .mock, .codex, .claude, .opencode => "[]",
+        .mock, .codex, .claude, .opencode, .gemini, .grok, .cursor, .kiro, .antigravity, .pi, .freebuff => "[]",
     };
     const fixed_tokens = estimateTextTokens(system_prompt) +| estimateTextTokens(tools_json);
 

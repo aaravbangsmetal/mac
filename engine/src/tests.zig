@@ -7,11 +7,15 @@ test {
     _ = @import("catalog.zig");
     _ = @import("prompt.zig");
     _ = @import("task.zig");
+    _ = @import("providers.zig");
     _ = @import("providers/http.zig");
     _ = @import("providers/openai.zig");
     _ = @import("providers/anthropic.zig");
+    _ = @import("providers/gemini.zig");
+    _ = @import("providers/readiness.zig");
     _ = @import("providers/mock.zig");
     _ = @import("providers/cli.zig");
+    _ = @import("providers/types.zig");
     _ = @import("session.zig");
     _ = @import("abi.zig");
 }

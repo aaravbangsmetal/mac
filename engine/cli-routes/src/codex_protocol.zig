@@ -92,7 +92,19 @@ pub fn encodeInitialize(alloc: Allocator, id: u64) EncodeError![]u8 {
 
 /// Convenience request to begin a conversation thread.
 pub fn encodeThreadStart(alloc: Allocator, id: u64) EncodeError![]u8 {
-    return encodeRequest(alloc, id, "thread/start", "{}");
+    return encodeThreadStartWithModel(alloc, id, null);
+}
+
+/// Begins a thread, optionally requesting a specific model. An empty model is
+/// omitted so the CLI keeps its own configured default.
+pub fn encodeThreadStartWithModel(alloc: Allocator, id: u64, model: ?[]const u8) EncodeError![]u8 {
+    const trimmed = if (model) |m| std.mem.trim(u8, m, " \t\r\n") else "";
+    if (trimmed.len == 0) return encodeRequest(alloc, id, "thread/start", "{}");
+    const model_json = try std.json.Stringify.valueAlloc(alloc, trimmed, .{});
+    defer alloc.free(model_json);
+    const params = try std.fmt.allocPrint(alloc, "{{\"model\":{s}}}", .{model_json});
+    defer alloc.free(params);
+    return encodeRequest(alloc, id, "thread/start", params);
 }
 
 /// Builds a `turn/start` request with one text input. When `thread_id` is

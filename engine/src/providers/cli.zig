@@ -19,10 +19,69 @@ const cli_event = cli_routes.cli_event;
 const codex = cli_routes.codex_protocol;
 const claude = cli_routes.claude_stream;
 const acp = cli_routes.acp;
+const discovery = cli_routes.discovery;
+const catalog = @import("../catalog.zig");
+const json = @import("../json.zig");
 
 pub const total_timeout_ms: i64 = 60_000;
 pub const idle_timeout_ms: i64 = 15_000;
 const wait_slice_ms: u64 = 250;
+
+pub const sentinel_prefix = "MAC_TOOL ";
+const max_tool_calls_per_reply: usize = 16;
+const max_tool_result_chars: usize = 24_000;
+
+/// Resolves the CLI protocol for a route, honoring a `cli_protocol` override.
+pub fn resolveProtocol(config: types.Config) ?discovery.CliProtocol {
+    if (config.cli_protocol.len > 0) {
+        const parsed = discovery.CliProtocol.fromName(config.cli_protocol) orelse return null;
+        return if (parsed == .none) null else parsed;
+    }
+    return config.kind.cliProtocol();
+}
+
+fn tokenIsSafe(text: []const u8) bool {
+    if (text.len == 0 or text.len > 4096) return false;
+    for (text) |c| {
+        if (c <= 0x20 or c == 0x7f) return false;
+    }
+    return true;
+}
+
+/// Validates CLI-route configuration: the command override must be one safe
+/// token (no whitespace or control characters) and a protocol override must
+/// name a supported protocol.
+pub fn validateConfig(config: types.Config) types.Error!void {
+    if (!config.kind.isCli()) return error.BadConfig;
+    if (config.cli_command.len > 0 and !tokenIsSafe(config.cli_command)) return error.BadConfig;
+    if (config.cli_protocol.len > 0 and resolveProtocol(config) == null) return error.BadConfig;
+}
+
+/// Executable for a CLI route: the command override or the route default.
+pub fn resolveCommand(config: types.Config) []const u8 {
+    if (config.cli_command.len > 0) return config.cli_command;
+    if (discovery.findRoute(config.kind.name())) |info| return info.command;
+    return config.kind.name();
+}
+
+/// Builds the full argv (executable plus protocol arguments) for a CLI route.
+/// A non-empty model is passed for protocols that accept a model override:
+/// `--model` for stream-json and `thread/start.model` for app-server.
+pub fn argvFor(alloc: Allocator, config: types.Config) Allocator.Error![]const []const u8 {
+    const protocol = resolveProtocol(config) orelse return error.OutOfMemory;
+    const command = resolveCommand(config);
+    const tail = discovery.defaultCliArgs(protocol);
+    var list: std.ArrayList([]const u8) = .empty;
+    errdefer list.deinit(alloc);
+    try list.append(alloc, command);
+    try list.appendSlice(alloc, tail);
+    const model = std.mem.trim(u8, config.model, " \t\r\n");
+    if (model.len > 0 and protocol == .stream_json) {
+        try list.append(alloc, "--model");
+        try list.append(alloc, model);
+    }
+    return list.toOwnedSlice(alloc);
+}
 
 /// Minimal line-oriented transport. `write_line` sends one encoded message
 /// without a trailing newline; `read_line` returns a line owned by `alloc`
@@ -155,12 +214,9 @@ const ProcessTransport = struct {
     }
 
     fn start(ctx: *const types.Context, kind: types.ProviderKind) types.Error!*ProcessTransport {
-        const argv: []const []const u8 = switch (kind) {
-            .codex => &.{ "codex", "app-server" },
-            .claude => &.{ "claude", "-p", "--input-format", "stream-json", "--output-format", "stream-json" },
-            .opencode => &.{ "opencode", "acp" },
-            else => return error.BadConfig,
-        };
+        _ = kind;
+        const argv = argvFor(ctx.scratch, ctx.config) catch return error.OutOfMemory;
+        defer ctx.scratch.free(argv);
         return startArgv(ctx.io, ctx.scratch, argv);
     }
 
@@ -588,6 +644,9 @@ const Connection = struct {
     gpa: Allocator,
     kind: types.ProviderKind,
     epoch: u64,
+    protocol: discovery.CliProtocol,
+    command: []u8,
+    model: []u8,
     transport: Transport,
     ready: bool = false,
     thread_id: ?[]u8 = null,
@@ -604,11 +663,23 @@ const Connection = struct {
         if (self.transport.kill) |kill| kill(self.transport.ctx);
     }
 
+    /// True when a parked child can serve the current configuration. A
+    /// different route, protocol, command override or model must never reuse
+    /// another profile's child.
+    fn matches(self: *const Connection, kind: types.ProviderKind, protocol: discovery.CliProtocol, command: []const u8, model: []const u8) bool {
+        return self.kind == kind and
+            self.protocol == protocol and
+            std.mem.eql(u8, self.command, command) and
+            std.mem.eql(u8, self.model, model);
+    }
+
     fn close(self: *Connection) void {
         const gpa = self.gpa;
         self.transport.close(self.transport.ctx);
         if (self.thread_id) |thread_id| gpa.free(thread_id);
         if (self.session_id) |session_id| gpa.free(session_id);
+        gpa.free(self.command);
+        gpa.free(self.model);
         gpa.destroy(self);
     }
 };
@@ -680,7 +751,7 @@ pub const Cache = struct {
     }
 };
 
-fn openConnection(ctx: *const types.Context, kind: types.ProviderKind, epoch: u64) types.Error!*Connection {
+fn openConnection(ctx: *const types.Context, kind: types.ProviderKind, epoch: u64, protocol: discovery.CliProtocol) types.Error!*Connection {
     var transport: Transport = undefined;
     if (test_transport) |t| {
         transport = t;
@@ -688,11 +759,30 @@ fn openConnection(ctx: *const types.Context, kind: types.ProviderKind, epoch: u6
         const proc = ProcessTransport.start(ctx, kind) catch |err| return err;
         transport = proc.transport();
     }
-    const conn = ctx.scratch.create(Connection) catch {
+    const command = ctx.scratch.dupe(u8, resolveCommand(ctx.config)) catch {
         transport.close(transport.ctx);
         return error.OutOfMemory;
     };
-    conn.* = .{ .gpa = ctx.scratch, .kind = kind, .epoch = epoch, .transport = transport };
+    const model = ctx.scratch.dupe(u8, std.mem.trim(u8, ctx.config.model, " \t\r\n")) catch {
+        ctx.scratch.free(command);
+        transport.close(transport.ctx);
+        return error.OutOfMemory;
+    };
+    const conn = ctx.scratch.create(Connection) catch {
+        ctx.scratch.free(command);
+        ctx.scratch.free(model);
+        transport.close(transport.ctx);
+        return error.OutOfMemory;
+    };
+    conn.* = .{
+        .gpa = ctx.scratch,
+        .kind = kind,
+        .epoch = epoch,
+        .protocol = protocol,
+        .command = command,
+        .model = model,
+        .transport = transport,
+    };
     return conn;
 }
 
@@ -731,6 +821,249 @@ fn handleAcpPermission(
     const resp = encodeAcpPermission(arena, id, .cancel, null) catch return error.OutOfMemory;
     link.writeLine(resp) catch {};
 }
+
+// --- structured Mac tool round trip ----------------------------------------
+
+const DesktopMode = enum { full, text_only };
+
+fn desktopModeFor(kind: types.ProviderKind) DesktopMode {
+    const info = discovery.findRoute(kind.name()) orelse return .text_only;
+    return if (info.capabilities.desktop_tools == .full) .full else .text_only;
+}
+
+/// Maps a provider-supplied tool identifier onto the engine's catalog action
+/// id by stripping common provider prefixes. Unknown names are returned
+/// unchanged so the session can report `unknown_tool` back to the CLI.
+pub fn mapToolName(input: []const u8) []const u8 {
+    var name = std.mem.trim(u8, input, " \t\r\n");
+    const prefixes = [_][]const u8{ "mac.", "mac__", "functions.", "functions__", "tool.", "tool__" };
+    var changed = true;
+    while (changed) {
+        changed = false;
+        for (prefixes) |prefix| {
+            if (std.mem.startsWith(u8, name, prefix) and name.len > prefix.len) {
+                name = name[prefix.len..];
+                changed = true;
+            }
+        }
+    }
+    return name;
+}
+
+/// Parses one complete `MAC_TOOL {json}` line. Returns null for anything
+/// incomplete or malformed; a malformed line is ordinary text and never a
+/// tool call.
+pub fn parseMacToolLine(alloc: Allocator, raw_line: []const u8) ?types.ToolCall {
+    var line = raw_line;
+    if (line.len > 0 and line[line.len - 1] == '\r') line = line[0 .. line.len - 1];
+    if (!std.mem.startsWith(u8, line, sentinel_prefix)) return null;
+    const payload = std.mem.trim(u8, line[sentinel_prefix.len..], " \t");
+    if (payload.len == 0) return null;
+    var parsed = std.json.parseFromSlice(std.json.Value, alloc, payload, .{}) catch return null;
+    defer parsed.deinit();
+    const root = switch (parsed.value) {
+        .object => |o| o,
+        else => return null,
+    };
+    const id_v = root.get("id") orelse return null;
+    const name_v = root.get("name") orelse return null;
+    const args_v = root.get("arguments") orelse return null;
+    if (id_v != .string or name_v != .string or args_v != .object) return null;
+    if (id_v.string.len == 0 or id_v.string.len > 128) return null;
+    if (name_v.string.len == 0 or name_v.string.len > 128) return null;
+    for (id_v.string) |c| {
+        if (c < 0x20 or c == 0x7f) return null;
+    }
+    const mapped = mapToolName(name_v.string);
+    if (mapped.len == 0) return null;
+    const id_copy = alloc.dupe(u8, id_v.string) catch return null;
+    const name_copy = alloc.dupe(u8, mapped) catch return null;
+    const args_copy = std.json.Stringify.valueAlloc(alloc, args_v, .{}) catch return null;
+    return .{ .id = id_copy, .name = name_copy, .arguments = args_copy };
+}
+
+/// Builds the CLI prompt: a preamble describing whether Mac desktop tools are
+/// available (and the structured MAC_TOOL format plus the catalog), followed
+/// by the labelled conversation including prior MAC_TOOL calls and results.
+fn cliPrompt(alloc: Allocator, messages: []const types.Message, mode: DesktopMode) Allocator.Error![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(alloc);
+    if (mode == .full) {
+        try out.appendSlice(alloc, "Mac desktop tools: to run one, reply with exactly one line in this form:\n");
+        try out.appendSlice(alloc, "MAC_TOOL {\"id\":\"t1\",\"name\":\"screen_read\",\"arguments\":{}}\n");
+        try out.appendSlice(alloc, "The Mac replies with MAC_TOOL_RESULT for that id; then continue. Only a complete MAC_TOOL line with a JSON object arguments is a tool request; ordinary text never runs a tool. Never put MAC_TOOL in progress commentary.\n");
+        try out.appendSlice(alloc, "Tools:\n");
+        for (catalog.tools) |tool| {
+            try out.print(alloc, "- {s}: {s} {s}\n", .{ tool.name, tool.description, tool.schema });
+        }
+        try out.appendSlice(alloc, "\n");
+    } else {
+        try out.appendSlice(alloc, "Mac desktop tools are not available on this route. Reply in text only and never emit MAC_TOOL lines.\n\n");
+    }
+    var first = true;
+    for (messages) |m| {
+        if (m.role == .tool) {
+            if (!first) try out.appendSlice(alloc, "\n\n");
+            try out.appendSlice(alloc, "MAC_TOOL_RESULT {\"id\":");
+            try json.writeJsonString(&out, alloc, m.tool_call_id);
+            try out.print(alloc, ",\"ok\":{s},\"result\":", .{if (m.is_error) "false" else "true"});
+            const truncated = m.text.len > max_tool_result_chars;
+            try json.writeJsonString(&out, alloc, m.text[0..@min(m.text.len, max_tool_result_chars)]);
+            if (truncated) try out.appendSlice(alloc, " ...");
+            try out.append(alloc, '}');
+            first = false;
+            continue;
+        }
+        if (m.role == .user) {
+            if (!first) try out.appendSlice(alloc, "\n\n");
+            try out.appendSlice(alloc, "User: ");
+            try out.appendSlice(alloc, m.text);
+            first = false;
+            continue;
+        }
+        if (m.text.len == 0 and m.tool_calls.len == 0) continue;
+        if (!first) try out.appendSlice(alloc, "\n\n");
+        try out.appendSlice(alloc, "Assistant: ");
+        var wrote = false;
+        if (m.text.len > 0) {
+            try out.appendSlice(alloc, m.text);
+            wrote = true;
+        }
+        for (m.tool_calls) |tc| {
+            if (wrote) try out.append(alloc, '\n');
+            wrote = true;
+            try out.appendSlice(alloc, "MAC_TOOL {\"id\":");
+            try json.writeJsonString(&out, alloc, tc.id);
+            try out.appendSlice(alloc, ",\"name\":");
+            try json.writeJsonString(&out, alloc, tc.name);
+            try out.appendSlice(alloc, ",\"arguments\":");
+            const args = std.mem.trim(u8, tc.arguments, " \t\r\n");
+            if (args.len > 0 and args[0] == '{') {
+                try out.appendSlice(alloc, args);
+            } else {
+                try out.appendSlice(alloc, "{}");
+            }
+            try out.append(alloc, '}');
+        }
+        first = false;
+    }
+    if (out.items.len == 0) try out.appendSlice(alloc, "User:");
+    return out.toOwnedSlice(alloc);
+}
+
+/// Holds back only text that could still be a `MAC_TOOL ` line, emits ordinary
+/// text as deltas, and collects complete structured tool requests. Progress
+/// text and native CLI tool events never reach `calls`.
+const Collector = struct {
+    ctx: *const types.Context,
+    mode: DesktopMode,
+    text: *std.ArrayList(u8),
+    line: std.ArrayList(u8) = .empty,
+    calls: std.ArrayList(types.ToolCall) = .empty,
+    at_line_start: bool = true,
+
+    fn init(ctx: *const types.Context, mode: DesktopMode, text: *std.ArrayList(u8)) Collector {
+        return .{ .ctx = ctx, .mode = mode, .text = text };
+    }
+
+    fn deinit(self: *Collector) void {
+        self.line.deinit(self.ctx.scratch);
+    }
+
+    fn hasCalls(self: *const Collector) bool {
+        return self.calls.items.len > 0;
+    }
+
+    fn emit(self: *Collector, chunk: []const u8) types.Error!void {
+        if (chunk.len == 0) return;
+        self.text.appendSlice(self.ctx.scratch, chunk) catch return error.OutOfMemory;
+        self.ctx.on_delta(self.ctx.on_delta_ctx, chunk);
+    }
+
+    fn feed(self: *Collector, delta: []const u8) types.Error!void {
+        if (delta.len == 0) return;
+        if (self.mode != .full or self.hasCalls()) {
+            try self.emit(delta);
+            return;
+        }
+        if (!self.at_line_start) {
+            if (std.mem.indexOfScalar(u8, delta, '\n')) |nl| {
+                try self.emit(delta[0 .. nl + 1]);
+                self.at_line_start = true;
+                const rest = delta[nl + 1 ..];
+                if (rest.len > 0) {
+                    self.line.appendSlice(self.ctx.scratch, rest) catch return error.OutOfMemory;
+                    try self.drain(false);
+                }
+            } else {
+                try self.emit(delta);
+            }
+            return;
+        }
+        self.line.appendSlice(self.ctx.scratch, delta) catch return error.OutOfMemory;
+        try self.drain(false);
+    }
+
+    fn finish(self: *Collector) types.Error!void {
+        if (self.mode != .full or self.hasCalls()) return;
+        try self.drain(true);
+    }
+
+    fn couldBeSentinel(buf: []const u8) bool {
+        if (buf.len > sentinel_prefix.len) return std.mem.startsWith(u8, buf, sentinel_prefix);
+        return std.mem.startsWith(u8, sentinel_prefix, buf);
+    }
+
+    fn drop(self: *Collector, count: usize) void {
+        const rest = self.line.items.len - count;
+        std.mem.copyForwards(u8, self.line.items[0..rest], self.line.items[count..]);
+        self.line.items.len = rest;
+    }
+
+    fn drain(self: *Collector, final: bool) types.Error!void {
+        while (self.line.items.len > 0 and !self.hasCalls()) {
+            if (std.mem.indexOfScalar(u8, self.line.items, '\n')) |nl| {
+                if (self.calls.items.len < max_tool_calls_per_reply) {
+                    if (parseMacToolLine(self.ctx.alloc, self.line.items[0..nl])) |call| {
+                        self.calls.append(self.ctx.alloc, call) catch return error.OutOfMemory;
+                        self.drop(nl + 1);
+                        self.at_line_start = true;
+                        continue;
+                    }
+                }
+                try self.emit(self.line.items[0 .. nl + 1]);
+                self.drop(nl + 1);
+                self.at_line_start = true;
+                continue;
+            }
+            if (final) {
+                if (self.calls.items.len < max_tool_calls_per_reply) {
+                    if (parseMacToolLine(self.ctx.alloc, self.line.items)) |call| {
+                        self.calls.append(self.ctx.alloc, call) catch return error.OutOfMemory;
+                        self.line.clearRetainingCapacity();
+                        break;
+                    }
+                }
+                try self.emit(self.line.items);
+                self.line.clearRetainingCapacity();
+                self.at_line_start = false;
+                break;
+            }
+            if (self.line.items.len > 32 * 1024 or !couldBeSentinel(self.line.items)) {
+                try self.emit(self.line.items);
+                self.line.clearRetainingCapacity();
+                self.at_line_start = false;
+            }
+            break;
+        }
+    }
+
+    fn response(self: *Collector, ctx: *const types.Context) types.Error!types.Response {
+        const out_text = ctx.alloc.dupe(u8, self.text.items) catch return error.OutOfMemory;
+        const calls = ctx.alloc.dupe(types.ToolCall, self.calls.items) catch return error.OutOfMemory;
+        return .{ .text = out_text, .tool_calls = calls };
+    }
+};
 
 // --- route state machines ---------------------------------------------------
 
@@ -787,7 +1120,7 @@ fn ensureCodexReady(ctx: *const types.Context, c: *Connection, link: *Conn, trac
     {
         var arena = std.heap.ArenaAllocator.init(gpa);
         defer arena.deinit();
-        const msg = codex.encodeThreadStart(arena.allocator(), thread_req) catch return error.OutOfMemory;
+        const msg = codex.encodeThreadStartWithModel(arena.allocator(), thread_req, if (c.model.len > 0) c.model else null) catch return error.OutOfMemory;
         try link.writeLine(msg);
     }
     while (true) {
@@ -839,6 +1172,8 @@ fn runCodex(
 ) types.Error!types.Response {
     try ensureCodexReady(ctx, c, link, tracker, text);
     const gpa = ctx.scratch;
+    var collector = Collector.init(ctx, desktopModeFor(c.kind), text);
+    defer collector.deinit();
     const turn_req = c.allocId();
     {
         var arena = std.heap.ArenaAllocator.init(gpa);
@@ -865,8 +1200,15 @@ fn runCodex(
             else => continue,
         };
         switch (ev) {
-            .text_delta => |delta| try appendDelta(ctx, text, delta),
-            .turn_done => return finishResponse(ctx, text),
+            .text_delta => |delta| {
+                try collector.feed(delta);
+                if (collector.hasCalls()) return collector.response(ctx);
+            },
+            .turn_done => {
+                try collector.finish();
+                if (collector.hasCalls()) return collector.response(ctx);
+                return finishResponse(ctx, text);
+            },
             .error_code => |code| return mapErrorCode(code),
             .tool_call => |call| tracker.toolStarted(call.id, call.kind),
             .tool_result => |res| tracker.toolFinished(res.id, res.ok),
@@ -883,8 +1225,11 @@ fn runClaude(
     tracker: *StepTracker,
     prompt: []const u8,
     text: *std.ArrayList(u8),
+    mode: DesktopMode,
 ) types.Error!types.Response {
     const gpa = ctx.scratch;
+    var collector = Collector.init(ctx, mode, text);
+    defer collector.deinit();
     {
         var line_arena = std.heap.ArenaAllocator.init(gpa);
         defer line_arena.deinit();
@@ -904,10 +1249,15 @@ fn runClaude(
         };
         for (events.items) |ev| {
             switch (ev) {
-                .text => |t| try appendDelta(ctx, text, t),
+                .text => |t| {
+                    try collector.feed(t);
+                    if (collector.hasCalls()) return collector.response(ctx);
+                },
                 .tool_use => |call| tracker.toolStarted(call.id, call.kind),
                 .tool_result => |res| tracker.toolFinished(res.id, res.ok),
                 .result => |res| {
+                    try collector.finish();
+                    if (collector.hasCalls()) return collector.response(ctx);
                     if (!res.ok) return mapErrorCode(res.error_kind orelse "provider_error");
                     if (text.items.len == 0) {
                         if (res.text) |rt| try appendDelta(ctx, text, rt);
@@ -992,6 +1342,8 @@ fn runOpencode(
 ) types.Error!types.Response {
     const session_id = try ensureOpencodeReady(ctx, c, link);
     const gpa = ctx.scratch;
+    var collector = Collector.init(ctx, desktopModeFor(c.kind), text);
+    defer collector.deinit();
     const prompt_id = c.allocId();
     {
         var arena = std.heap.ArenaAllocator.init(gpa);
@@ -1011,11 +1363,16 @@ fn runOpencode(
             else => continue,
         };
         switch (ev) {
-            .agent_text => |t| try appendDelta(ctx, text, t),
+            .agent_text => |t| {
+                try collector.feed(t);
+                if (collector.hasCalls()) return collector.response(ctx);
+            },
             .permission_request => |req| try handleAcpPermission(ctx, link, req.id, req.title, req.allow_option_id, req.reject_option_id, la),
             .tool_call => |call| tracker.toolStarted(call.id, call.kind),
             .tool_call_update => |update| tracker.toolStatus(update.id, update.status),
             .done => |reason| {
+                try collector.finish();
+                if (collector.hasCalls()) return collector.response(ctx);
                 if (reason) |r| {
                     if (std.mem.eql(u8, r, "cancelled")) {
                         if (link.should_cancel(link.cancel_ctx)) return error.Cancelled;
@@ -1038,18 +1395,22 @@ fn runOpencode(
 pub fn stream(ctx: *const types.Context) types.Error!types.Response {
     if (test_force_spawn_error) |err| return err;
     const kind = ctx.config.kind;
-    switch (kind) {
-        .codex, .claude, .opencode => {},
-        else => return error.BadConfig,
-    }
+    if (!kind.isCli()) return error.BadConfig;
+    validateConfig(ctx.config) catch |err| return err;
+    const protocol = resolveProtocol(ctx.config) orelse return error.BadConfig;
+    const mode = desktopModeFor(kind);
+    const command = resolveCommand(ctx.config);
+    const model = std.mem.trim(u8, ctx.config.model, " \t\r\n");
 
     var prompt_arena = std.heap.ArenaAllocator.init(ctx.scratch);
     defer prompt_arena.deinit();
-    const prompt = promptText(prompt_arena.allocator(), ctx.messages) catch return error.OutOfMemory;
+    const prompt = cliPrompt(prompt_arena.allocator(), ctx.messages, mode) catch return error.OutOfMemory;
     if (prompt.len == 0) return error.ProviderError;
 
     const cache: ?*Cache = if (ctx.cli_cache) |p| @ptrCast(@alignCast(p)) else null;
-    const reusable = kind == .codex or kind == .opencode;
+    // Only protocols with a reusable server-side session keep a warm child;
+    // stream-json runs one child per call.
+    const reusable = protocol == .app_server or protocol == .acp;
     var cache_owned = false;
     var conn: *Connection = undefined;
     if (cache) |c| {
@@ -1057,27 +1418,27 @@ pub fn stream(ctx: *const types.Context) types.Error!types.Response {
             cache_owned = true;
             const epoch = c.epoch.load(.acquire);
             if (c.detachForOwner()) |old| {
-                if (old.kind == kind and old.epoch == epoch and !c.closed.load(.acquire)) {
+                if (old.matches(kind, protocol, command, model) and old.epoch == epoch and !c.closed.load(.acquire)) {
                     conn = old;
                 } else {
                     old.close();
-                    conn = openConnection(ctx, kind, epoch) catch |err| {
+                    conn = openConnection(ctx, kind, epoch, protocol) catch |err| {
                         c.busy.store(false, .release);
                         return err;
                     };
                 }
             } else {
-                conn = openConnection(ctx, kind, epoch) catch |err| {
+                conn = openConnection(ctx, kind, epoch, protocol) catch |err| {
                     c.busy.store(false, .release);
                     return err;
                 };
             }
             c.install(conn);
         } else {
-            conn = openConnection(ctx, kind, 0) catch |err| return err;
+            conn = openConnection(ctx, kind, 0, protocol) catch |err| return err;
         }
     } else {
-        conn = openConnection(ctx, kind, 0) catch |err| return err;
+        conn = openConnection(ctx, kind, 0, protocol) catch |err| return err;
     }
 
     var tracker = StepTracker.init(ctx);
@@ -1087,16 +1448,20 @@ pub fn stream(ctx: *const types.Context) types.Error!types.Response {
     var link = Conn.init(conn.transport, ctx);
     var text: std.ArrayList(u8) = .empty;
     defer text.deinit(ctx.scratch);
-    const result = switch (kind) {
-        .codex => runCodex(ctx, conn, &link, &tracker, prompt, &text),
-        .claude => runClaude(ctx, &link, &tracker, prompt, &text),
-        .opencode => runOpencode(ctx, conn, &link, &tracker, prompt, &text),
-        else => error.BadConfig,
+    const result = switch (protocol) {
+        .app_server => runCodex(ctx, conn, &link, &tracker, prompt, &text),
+        .stream_json => runClaude(ctx, &link, &tracker, prompt, &text, mode),
+        .acp => runOpencode(ctx, conn, &link, &tracker, prompt, &text),
+        .none => error.BadConfig,
     };
     if (result) |resp| {
         tracker.work("done");
+        // A reply carrying a Mac tool request leaves the CLI turn pending; the
+        // child is closed and the next call resumes with the result appended
+        // to the conversation instead of reusing a half-finished session.
+        const keep = resp.tool_calls.len == 0;
         if (cache) |c| {
-            if (cache_owned) c.release(conn, true) else conn.close();
+            if (cache_owned) c.release(conn, keep) else conn.close();
         } else {
             conn.close();
         }
@@ -1148,6 +1513,11 @@ const FakeScript = struct {
     codex_tools: bool = false,
     codex_approval: bool = false,
     acp_tools: bool = false,
+    tool_name: ?[]const u8 = null,
+    tool_arguments: []const u8 = "{}",
+    tool_id: []const u8 = "mt1",
+    silent: bool = false,
+    protocol_override: ?discovery.CliProtocol = null,
     queued: std.ArrayList([]u8) = .empty,
     writes: std.ArrayList([]u8) = .empty,
 
@@ -1163,11 +1533,56 @@ const FakeScript = struct {
         self.queued.append(self.gpa, copy) catch @panic("out of memory");
     }
 
-    fn write(ctx: *anyopaque, line: []const u8) anyerror!void {
-        const self: *FakeScript = @ptrCast(@alignCast(ctx));
+    fn clearQueued(self: *FakeScript) void {
+        for (self.queued.items) |line| self.gpa.free(line);
+        self.queued.clearRetainingCapacity();
+    }
+
+    fn effectiveProtocol(self: *const FakeScript) discovery.CliProtocol {
+        if (self.protocol_override) |p| return p;
+        return self.kind.cliProtocol() orelse .none;
+    }
+
+    fn recordWrite(self: *FakeScript, line: []const u8) anyerror!void {
         const copy = try self.gpa.dupe(u8, line);
         errdefer self.gpa.free(copy);
         try self.writes.append(self.gpa, copy);
+    }
+
+    /// Builds the text the fake agent says for a turn write. A prompt that
+    /// carries a MAC_TOOL_RESULT gets the final reply; otherwise a configured
+    /// tool request is emitted as a complete structured line.
+    fn turnText(self: *FakeScript, written: []const u8, buf: *std.ArrayList(u8)) void {
+        if (self.tool_name) |name| {
+            if (std.mem.indexOf(u8, written, "MAC_TOOL_RESULT {") == null) {
+                buf.print(self.gpa, "MAC_TOOL {{\"id\":\"{s}\",\"name\":\"{s}\",\"arguments\":{s}}}\n", .{ self.tool_id, name, self.tool_arguments }) catch {};
+                return;
+            }
+            buf.appendSlice(self.gpa, "After tool result") catch {};
+            return;
+        }
+        buf.appendSlice(self.gpa, "Hello ") catch {};
+    }
+
+    fn jsonStringFor(self: *FakeScript, buf: *std.ArrayList(u8), text: []const u8) void {
+        var b = json.Builder.init(self.gpa);
+        defer b.deinit();
+        b.str(text) catch return;
+        buf.appendSlice(self.gpa, b.list.items) catch {};
+    }
+
+    fn assistantLine(self: *FakeScript, text: []const u8) []u8 {
+        var own: std.ArrayList(u8) = .empty;
+        defer own.deinit(self.gpa);
+        self.jsonStringFor(&own, text);
+        const line = std.fmt.allocPrint(self.gpa, "{{\"type\":\"assistant\",\"message\":{{\"content\":[{{\"type\":\"text\",\"text\":{s}}}]}}}}", .{own.items}) catch @panic("out of memory");
+        return line;
+    }
+
+    fn write(ctx: *anyopaque, line: []const u8) anyerror!void {
+        const self: *FakeScript = @ptrCast(@alignCast(ctx));
+        try self.recordWrite(line);
+        if (self.silent) return;
 
         var arena = std.heap.ArenaAllocator.init(self.gpa);
         defer arena.deinit();
@@ -1176,17 +1591,30 @@ const FakeScript = struct {
             .object => |o| o,
             else => return error.BadTestLine,
         };
-        if (self.kind == .claude) {
+        const proto = self.effectiveProtocol();
+        if (proto == .stream_json) {
+            self.clearQueued();
             self.push("{\"type\":\"system\",\"subtype\":\"init\",\"session_id\":\"sess_1\"}");
+            if (self.tool_name != null) {
+                var text: std.ArrayList(u8) = .empty;
+                defer text.deinit(self.gpa);
+                self.turnText(line, &text);
+                const assistant = self.assistantLine(text.items);
+                defer self.gpa.free(assistant);
+                self.push(assistant);
+                self.push("{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"result\":\"done\"}");
+                return;
+            }
             self.push("{\"type\":\"assistant\",\"message\":{\"content\":[{\"type\":\"text\",\"text\":\"Hello \"},{\"type\":\"text\",\"text\":\"world\"}]}}");
             self.push("{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"result\":\"Hello world\"}");
             return;
         }
         const method = jsonStringField(root, "method") orelse return;
 
-        switch (self.kind) {
-            .codex => {
+        switch (proto) {
+            .app_server => {
                 if (std.mem.eql(u8, method, "initialize")) {
+                    self.clearQueued();
                     self.push("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"userAgent\":\"test\"}}");
                 } else if (std.mem.eql(u8, method, "thread/start")) {
                     self.push("{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"thread\":{\"id\":\"thr_test\"}}}");
@@ -1199,13 +1627,26 @@ const FakeScript = struct {
                         self.push("{\"method\":\"item/started\",\"params\":{\"item\":{\"type\":\"commandExecution\",\"id\":\"item_1\",\"command\":\"ls -la\",\"status\":\"inProgress\"}}}");
                         self.push("{\"method\":\"item/completed\",\"params\":{\"item\":{\"type\":\"commandExecution\",\"id\":\"item_1\",\"command\":\"ls -la\",\"status\":\"completed\",\"aggregatedOutput\":\"secret-output\",\"exitCode\":0}}}");
                     }
-                    self.push("{\"method\":\"item/agentMessage/delta\",\"params\":{\"delta\":\"Done \"}}");
-                    self.push("{\"method\":\"item/agentMessage/delta\",\"params\":{\"delta\":\"in codex\"}}");
+                    if (self.tool_name != null) {
+                        var text: std.ArrayList(u8) = .empty;
+                        defer text.deinit(self.gpa);
+                        self.turnText(line, &text);
+                        var delta: std.ArrayList(u8) = .empty;
+                        defer delta.deinit(self.gpa);
+                        delta.appendSlice(self.gpa, "{\"method\":\"item/agentMessage/delta\",\"params\":{\"delta\":") catch {};
+                        self.jsonStringFor(&delta, text.items);
+                        delta.appendSlice(self.gpa, "}}") catch {};
+                        self.push(delta.items);
+                    } else {
+                        self.push("{\"method\":\"item/agentMessage/delta\",\"params\":{\"delta\":\"Done \"}}");
+                        self.push("{\"method\":\"item/agentMessage/delta\",\"params\":{\"delta\":\"in codex\"}}");
+                    }
                     self.push("{\"method\":\"turn/completed\",\"params\":{\"turn\":{\"status\":\"completed\"}}}");
                 }
             },
-            .opencode => {
+            .acp => {
                 if (std.mem.eql(u8, method, "initialize")) {
+                    self.clearQueued();
                     self.push("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":1,\"agentCapabilities\":{}}}");
                 } else if (std.mem.eql(u8, method, "session/new")) {
                     self.push("{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"sessionId\":\"sess_1\"}}");
@@ -1215,7 +1656,19 @@ const FakeScript = struct {
                         self.push("{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"sess_1\",\"update\":{\"sessionUpdate\":\"tool_call\",\"toolCallId\":\"tc_1\",\"title\":\"Run shell\",\"kind\":\"execute\",\"rawInput\":{\"command\":\"ls -la\"}}}}");
                         self.push("{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"sess_1\",\"update\":{\"sessionUpdate\":\"tool_call_update\",\"toolCallId\":\"tc_1\",\"status\":\"completed\",\"content\":{\"type\":\"text\",\"text\":\"secret-output\"}}}}");
                     }
-                    self.push("{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"sess_1\",\"update\":{\"sessionUpdate\":\"agent_message_chunk\",\"content\":{\"type\":\"text\",\"text\":\"Hi from acp\"}}}}");
+                    if (self.tool_name != null) {
+                        var text: std.ArrayList(u8) = .empty;
+                        defer text.deinit(self.gpa);
+                        self.turnText(line, &text);
+                        var chunk: std.ArrayList(u8) = .empty;
+                        defer chunk.deinit(self.gpa);
+                        chunk.appendSlice(self.gpa, "{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"sess_1\",\"update\":{\"sessionUpdate\":\"agent_message_chunk\",\"content\":{\"type\":\"text\",\"text\":") catch {};
+                        self.jsonStringFor(&chunk, text.items);
+                        chunk.appendSlice(self.gpa, "}}}}") catch {};
+                        self.push(chunk.items);
+                    } else {
+                        self.push("{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"sess_1\",\"update\":{\"sessionUpdate\":\"agent_message_chunk\",\"content\":{\"type\":\"text\",\"text\":\"Hi from acp\"}}}}");
+                    }
                     self.push("{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{\"stopReason\":\"end_turn\"}}");
                 }
             },
@@ -1581,4 +2034,327 @@ test "codex route reuses one child and thread across turns" {
     try testing.expectEqual(@as(usize, 1), countWrites(&fake, "\"method\":\"thread/start\""));
     try testing.expectEqual(@as(usize, 2), countWrites(&fake, "\"method\":\"turn/start\""));
     try testing.expectEqual(@as(usize, 2), countWrites(&fake, "\"threadId\":\"thr_test\""));
+}
+
+// --- structured Mac tool round-trip tests -----------------------------------
+
+test "MAC_TOOL parser accepts complete requests and rejects malformed lines" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const ok = parseMacToolLine(a, "MAC_TOOL {\"id\":\"t1\",\"name\":\"screen_read\",\"arguments\":{\"app\":\"Notes\"}}");
+    try testing.expect(ok != null);
+    try testing.expectEqualStrings("t1", ok.?.id);
+    try testing.expectEqualStrings("screen_read", ok.?.name);
+    try testing.expectEqualStrings("{\"app\":\"Notes\"}", ok.?.arguments);
+
+    // Provider prefixes map onto the engine catalog action id.
+    const aliased = parseMacToolLine(a, "MAC_TOOL {\"id\":\"t2\",\"name\":\"functions.ui_press\",\"arguments\":{\"target\":\"#3\"}}");
+    try testing.expectEqualStrings("ui_press", aliased.?.name);
+    const prefixed = parseMacToolLine(a, "MAC_TOOL {\"id\":\"t3\",\"name\":\"mac__shell_run\",\"arguments\":{\"command\":\"ls\"}}");
+    try testing.expectEqualStrings("shell_run", prefixed.?.name);
+
+    // Missing/negative cases are ordinary text, never a tool call.
+    try testing.expect(parseMacToolLine(a, "MAC_TOOL {\"id\":\"t4\",\"name\":\"screen_read\"}") == null);
+    try testing.expect(parseMacToolLine(a, "MAC_TOOL {\"id\":\"t5\",\"name\":\"screen_read\",\"arguments\":[]}") == null);
+    try testing.expect(parseMacToolLine(a, "MAC_TOOL {\"name\":\"screen_read\",\"arguments\":{}}") == null);
+    try testing.expect(parseMacToolLine(a, "MAC_TOOL {\"id\":\"\",\"name\":\"screen_read\",\"arguments\":{}}") == null);
+    try testing.expect(parseMacToolLine(a, "MAC_TOOL {\"id\":\"t6\",\"name\":\"screen_read\",\"arguments\":{") == null);
+    try testing.expect(parseMacToolLine(a, "MAC_TOOL not json") == null);
+    try testing.expect(parseMacToolLine(a, "Progress: MAC_TOOL {\"id\":\"t7\",\"name\":\"screen_read\",\"arguments\":{}}") == null);
+    try testing.expect(parseMacToolLine(a, "MAC_TOOL_RESULT {\"id\":\"t1\",\"ok\":true}") == null);
+    try testing.expect(parseMacToolLine(a, "MAC_TOOLX {\"id\":\"t8\",\"name\":\"screen_read\",\"arguments\":{}}") == null);
+
+    // Unknown but well-formed names pass through so the session can return
+    // unknown_tool to the CLI instead of silently dropping the call.
+    const unknown = parseMacToolLine(a, "MAC_TOOL {\"id\":\"t9\",\"name\":\"not_a_tool\",\"arguments\":{}}");
+    try testing.expectEqualStrings("not_a_tool", unknown.?.name);
+    try testing.expectEqualStrings("{}", unknown.?.arguments);
+    try testing.expectEqualStrings("screen_read", mapToolName("mac.screen_read"));
+    try testing.expectEqualStrings("screen_read", mapToolName("screen_read"));
+}
+
+test "cli prompt carries the catalog and prior tool results only in full mode" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const messages = [_]types.Message{
+        .{ .role = .user, .text = "open Notes" },
+        .{ .role = .assistant, .text = "reading", .tool_calls = &.{.{ .id = "mt1", .name = "screen_read", .arguments = "{}" }} },
+        .{ .role = .tool, .tool_call_id = "mt1", .tool_name = "screen_read", .text = "Screen: Notes", .is_error = false },
+    };
+    const full = try cliPrompt(a, &messages, .full);
+    try testing.expect(std.mem.indexOf(u8, full, "MAC_TOOL {\"id\":\"t1\",\"name\":\"screen_read\",\"arguments\":{}}") != null);
+    try testing.expect(std.mem.indexOf(u8, full, "- screen_read:") != null);
+    try testing.expect(std.mem.indexOf(u8, full, "MAC_TOOL_RESULT {\"id\":\"mt1\",\"ok\":true,\"result\":\"Screen: Notes\"}") != null);
+    try testing.expect(std.mem.indexOf(u8, full, "Assistant: reading\nMAC_TOOL {\"id\":\"mt1\",\"name\":\"screen_read\",\"arguments\":{}}") != null);
+
+    const limited = try cliPrompt(a, &messages, .text_only);
+    try testing.expect(std.mem.indexOf(u8, limited, "not available") != null);
+    try testing.expect(std.mem.indexOf(u8, limited, "Tools:\n") == null);
+    try testing.expect(std.mem.indexOf(u8, limited, "- screen_read:") == null);
+    try testing.expect(std.mem.indexOf(u8, limited, "available on this route") != null);
+    try testing.expect(std.mem.indexOf(u8, limited, "MAC_TOOL_RESULT") != null);
+
+    // Oversized tool results are bounded.
+    var big: [30000]u8 = undefined;
+    @memset(&big, 'x');
+    const long_msgs = [_]types.Message{
+        .{ .role = .tool, .tool_call_id = "m", .tool_name = "screen_read", .text = &big },
+    };
+    const bounded = try cliPrompt(a, &long_msgs, .full);
+    const empty_base = try cliPrompt(a, &.{}, .full);
+    try testing.expect(bounded.len < empty_base.len + max_tool_result_chars + 500);
+}
+
+fn cliTestConfig(kind: types.ProviderKind) types.Config {
+    return .{ .kind = kind };
+}
+
+fn testContextWith(
+    arena: Allocator,
+    config: types.Config,
+    messages: []const types.Message,
+    deltas: *std.ArrayList(u8),
+    cancel_flag: ?*bool,
+) types.Context {
+    const Cancel = struct {
+        fn f(ctx: ?*anyopaque) bool {
+            const flag: *bool = @ptrCast(@alignCast(ctx.?));
+            return flag.*;
+        }
+    };
+    return .{
+        .alloc = arena,
+        .io = testing.io,
+        .client = undefined,
+        .config = config,
+        .system_prompt = "",
+        .messages = messages,
+        .tools_json = "[]",
+        .on_delta = struct {
+            fn f(ctx: ?*anyopaque, delta: []const u8) void {
+                const list: *std.ArrayList(u8) = @ptrCast(@alignCast(ctx.?));
+                list.appendSlice(testing.allocator, delta) catch {};
+            }
+        }.f,
+        .on_delta_ctx = deltas,
+        .should_cancel = if (cancel_flag != null) Cancel.f else struct {
+            fn f(_: ?*anyopaque) bool {
+                return false;
+            }
+        }.f,
+        .cancel_ctx = cancel_flag,
+        .scratch = testing.allocator,
+    };
+}
+
+test "cli argv builds defaults, model override and generic route overrides" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const codex_argv = try argvFor(a, cliTestConfig(.codex));
+    try testing.expectEqual(@as(usize, 2), codex_argv.len);
+    try testing.expectEqualStrings("codex", codex_argv[0]);
+    try testing.expectEqualStrings("app-server", codex_argv[1]);
+
+    const claude_argv = try argvFor(a, cliTestConfig(.claude));
+    try testing.expectEqualStrings("claude", claude_argv[0]);
+    try testing.expectEqualStrings("-p", claude_argv[1]);
+    try testing.expectEqualStrings("stream-json", claude_argv[3]);
+
+    const opencode = try argvFor(a, cliTestConfig(.opencode));
+    try testing.expectEqualStrings("opencode", opencode[0]);
+    try testing.expectEqualStrings("acp", opencode[1]);
+
+    const generic = try argvFor(a, .{ .kind = .cursor, .cli_command = "/opt/tools/cursor-agent", .cli_protocol = "acp", .model = "m" });
+    try testing.expectEqual(@as(usize, 2), generic.len);
+    try testing.expectEqualStrings("/opt/tools/cursor-agent", generic[0]);
+    try testing.expectEqualStrings("acp", generic[1]);
+
+    const with_model = try argvFor(a, .{ .kind = .claude, .model = "sonnet" });
+    try testing.expectEqualStrings("--model", with_model[with_model.len - 2]);
+    try testing.expectEqualStrings("sonnet", with_model[with_model.len - 1]);
+
+    // Validation rejects unsafe commands and unknown protocol overrides.
+    try validateConfig(cliTestConfig(.codex));
+    try validateConfig(.{ .kind = .kiro, .cli_command = "my-cli", .cli_protocol = "stream-json" });
+    try testing.expectError(error.BadConfig, validateConfig(.{ .kind = .codex, .cli_command = "codex --flag" }));
+    try testing.expectError(error.BadConfig, validateConfig(.{ .kind = .codex, .cli_command = "bad\ncmd" }));
+    try testing.expectError(error.BadConfig, validateConfig(.{ .kind = .codex, .cli_protocol = "bogus" }));
+}
+
+fn runRoundTrip(kind: types.ProviderKind) !void {
+    var fake = FakeScript{ .gpa = testing.allocator, .kind = kind, .tool_name = "screen_read", .tool_arguments = "{\"app\":\"Notes\"}" };
+    defer fake.deinit();
+    test_transport = fake.transport();
+    defer test_transport = null;
+
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var deltas: std.ArrayList(u8) = .empty;
+    defer deltas.deinit(testing.allocator);
+    const messages = [_]types.Message{.{ .role = .user, .text = "look at the screen" }};
+    const ctx1 = testContextWith(arena.allocator(), cliTestConfig(kind), &messages, &deltas, null);
+    const first = try stream(&ctx1);
+    try testing.expectEqual(@as(usize, 1), first.tool_calls.len);
+    try testing.expectEqualStrings("mt1", first.tool_calls[0].id);
+    try testing.expectEqualStrings("screen_read", first.tool_calls[0].name);
+    try testing.expectEqualStrings("{\"app\":\"Notes\"}", first.tool_calls[0].arguments);
+    // The sentinel line itself is never shown as reply text.
+    try testing.expect(std.mem.indexOf(u8, first.text, "MAC_TOOL") == null);
+
+    // Continue in the same Mac turn with the structured tool result.
+    var continuation = std.ArrayList(types.Message).empty;
+    defer continuation.deinit(testing.allocator);
+    try continuation.append(testing.allocator, messages[0]);
+    try continuation.append(testing.allocator, .{ .role = .assistant, .text = first.text, .tool_calls = first.tool_calls });
+    try continuation.append(testing.allocator, .{
+        .role = .tool,
+        .tool_call_id = "mt1",
+        .tool_name = "screen_read",
+        .text = "Screen: Notes — Draft",
+    });
+    const ctx2 = testContextWith(arena.allocator(), cliTestConfig(kind), continuation.items, &deltas, null);
+    const second = try stream(&ctx2);
+    try testing.expectEqual(@as(usize, 0), second.tool_calls.len);
+    try testing.expectEqualStrings("After tool result", second.text);
+    try testing.expect(writeContains(&fake, "MAC_TOOL_RESULT"));
+    try testing.expect(writeContains(&fake, "Screen: Notes"));
+}
+
+test "codex, claude and opencode complete a Mac tool round trip in one turn" {
+    try runRoundTrip(.codex);
+    try runRoundTrip(.claude);
+    try runRoundTrip(.opencode);
+}
+
+test "a Mac tool request closes the warm child so tool results resume cleanly" {
+    var fake = FakeScript{ .gpa = testing.allocator, .kind = .codex, .tool_name = "screen_read" };
+    defer fake.deinit();
+    test_transport = fake.transport();
+    defer test_transport = null;
+
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var deltas: std.ArrayList(u8) = .empty;
+    defer deltas.deinit(testing.allocator);
+    var cache = Cache.init(testing.io);
+    defer cache.deinit();
+
+    const messages = [_]types.Message{.{ .role = .user, .text = "look" }};
+    var ctx = testContextWith(arena.allocator(), cliTestConfig(.codex), &messages, &deltas, null);
+    ctx.cli_cache = @ptrCast(&cache);
+    const first = try stream(&ctx);
+    try testing.expectEqual(@as(usize, 1), first.tool_calls.len);
+    try testing.expect(cache.conn == null);
+
+    const continuation = [_]types.Message{
+        messages[0],
+        .{ .role = .assistant, .tool_calls = first.tool_calls },
+        .{ .role = .tool, .tool_call_id = "mt1", .tool_name = "screen_read", .text = "Screen: Notes" },
+    };
+    var ctx2 = testContextWith(arena.allocator(), cliTestConfig(.codex), &continuation, &deltas, null);
+    ctx2.cli_cache = @ptrCast(&cache);
+    const second = try stream(&ctx2);
+    try testing.expectEqualStrings("After tool result", second.text);
+    // A fresh handshake was required for the resumed turn.
+    try testing.expectEqual(@as(usize, 2), countWrites(&fake, "\"method\":\"initialize\""));
+}
+
+test "progress and malformed sentinel text never execute a Mac tool" {
+    // Progress steps plus a malformed MAC_TOOL line in the same reply.
+    var fake = FakeScript{ .gpa = testing.allocator, .kind = .codex, .codex_tools = true };
+    defer fake.deinit();
+    // Append a malformed sentinel delta by scripting a text reply.
+    const messages = [_]types.Message{.{ .role = .user, .text = "look" }};
+    test_transport = fake.transport();
+    defer test_transport = null;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var deltas: std.ArrayList(u8) = .empty;
+    defer deltas.deinit(testing.allocator);
+    const ctx = testContextWith(arena.allocator(), cliTestConfig(.codex), &messages, &deltas, null);
+    const resp = try stream(&ctx);
+    // codex_tools only produces native tool progress items, no Mac tool call.
+    try testing.expectEqual(@as(usize, 0), resp.tool_calls.len);
+    try testing.expectEqualStrings("Done in codex", resp.text);
+
+    // A malformed MAC_TOOL line from a claude-style stream stays text.
+    var arena2 = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena2.deinit();
+    var parser = Collector.init(&ctx, .full, &deltas);
+    defer parser.deinit();
+    try parser.feed("MAC_TOOL {\"id\":\"x\",\"name\":\"screen_read\"}\n");
+    try parser.finish();
+    try testing.expect(!parser.hasCalls());
+    try testing.expectEqual(@as(usize, 0), parser.calls.items.len);
+    try testing.expect(std.mem.indexOf(u8, parser.text.items, "MAC_TOOL") != null);
+}
+
+test "generic CLI profiles are text-only and never delegate Mac tools" {
+    const cases = [_]types.ProviderKind{ .cursor, .kiro };
+    for (cases) |kind| {
+        var fake = FakeScript{ .gpa = testing.allocator, .kind = kind, .tool_name = "screen_read" };
+        defer fake.deinit();
+        test_transport = fake.transport();
+        defer test_transport = null;
+
+        var arena = std.heap.ArenaAllocator.init(testing.allocator);
+        defer arena.deinit();
+        var deltas: std.ArrayList(u8) = .empty;
+        defer deltas.deinit(testing.allocator);
+        const messages = [_]types.Message{.{ .role = .user, .text = "hi" }};
+        const ctx = testContextWith(arena.allocator(), cliTestConfig(kind), &messages, &deltas, null);
+        const resp = try stream(&ctx);
+        try testing.expectEqual(@as(usize, 0), resp.tool_calls.len);
+        // The sentinel appears only as ordinary text on a text-only route.
+        try testing.expect(writeContains(&fake, "not available on this route"));
+        try testing.expect(std.mem.indexOf(u8, resp.text, "MAC_TOOL") != null);
+    }
+}
+
+test "cli cancellation stops before reading and child exit maps to provider error" {
+    var fake = FakeScript{ .gpa = testing.allocator, .kind = .codex };
+    defer fake.deinit();
+    test_transport = fake.transport();
+    defer test_transport = null;
+
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var deltas: std.ArrayList(u8) = .empty;
+    defer deltas.deinit(testing.allocator);
+    const messages = [_]types.Message{.{ .role = .user, .text = "hi" }};
+
+    // Cancellation before any read returns Cancelled.
+    var cancelled = true;
+    const ctx_cancel = testContextWith(arena.allocator(), cliTestConfig(.claude), &messages, &deltas, &cancelled);
+    try testing.expectError(error.Cancelled, stream(&ctx_cancel));
+
+    // Child exits immediately without writing protocol lines.
+    var silent_fake = FakeScript{ .gpa = testing.allocator, .kind = .codex, .silent = true };
+    defer silent_fake.deinit();
+    test_transport = silent_fake.transport();
+    const ctx_exit = testContextWith(arena.allocator(), cliTestConfig(.codex), &messages, &deltas, null);
+    try testing.expectError(error.ProviderError, stream(&ctx_exit));
+}
+
+test "cli_command and cli_protocol overrides reach the fake child" {
+    var fake = FakeScript{ .gpa = testing.allocator, .kind = .cursor, .protocol_override = .acp };
+    defer fake.deinit();
+    test_transport = fake.transport();
+    defer test_transport = null;
+
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var deltas: std.ArrayList(u8) = .empty;
+    defer deltas.deinit(testing.allocator);
+    const messages = [_]types.Message{.{ .role = .user, .text = "hi" }};
+    const config = types.Config{ .kind = .cursor, .cli_protocol = "acp", .cli_command = "cursor-agent" };
+    const ctx = testContextWith(arena.allocator(), config, &messages, &deltas, null);
+    const resp = try stream(&ctx);
+    try testing.expectEqualStrings("Hi from acp", resp.text);
+    try testing.expect(writeContains(&fake, "\"method\":\"initialize\""));
 }

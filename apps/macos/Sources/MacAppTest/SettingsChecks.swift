@@ -192,13 +192,19 @@ enum SettingsChecks {
             store.providerDidChange(from: "openai", to: "anthropic")
             try expectEqual(store.baseURL, "https://api.anthropic.com", "default endpoint follows provider")
 
+            // A custom endpoint belongs to that provider's profile only.
             store.baseURL = "http://127.0.0.1:8080/v1"
+            store.provider = "openai"
             store.providerDidChange(from: "anthropic", to: "openai")
-            try expectEqual(store.baseURL, "http://127.0.0.1:8080/v1", "custom endpoint survives provider change")
+            try expectEqual(store.baseURL, "https://api.openai.com/v1", "another provider does not inherit the endpoint")
+
+            store.provider = "anthropic"
+            store.providerDidChange(from: "openai", to: "anthropic")
+            try expectEqual(store.baseURL, "http://127.0.0.1:8080/v1", "custom endpoint restored on its own profile")
 
             store.provider = "mock"
-            store.providerDidChange(from: "openai", to: "mock")
-            try expectEqual(store.baseURL, "http://127.0.0.1:8080/v1", "mock keeps endpoint untouched")
+            store.providerDidChange(from: "anthropic", to: "mock")
+            try expectEqual(store.baseURL, "", "mock has no endpoint")
         }
     }
 

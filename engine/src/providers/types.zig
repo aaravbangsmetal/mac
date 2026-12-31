@@ -2,34 +2,67 @@
 //! callback signature and the protocol error codes a provider can produce.
 
 const std = @import("std");
+const cli_routes = @import("cli_routes");
+
+pub const FailureKind = cli_routes.routing.FailureKind;
+pub const CliProtocol = cli_routes.discovery.CliProtocol;
 
 pub const ProviderKind = enum {
     openai,
     anthropic,
+    gemini,
+    grok,
     mock,
     codex,
     claude,
     opencode,
+    cursor,
+    kiro,
+    antigravity,
+    pi,
+    freebuff,
 
     pub fn name(self: ProviderKind) []const u8 {
         return switch (self) {
             .openai => "openai",
             .anthropic => "anthropic",
+            .gemini => "gemini",
+            .grok => "grok",
             .mock => "mock",
             .codex => "codex",
             .claude => "claude",
             .opencode => "opencode",
+            .cursor => "cursor",
+            .kiro => "kiro",
+            .antigravity => "antigravity",
+            .pi => "pi",
+            .freebuff => "freebuff",
         };
     }
 
     pub fn fromName(text: []const u8) ?ProviderKind {
-        if (std.mem.eql(u8, text, "openai")) return .openai;
-        if (std.mem.eql(u8, text, "anthropic")) return .anthropic;
-        if (std.mem.eql(u8, text, "mock")) return .mock;
-        if (std.mem.eql(u8, text, "codex")) return .codex;
-        if (std.mem.eql(u8, text, "claude")) return .claude;
-        if (std.mem.eql(u8, text, "opencode")) return .opencode;
-        return null;
+        return std.meta.stringToEnum(ProviderKind, text);
+    }
+
+    /// True for routes that run a CLI child process instead of an HTTP API.
+    pub fn isCli(self: ProviderKind) bool {
+        return switch (self) {
+            .codex, .claude, .opencode, .cursor, .kiro, .antigravity, .pi, .freebuff => true,
+            else => false,
+        };
+    }
+
+    /// Default protocol for a CLI route (null for API and local routes).
+    pub fn cliProtocol(self: ProviderKind) ?CliProtocol {
+        const info = cli_routes.discovery.findRoute(self.name()) orelse return null;
+        return if (info.kind == .cli) info.cli_protocol else null;
+    }
+
+    pub fn isHttpApi(self: ProviderKind) bool {
+        return switch (self) {
+            .openai, .anthropic, .gemini, .grok => true,
+            else => false,
+        };
     }
 };
 
@@ -39,6 +72,16 @@ pub const Config = struct {
     model: []const u8 = "",
     api_key: []const u8 = "",
     language: []const u8 = "",
+    /// Optional CLI executable override for CLI routes (single token).
+    cli_command: []const u8 = "",
+    /// Optional CLI protocol override: "app-server", "stream-json" or "acp".
+    cli_protocol: []const u8 = "",
+    /// Optional user-configured fallback route. Used only when the primary
+    /// fails before emitting any output. Empty means no fallback.
+    fallback_provider: []const u8 = "",
+    fallback_base_url: []const u8 = "",
+    fallback_model: []const u8 = "",
+    fallback_api_key: []const u8 = "",
 };
 
 pub const ToolCall = struct {
@@ -78,6 +121,30 @@ pub const StepFn = *const fn (ctx: ?*anyopaque, id: []const u8, label: []const u
 /// Blocks until the user decides or the turn is cancelled; false means no.
 pub const ConfirmFn = *const fn (ctx: ?*anyopaque, reason: []const u8) bool;
 
+/// Structured failure detail recorded by a transport so the routing wrapper
+/// can classify it without logging any provider content.
+pub const Failure = struct {
+    kind: FailureKind = .malformed,
+    /// Server-supplied Retry-After converted to milliseconds, when present.
+    retry_after_ms: ?u32 = null,
+    /// True when a request may already have reached the remote side (body was
+    /// written) and the connection then dropped. Such attempts are not resent.
+    possible_write: bool = false,
+};
+
+/// Bounded time budget for one provider attempt. Defaults keep a stalled
+/// route from holding a turn open forever.
+pub const Timeouts = struct {
+    /// Maximum time from attempt start until the request body is on the wire.
+    connect_ms: u32 = 10_000,
+    /// Maximum time from attempt start until response headers arrive.
+    first_response_ms: u32 = 30_000,
+    /// Maximum silence between streamed lines once the response is open.
+    idle_ms: u32 = 15_000,
+    /// Hard cap for one attempt, including streaming the whole reply.
+    whole_turn_ms: u32 = 120_000,
+};
+
 pub const Context = struct {
     /// Arena allocator for the returned Response; all returned strings are
     /// allocated from it.
@@ -104,6 +171,10 @@ pub const Context = struct {
     /// Opaque per-engine warm CLI session store (`cli.Cache`). Null keeps the
     /// process-per-call behaviour.
     cli_cache: ?*anyopaque = null,
+    /// Optional slot where a transport records a classified failure.
+    failure_out: ?*Failure = null,
+    /// Per-attempt time budget.
+    timeouts: Timeouts = .{},
 };
 
 pub const Response = struct {
@@ -126,3 +197,20 @@ pub const Sink = struct {
     ctx: *anyopaque,
     on_line: *const fn (ctx: *anyopaque, line: []const u8) Error!void,
 };
+
+test "provider kind names round-trip and classify transports" {
+    const enum_info = @typeInfo(ProviderKind).@"enum";
+    inline for (enum_info.field_names, enum_info.field_values) |field_name, field_value| {
+        const kind: ProviderKind = @fromBackingInt(@intCast(field_value));
+        try std.testing.expectEqual(kind, ProviderKind.fromName(kind.name()).?);
+        try std.testing.expectEqualStrings(field_name, kind.name());
+    }
+    try std.testing.expect(ProviderKind.fromName("nope") == null);
+    try std.testing.expect(ProviderKind.codex.isCli());
+    try std.testing.expect(ProviderKind.freebuff.isCli());
+    try std.testing.expect(!ProviderKind.gemini.isCli());
+    try std.testing.expect(ProviderKind.grok.isHttpApi());
+    try std.testing.expectEqual(CliProtocol.app_server, ProviderKind.codex.cliProtocol().?);
+    try std.testing.expectEqual(CliProtocol.stream_json, ProviderKind.cursor.cliProtocol().?);
+    try std.testing.expect(ProviderKind.openai.cliProtocol() == null);
+}

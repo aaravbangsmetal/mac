@@ -6,6 +6,7 @@ struct MacAppTestMain {
     static func main() async {
         await MainActor.run {
             SettingsChecks.register()
+            ProviderChecks.register()
             ToolsChecks.register()
             PerceptionChecks.register()
             NativeExecutionChecks.register()

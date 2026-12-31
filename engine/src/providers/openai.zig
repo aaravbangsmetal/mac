@@ -9,13 +9,22 @@ const json = @import("../json.zig");
 const catalog = @import("../catalog.zig");
 
 pub const default_base_url = "https://api.openai.com/v1";
+pub const grok_default_base_url = "https://api.x.ai/v1";
 
-pub fn endpointUrl(alloc: Allocator, base_url: []const u8) ![]u8 {
-    const base = if (base_url.len == 0) default_base_url else base_url;
+pub fn defaultBaseUrl(kind: types.ProviderKind) []const u8 {
+    return if (kind == .grok) grok_default_base_url else default_base_url;
+}
+
+pub fn endpointUrlFor(alloc: Allocator, base_url: []const u8, default_base: []const u8) ![]u8 {
+    const base = if (base_url.len == 0) default_base else base_url;
     var trimmed = base;
     while (trimmed.len > 0 and trimmed[trimmed.len - 1] == '/') trimmed = trimmed[0 .. trimmed.len - 1];
     if (std.mem.endsWith(u8, trimmed, "/chat/completions")) return alloc.dupe(u8, trimmed);
     return std.fmt.allocPrint(alloc, "{s}/chat/completions", .{trimmed});
+}
+
+pub fn endpointUrl(alloc: Allocator, base_url: []const u8) ![]u8 {
+    return endpointUrlFor(alloc, base_url, default_base_url);
 }
 
 /// Builds the JSON body for `POST {base}/chat/completions`.
@@ -339,7 +348,8 @@ fn onHttpLine(ctx: *anyopaque, line: []const u8) types.Error!void {
 pub fn stream(ctx: *const types.Context) types.Error!types.Response {
     try http.validateConfig(ctx.config);
 
-    const url = endpointUrl(ctx.alloc, ctx.config.base_url) catch return error.OutOfMemory;
+    const default_base = defaultBaseUrl(ctx.config.kind);
+    const url = endpointUrlFor(ctx.alloc, ctx.config.base_url, default_base) catch return error.OutOfMemory;
     const body = buildRequest(ctx.alloc, ctx.config, ctx.system_prompt, ctx.messages) catch return error.OutOfMemory;
     const bearer = std.fmt.allocPrint(ctx.alloc, "Bearer {s}", .{ctx.config.api_key}) catch return error.OutOfMemory;
     const headers = [_]std.http.Header{
@@ -355,12 +365,10 @@ pub fn stream(ctx: *const types.Context) types.Error!types.Response {
         .on_delta_ctx = ctx.on_delta_ctx,
     };
     try http.postJsonStream(
-        ctx.client,
+        ctx,
         url,
         &headers,
         body,
-        ctx.cancel_ctx,
-        ctx.should_cancel,
         .{ .ctx = @ptrCast(&sink_state), .on_line = onHttpLine },
     );
     return stream_state.finish(ctx.alloc);
@@ -433,6 +441,26 @@ test "openai endpoint url joins paths defensively" {
     const c = try endpointUrl(gpa, "https://x.test/v1/chat/completions");
     defer gpa.free(c);
     try std.testing.expectEqualStrings("https://x.test/v1/chat/completions", c);
+
+    // Grok preset uses the xAI OpenAI-compatible endpoint when no base is set.
+    const g = try endpointUrlFor(gpa, "", defaultBaseUrl(.grok));
+    defer gpa.free(g);
+    try std.testing.expectEqualStrings("https://api.x.ai/v1/chat/completions", g);
+    const custom = try endpointUrlFor(gpa, "http://127.0.0.1:9000/v1", defaultBaseUrl(.grok));
+    defer gpa.free(custom);
+    try std.testing.expectEqualStrings("http://127.0.0.1:9000/v1/chat/completions", custom);
+}
+
+test "grok route builds the same tool request against its preset endpoint" {
+    const gpa = std.testing.allocator;
+    const messages = [_]types.Message{.{ .role = .user, .text = "hi" }};
+    const config = types.Config{ .kind = .grok, .model = "grok-4", .api_key = "k" };
+    const body = try buildRequest(gpa, config, "SYSTEM", &messages);
+    defer gpa.free(body);
+    const parsed = try std.json.parseFromSlice(std.json.Value, gpa, body, .{});
+    defer parsed.deinit();
+    try std.testing.expectEqualStrings("grok-4", parsed.value.object.get("model").?.string);
+    try std.testing.expectEqual(catalog.tools.len, parsed.value.object.get("tools").?.array.items.len);
 }
 
 fn collectDelta(ctx: ?*anyopaque, delta: []const u8) void {

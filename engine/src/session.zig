@@ -12,6 +12,7 @@ const gate = @import("gate.zig");
 const task = @import("task.zig");
 const session_ext = @import("session_ext");
 const compaction = session_ext.compaction;
+const agenda_mod = session_ext.agenda;
 
 // Routes do not advertise a context window through configure.
 const context_budget_tokens: usize = 16 * 1024;
@@ -257,7 +258,7 @@ pub const Engine = struct {
     // Everything below is protected by `mutex`.
     session_open: bool = false,
     generation: session_ext.early.TurnGeneration = .{},
-    turn_active: bool = false,
+    agenda: agenda_mod.TaskAgenda,
     active_turns: usize = 0,
     pending: ?Pending = null,
 
@@ -279,7 +280,7 @@ pub const Engine = struct {
             .threaded = undefined,
             .io = undefined,
             .http_client = undefined,
-            .screen_map = undefined,
+            .agenda = agenda_mod.TaskAgenda.init(alloc),
         };
         errdefer alloc.destroy(engine);
 
@@ -333,6 +334,7 @@ pub const Engine = struct {
         self.outbox.deinit(event_alloc);
         if (self.conversation) |conv| conv.destroy(self.alloc);
         self.screen_map.deinit();
+        self.agenda.deinit();
         if (self.last_partial.len > 0) self.alloc.free(self.last_partial);
         freeOwned(self.alloc, &self.cfg_provider);
         freeOwned(self.alloc, &self.cfg_base_url);
@@ -456,9 +458,16 @@ pub const Engine = struct {
         _ = self.emit(gen, ev);
     }
 
-    fn sendToolCall(self: *Engine, gen: ?u64, id: []const u8, name: []const u8, args_json: []const u8) void {
-        const ev = protocol.encodeToolCall(event_alloc, id, name, args_json) catch return;
-        _ = self.emit(gen, ev);
+    fn sendToolCall(self: *Engine, gen: u64, id: []const u8, name: []const u8, args_json: []const u8) Allocator.Error!bool {
+        const ev = try protocol.encodeToolCall(event_alloc, id, name, args_json);
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+
+        // Record dispatch under the same lock as emission. A result can be
+        // late or missing even if the app already performed the operation.
+        if (!self.emitLocked(gen, ev)) return false;
+        self.agenda.blockActiveRestart();
+        return true;
     }
 
     // --- pending tool / confirmation slot -----------------------------------
@@ -490,7 +499,7 @@ pub const Engine = struct {
         @"error": ?[]const u8,
     };
 
-    fn waitToolResult(self: *Engine, gen: u64, arena: Allocator) ?ToolWait {
+    fn waitToolResult(self: *Engine, gen: u64, arena: Allocator) Allocator.Error!?ToolWait {
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
         while (true) {
@@ -498,7 +507,7 @@ pub const Engine = struct {
             if (self.pending) |*p| {
                 if (p.kind == .tool and p.decided) {
                     const out_src = if (p.output_json.len > 0) p.output_json else "{}";
-                    const out = arena.dupe(u8, out_src) catch return null;
+                    const out = try arena.dupe(u8, out_src);
                     const err_copy: ?[]const u8 = if (p.@"error") |e| (arena.dupe(u8, e) catch null) else null;
                     const ok = p.ok;
                     p.deinit(self.alloc);
@@ -593,13 +602,10 @@ pub const Engine = struct {
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
         if (self.closed) return;
-        self.generation = self.generation.bump();
-        self.clearPendingLocked();
-        if (self.turn_active) {
-            self.sendTurnDoneLocked(null, "cancelled");
-            self.turn_active = false;
-        }
+        _ = self.interruptTurnLocked();
+        self.agenda.clear();
         self.session_open = false;
+        freeOwned(self.alloc, &self.last_partial);
         if (self.conversation) |conv| {
             conv.destroy(self.alloc);
             self.conversation = null;
@@ -621,29 +627,70 @@ pub const Engine = struct {
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
         if (self.closed) return;
-        if (self.turn_active) {
-            self.generation = self.generation.bump();
-            self.clearPendingLocked();
-            self.sendTurnDoneLocked(null, "cancelled");
-            self.turn_active = false;
+
+        if (agenda_mod.parseIntent(text)) |intent| {
+            self.handleAgendaIntentLocked(intent);
+            return;
         }
-        self.generation = self.generation.bump();
-        self.clearPendingLocked();
+
+        _ = self.interruptTurnLocked();
+        _ = self.agenda.pushGoal(text) catch {
+            self.emitTurnStartFailureLocked(oom_notice.message);
+            return;
+        };
         self.startTurnLocked(text);
+    }
+
+    fn handleAgendaIntentLocked(self: *Engine, intent: agenda_mod.Intent) void {
+        switch (intent) {
+            .cancel => {
+                const was_active = self.interruptTurnLocked();
+                const cancelled = self.agenda.cancelLatest();
+                if (!cancelled) self.sendNoticeLocked(null, "cancelled", "There is no task to cancel.", null);
+                if (!was_active) self.sendTurnDoneLocked(null, "cancelled");
+            },
+            .resume_task => {
+                const resumed = self.agenda.resumeMostRecent() catch |err| {
+                    const message = switch (err) {
+                        error.Busy => "A task is already in progress.",
+                        error.Empty => "There is no paused task to resume.",
+                        error.UnsafeToRestart => "The paused task may have made changes or received a denial. Tell me what remains to do.",
+                    };
+                    self.sendNoticeLocked(null, "cancelled", message, null);
+                    if (err != error.Busy) {
+                        self.sendTurnDoneLocked(null, "cancelled");
+                        self.sendRestingStateLocked(null);
+                    }
+                    return;
+                };
+                self.generation = self.generation.bump();
+                self.startTurnLocked(resumed.goal);
+                return;
+            },
+        }
+        self.sendRestingStateLocked(null);
     }
 
     fn handleUserInterrupt(self: *Engine) void {
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
         if (self.closed) return;
+        _ = self.interruptTurnLocked();
+        self.sendRestingStateLocked(null);
+    }
+
+    fn interruptTurnLocked(self: *Engine) bool {
         self.generation = self.generation.bump();
         self.clearPendingLocked();
-        if (self.turn_active) {
-            self.sendTurnDoneLocked(null, "cancelled");
-            self.turn_active = false;
-        }
-        const st: protocol.State = if (self.session_open) .listening else .idle;
-        self.sendStateLocked(null, st);
+        if (self.agenda.active() == null) return false;
+        self.agenda.pauseActive();
+        self.screen_map.clear();
+        self.sendTurnDoneLocked(null, "cancelled");
+        return true;
+    }
+
+    fn sendRestingStateLocked(self: *Engine, gen: ?u64) void {
+        self.sendStateLocked(gen, if (self.session_open) .listening else .idle);
     }
 
     fn handleToolResult(self: *Engine, tr: protocol.ToolResult) void {
@@ -673,6 +720,7 @@ pub const Engine = struct {
         if (p.kind != .permission or p.decided) return;
         if (!std.mem.eql(u8, p.id, pd.id)) return;
         p.allow = pd.allow;
+        if (!pd.allow) self.agenda.blockActiveRestart();
         p.decided = true;
         self.cond.broadcast(self.io);
     }
@@ -773,12 +821,10 @@ pub const Engine = struct {
             .screen_map = map_copy,
         };
 
-        self.turn_active = true;
         self.active_turns += 1;
         self.sendStateLocked(self.generation.value, .thinking);
         const thread = std.Thread.spawn(.{}, turnMain, .{job}) catch {
             self.active_turns -= 1;
-            self.turn_active = false;
             self.alloc.free(lang_copy);
             self.alloc.free(key_copy);
             self.alloc.free(model_copy);
@@ -798,10 +844,10 @@ pub const Engine = struct {
     }
 
     fn finishWithoutJobLocked(self: *Engine, code: []const u8, message: []const u8, open: ?[]const u8) void {
+        self.agenda.removeActive();
         self.sendNoticeLocked(self.generation.value, code, message, open);
         self.sendTurnDoneLocked(self.generation.value, "failed");
-        const st: protocol.State = if (self.session_open) .listening else .idle;
-        self.sendStateLocked(self.generation.value, st);
+        self.sendRestingStateLocked(self.generation.value);
     }
 };
 
@@ -861,7 +907,8 @@ fn finishLocked(engine: *Engine, job: *TurnJob, status: []const u8, notice: ?Not
         _ = engine.emitLocked(job.gen, ev);
     } else |_| {}
 
-    engine.turn_active = false;
+    engine.agenda.removeActive();
+    engine.clearPendingLocked();
     // Only a completed turn joins the shared conversation. A failed or
     // cancelled turn never leaves half a tool-call exchange behind.
     if (std.mem.eql(u8, status, "ok")) {
@@ -874,8 +921,7 @@ fn finishLocked(engine: *Engine, job: *TurnJob, status: []const u8, notice: ?Not
     engine.screen_map = job.screen_map;
     job.screen_map = old_map;
 
-    const st: protocol.State = if (engine.session_open) .listening else .idle;
-    engine.sendStateLocked(job.gen, st);
+    engine.sendRestingStateLocked(job.gen);
 }
 
 fn failTurn(job: *TurnJob, code: []const u8, message: []const u8, open: ?[]const u8) void {
@@ -913,7 +959,10 @@ fn finishOk(job: *TurnJob, text: []const u8) void {
     defer engine.mutex.unlock(engine.io);
     if (engine.closed or !engine.generation.isCurrent(job.gen)) return;
     engine.sendStateLocked(job.gen, .speaking);
-    const say_ev = protocol.encodeSay(event_alloc, text, true) catch return;
+    const say_ev = protocol.encodeSay(event_alloc, text, true) catch {
+        finishLocked(engine, job, "failed", oom_notice);
+        return;
+    };
     if (!engine.emitLocked(job.gen, say_ev)) return;
     finishLocked(engine, job, "ok", null);
 }
@@ -1119,6 +1168,10 @@ fn runTurn(job: *TurnJob) void {
                 .allow => {},
             }
 
+            // The provider's call ID is for conversation history only. An
+            // app response must match this turn and this particular call.
+            var id_buffer: [48]u8 = undefined;
+            const wire_id = std.fmt.bufPrint(&id_buffer, "call_{d}_{d}", .{ gen, budget.tool_calls }) catch unreachable;
             const decision = gate.evaluate(call.name, args_json, &job.screen_map);
             switch (decision.action) {
                 .deny => {
@@ -1130,12 +1183,12 @@ fn runTurn(job: *TurnJob) void {
                     continue;
                 },
                 .ask => {
-                    if (!engine.beginPending(gen, .permission, call.id)) {
+                    if (!engine.beginPending(gen, .permission, wire_id)) {
                         if (isCancelled(engine, gen)) return;
                         failTurn(job, oom_notice.code, oom_notice.message, null);
                         return;
                     }
-                    engine.sendConfirm(gen, call.id, call.name, args_json, decision.reason);
+                    engine.sendConfirm(gen, wire_id, call.name, args_json, decision.reason);
                     const allowed = engine.waitPermission(gen) orelse return;
                     if (!allowed) {
                         if (!appendToolMessage(job, call.id, call.name, false, "Declined: the user did not allow this action (declined_by_user).", null)) {
@@ -1148,15 +1201,22 @@ fn runTurn(job: *TurnJob) void {
                 .allow => {},
             }
 
-            if (!engine.beginPending(gen, .tool, call.id)) {
+            if (!engine.beginPending(gen, .tool, wire_id)) {
                 if (isCancelled(engine, gen)) return;
                 failTurn(job, oom_notice.code, oom_notice.message, null);
                 return;
             }
             const label = catalog.labelFor(call.name);
-            engine.sendStep(gen, call.id, label, "running");
-            engine.sendToolCall(gen, call.id, call.name, args_json);
-            const outcome = engine.waitToolResult(gen, arena) orelse return;
+            engine.sendStep(gen, wire_id, label, "running");
+            const dispatched = engine.sendToolCall(gen, wire_id, call.name, args_json) catch {
+                failTurn(job, oom_notice.code, oom_notice.message, null);
+                return;
+            };
+            if (!dispatched) return;
+            const outcome = (engine.waitToolResult(gen, arena) catch {
+                failTurn(job, oom_notice.code, oom_notice.message, null);
+                return;
+            }) orelse return;
 
             if (!outcome.ok and std.mem.eql(u8, call.name, "screen_read")) {
                 // A failed read invalidates old #N references.
@@ -1164,7 +1224,7 @@ fn runTurn(job: *TurnJob) void {
             }
 
             if (outcome.ok) {
-                engine.sendStep(gen, call.id, label, "done");
+                engine.sendStep(gen, wire_id, label, "done");
                 if (std.mem.eql(u8, call.name, "screen_read")) {
                     _ = job.screen_map.updateFromOutput(outcome.output_json);
                     const formatted = formatScreenRead(arena, outcome.output_json) catch {
@@ -1188,7 +1248,7 @@ fn runTurn(job: *TurnJob) void {
                     }
                 }
             } else {
-                engine.sendStep(gen, call.id, label, "failed");
+                engine.sendStep(gen, wire_id, label, "failed");
                 const err_code = outcome.@"error" orelse "tool_failed";
                 const content = std.fmt.allocPrint(arena, "Error: {s}", .{err_code}) catch "Error: tool_failed";
                 if (!appendToolMessage(job, call.id, call.name, false, content, null)) {
@@ -1642,11 +1702,13 @@ test "session compacts before the provider resumes with a large tool result" {
     try expectSessionEvent(engine, "turn.done", "status", "ok");
 
     try testing.expect(engine.enqueueInbox("{\"type\":\"user.final\",\"text\":\"inspect current screen\"}"));
-    try expectSessionEvent(engine, "tool.call", "id", "mock_screen_read");
+    const wire_id = try expectSessionEventValue(engine, "tool.call", "id");
+    defer alloc.free(wire_id);
+    try testing.expect(std.mem.startsWith(u8, wire_id, "call_"));
     const screen_text = try alloc.alloc(u8, 8000);
     defer alloc.free(screen_text);
     @memset(screen_text, 'x');
-    const result = try std.fmt.allocPrint(alloc, "{{\"type\":\"tool.result\",\"id\":\"mock_screen_read\",\"ok\":true,\"output\":{{\"app\":\"Demo\",\"elements\":[],\"text\":\"{s}\"}}}}", .{screen_text});
+    const result = try std.fmt.allocPrint(alloc, "{{\"type\":\"tool.result\",\"id\":\"{s}\",\"ok\":true,\"output\":{{\"app\":\"Demo\",\"elements\":[],\"text\":\"{s}\"}}}}", .{ wire_id, screen_text });
     defer alloc.free(result);
     try testing.expect(engine.enqueueInbox(result));
     try expectSessionEvent(engine, "say", "text", "Done — I can see the screen.");
@@ -1670,6 +1732,20 @@ test "session compacts before the provider resumes with a large tool result" {
     engine.mutex.lockUncancelable(engine.io);
     defer engine.mutex.unlock(engine.io);
     try testing.expect(engine.conversation == null);
+}
+
+fn expectSessionEventValue(engine: *Engine, event_type: []const u8, key: []const u8) ![]u8 {
+    for (0..32) |_| {
+        const event = engine.waitEvent(2000) orelse return error.MissingSessionEvent;
+        defer event_alloc.free(event);
+        const value = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, event, .{});
+        defer value.deinit();
+        const object = value.value.object;
+        if (std.mem.eql(u8, object.get("type").?.string, event_type)) {
+            return try std.testing.allocator.dupe(u8, object.get(key).?.string);
+        }
+    }
+    return error.MissingSessionEvent;
 }
 
 fn expectSessionEvent(engine: *Engine, event_type: []const u8, key: []const u8, expected: []const u8) !void {

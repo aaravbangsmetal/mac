@@ -1,4 +1,5 @@
 import CoreFoundation
+import Darwin
 import Foundation
 
 // MARK: - JSON value
@@ -279,6 +280,7 @@ public actor MCPClient {
     /// Launches the configured server and runs the MCP initialization
     /// handshake. Calling `start` while already running is a no-op.
     public func start() async throws {
+        try Task.checkCancellation()
         switch state {
         case .running, .starting:
             return
@@ -292,7 +294,6 @@ public actor MCPClient {
         shutdown(failPendingWith: .processFailed)
         let launchGeneration = generation
         state = .starting
-        pending.removeAll()
         nextID = 0
         stderrBytes = 0
 
@@ -301,16 +302,15 @@ public actor MCPClient {
             process.executableURL = URL(fileURLWithPath: command)
             process.arguments = arguments
         } else {
-            // Commands without a path are resolved through the inherited
-            // PATH by the system's env tool.
+            // The system's env tool resolves bare commands using the child's PATH.
             process.executableURL = URL(fileURLWithPath: "/usr/bin/env")
-            process.arguments = [command] + arguments
+            process.arguments = ["--", command] + arguments
         }
-        var childEnvironment = ProcessInfo.processInfo.environment
-        for (key, value) in environment {
-            childEnvironment[key] = value
-        }
-        process.environment = childEnvironment
+        // Keep command lookup, the home directory and temporary files working
+        // without forwarding ambient credentials or runtime configuration.
+        let platformVariables: Set<String> = ["PATH", "HOME", "TMPDIR"]
+        let platformEnvironment = ProcessInfo.processInfo.environment.filter { platformVariables.contains($0.key) }
+        process.environment = platformEnvironment.merging(environment) { _, configured in configured }
 
         let stdinPipe = Pipe()
         let stdoutPipe = Pipe()
@@ -322,7 +322,10 @@ public actor MCPClient {
         let lineBuffer = LineBuffer(maxLineBytes: Self.maxLineBytes)
         stdoutPipe.fileHandleForReading.readabilityHandler = { [weak self] handle in
             let data = handle.availableData
-            guard !data.isEmpty else { return }
+            guard !data.isEmpty else {
+                handle.readabilityHandler = nil
+                return
+            }
             let lines = lineBuffer.append(data)
             guard !lines.isEmpty else { return }
             Task { [weak self] in
@@ -333,20 +336,27 @@ public actor MCPClient {
         }
         stderrPipe.fileHandleForReading.readabilityHandler = { [weak self] handle in
             let data = handle.availableData
-            guard !data.isEmpty else { return }
+            guard !data.isEmpty else {
+                handle.readabilityHandler = nil
+                return
+            }
             let count = data.count
             Task { [weak self] in
                 await self?.noteStderr(count: count, generation: launchGeneration)
             }
         }
-        process.terminationHandler = { [weak self] finished in
-            let status = finished.terminationStatus
+        process.terminationHandler = { [weak self] _ in
             Task { [weak self] in
-                await self?.processEnded(generation: launchGeneration, status: status)
+                await self?.processEnded(generation: launchGeneration)
             }
         }
 
         do {
+            // A server can close stdin at any time. Report EPIPE instead of
+            // letting the write terminate the app with SIGPIPE.
+            guard fcntl(stdinPipe.fileHandleForWriting.fileDescriptor, F_SETNOSIGPIPE, 1) != -1 else {
+                throw MCPError.processFailed
+            }
             try process.run()
         } catch {
             stdoutPipe.fileHandleForReading.readabilityHandler = nil
@@ -372,12 +382,16 @@ public actor MCPClient {
                 ],
             ]
             _ = try await sendRequest(method: "initialize", params: initializeParams)
+            guard launchGeneration == generation, state == .starting else {
+                throw MCPError.processFailed
+            }
             try sendNotification(method: "notifications/initialized", params: nil)
             state = .running
         } catch {
-            let mapped = Self.mapError(error)
-            shutdown(failPendingWith: mapped)
-            throw mapped
+            if launchGeneration == generation {
+                shutdown(failPendingWith: .processFailed)
+            }
+            throw error
         }
     }
 
@@ -467,6 +481,7 @@ public actor MCPClient {
     }
 
     private func sendRequest(method: String, params: [String: Any]?) async throws -> JSONValue {
+        try Task.checkCancellation()
         switch state {
         case .running, .starting:
             break
@@ -482,6 +497,7 @@ public actor MCPClient {
 
         nextID += 1
         let id = nextID
+        let requestGeneration = generation
         let data = JSONRPC.request(id: id, method: method, params: params)
         do {
             try writeLine(data, to: stdinPipe)
@@ -493,27 +509,20 @@ public actor MCPClient {
         let timeoutTask = Task.detached { [weak self] in
             try? await Task.sleep(for: .seconds(timeoutSeconds))
             guard !Task.isCancelled else { return }
-            await self?.timeoutRequest(id: id)
+            await self?.timeoutRequest(id: id, generation: requestGeneration)
         }
 
-        do {
-            return try await withTaskCancellationHandler {
-                try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<JSONValue, Error>) in
-                    if Task.isCancelled {
-                        timeoutTask.cancel()
-                        continuation.resume(throwing: CancellationError())
-                        return
-                    }
-                    pending[id] = Pending(continuation: continuation, timeoutTask: timeoutTask)
-                }
-            } onCancel: { [weak self] in
-                Task { [weak self] in
-                    await self?.cancelRequest(id: id)
-                }
+        let value = try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<JSONValue, Error>) in
+                pending[id] = Pending(continuation: continuation, timeoutTask: timeoutTask)
             }
-        } catch let error as CancellationError {
-            throw Self.mapError(error)
+        } onCancel: { [weak self] in
+            Task { [weak self] in
+                await self?.cancelRequest(id: id, generation: requestGeneration)
+            }
         }
+        try Task.checkCancellation()
+        return value
     }
 
     private func sendNotification(method: String, params: [String: Any]?) throws {
@@ -551,14 +560,13 @@ public actor MCPClient {
         entry.continuation.resume(with: result)
     }
 
-    private func timeoutRequest(id: Int) {
-        guard let entry = pending.removeValue(forKey: id) else { return }
-        entry.timeoutTask.cancel()
-        entry.continuation.resume(throwing: MCPError.timeout)
+    private func timeoutRequest(id: Int, generation: Int) {
+        guard generation == self.generation else { return }
+        complete(id: id, with: .failure(.timeout))
     }
 
-    private func cancelRequest(id: Int) {
-        guard let entry = pending.removeValue(forKey: id) else { return }
+    private func cancelRequest(id: Int, generation: Int) {
+        guard generation == self.generation, let entry = pending.removeValue(forKey: id) else { return }
         entry.timeoutTask.cancel()
         entry.continuation.resume(throwing: CancellationError())
     }
@@ -570,7 +578,7 @@ public actor MCPClient {
         stderrBytes += count
     }
 
-    private func processEnded(generation: Int, status: Int32) {
+    private func processEnded(generation: Int) {
         guard generation == self.generation else { return }
         switch state {
         case .idle, .stopped:
@@ -620,16 +628,6 @@ public actor MCPClient {
         try? stdin?.fileHandleForWriting.close()
         try? stdout?.fileHandleForReading.close()
         try? stderr?.fileHandleForReading.close()
-    }
-
-    private static func mapError(_ error: Error) -> MCPError {
-        if let mcp = error as? MCPError {
-            return mcp
-        }
-        if error is CancellationError {
-            return .timeout
-        }
-        return .processFailed
     }
 
     deinit {

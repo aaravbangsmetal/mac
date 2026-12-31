@@ -14,7 +14,7 @@ private struct StoredMemoryPayload: Codable {
 ///
 /// The store never logs content, titles, keys or errors. Loading is lazy; if the key
 /// cannot be loaded the store throws `.keyUnavailable` and never falls back to plaintext.
-@MainActor
+// The manager owns its store exclusively so file and Keychain I/O stay off the main actor.
 public final class ScreenMemoryStore {
     public nonisolated static let enabledDefaultsKey = "mac.screenMemory.enabled"
     public nonisolated static let retentionDefaultsKey = "mac.screenMemory.retentionMinutes"
@@ -36,22 +36,14 @@ public final class ScreenMemoryStore {
             .appendingPathComponent("screen-memory", isDirectory: true)
     }()
 
-    /// Shared store backed by the Keychain, the default directory and standard defaults.
-    public static let shared = ScreenMemoryStore(
-        directory: ScreenMemoryStore.defaultDirectory,
-        keyProvider: KeychainScreenMemoryKeyProvider(),
-        clock: Date.init,
-        defaults: UserDefaults.standard
-    )
-
     public let directory: URL
     public var fileURL: URL {
         directory.appendingPathComponent(Self.fileName, isDirectory: false)
     }
 
     private let keyProvider: any ScreenMemoryKeyProviding
-    private let clock: () -> Date
-    private let defaults: UserDefaults?
+    private let clock: @Sendable () -> Date
+    private let defaults: ScreenMemoryDefaults?
 
     private var inMemoryEnabled = false
     private var inMemoryRetentionMinutes = ScreenMemoryLimits.defaultRetentionMinutes
@@ -66,8 +58,8 @@ public final class ScreenMemoryStore {
     public init(
         directory: URL,
         keyProvider: any ScreenMemoryKeyProviding = KeychainScreenMemoryKeyProvider(),
-        clock: @escaping () -> Date = Date.init,
-        defaults: UserDefaults? = nil
+        clock: @escaping @Sendable () -> Date = Date.init,
+        defaults: ScreenMemoryDefaults? = nil
     ) {
         self.directory = directory
         self.keyProvider = keyProvider
@@ -90,8 +82,8 @@ public final class ScreenMemoryStore {
     /// Creates a store in the default shared directory.
     public convenience init(
         keyProvider: any ScreenMemoryKeyProviding = KeychainScreenMemoryKeyProvider(),
-        clock: @escaping () -> Date = Date.init,
-        defaults: UserDefaults? = nil
+        clock: @escaping @Sendable () -> Date = Date.init,
+        defaults: ScreenMemoryDefaults? = nil
     ) {
         self.init(
             directory: ScreenMemoryStore.defaultDirectory,
@@ -111,16 +103,22 @@ public final class ScreenMemoryStore {
             if defaults.object(forKey: Self.enabledDefaultsKey) == nil { return false }
             return defaults.bool(forKey: Self.enabledDefaultsKey)
         }
-        set {
-            let wasEnabled = isEnabled
-            if let defaults {
-                defaults.set(newValue, forKey: Self.enabledDefaultsKey)
-            } else {
-                inMemoryEnabled = newValue
-            }
-            if wasEnabled && !newValue {
-                try? forgetAll()
-            }
+        set { try? setEnabled(newValue) }
+    }
+
+    /// Revokes access before deletion. Re-enabling retries deletion before reopening access.
+    public func setEnabled(_ enabled: Bool) throws {
+        if enabled {
+            guard !isEnabled else { return }
+            try forgetAll()
+        }
+        if let defaults {
+            defaults.set(enabled, forKey: Self.enabledDefaultsKey)
+        } else {
+            inMemoryEnabled = enabled
+        }
+        if !enabled {
+            try forgetAll()
         }
     }
 
@@ -170,6 +168,7 @@ public final class ScreenMemoryStore {
     /// A missing file means an empty store. A tampered or undecryptable file throws
     /// `.cryptoFailed` and leaves no entries visible.
     public func load() throws {
+        guard isEnabled else { return }
         do {
             entries = try readEntriesFromDisk()
             loaded = true
@@ -197,11 +196,12 @@ public final class ScreenMemoryStore {
         }
 
         let sanitized = ScreenMemorySanitizer.entry(entry)
+        guard !sanitized.text.isEmpty else { throw ScreenMemoryError.emptyContent }
         try ensureLoaded()
 
         let previous = entries
         let now = clock()
-        let cutoff = expiryCutoff(now: now)
+        let cutoff = expiryCutoff(now: now, retentionMinutes: retentionMinutes)
 
         if let cutoff {
             entries.removeAll { $0.timestamp < cutoff }
@@ -237,8 +237,8 @@ public final class ScreenMemoryStore {
     /// every token are preferred (newest first); otherwise entries matching some tokens are
     /// ranked by token rarity and recency. Results are always newest first within a tier.
     public func search(_ query: String, limit: Int = 20) throws -> [ScreenMemoryEntry] {
+        guard isEnabled, limit > 0 else { return [] }
         try ensureLoaded()
-        guard limit > 0 else { return [] }
         let tokens = Self.tokens(from: query)
         guard !tokens.isEmpty else { return [] }
 
@@ -287,8 +287,8 @@ public final class ScreenMemoryStore {
 
     /// Returns the newest unexpired entries.
     public func recent(limit: Int = 20) throws -> [ScreenMemoryEntry] {
+        guard isEnabled, limit > 0 else { return [] }
         try ensureLoaded()
-        guard limit > 0 else { return [] }
         let live = liveEntries().sorted { $0.timestamp > $1.timestamp }
         return Array(live.prefix(limit))
     }
@@ -297,11 +297,11 @@ public final class ScreenMemoryStore {
     public func forgetAll() throws {
         entries = []
         loaded = true
-        let fileManager = FileManager.default
-        let path = fileURL.path
-        guard fileManager.fileExists(atPath: path) else { return }
+        cachedKey = nil
         do {
-            try fileManager.removeItem(at: fileURL)
+            try FileManager.default.removeItem(at: fileURL)
+        } catch CocoaError.fileNoSuchFile {
+            return
         } catch {
             throw ScreenMemoryError.ioFailed
         }
@@ -309,14 +309,36 @@ public final class ScreenMemoryStore {
 
     /// Drops expired entries and persists the result. No-op when nothing expired.
     public func purgeExpired() throws {
+        try purgeExpired(retentionMinutes: retentionMinutes)
+    }
+
+    /// Uses the stricter window before saving the new preference, so expired entries cannot reappear.
+    func setRetentionMinutes(_ minutes: Int) throws {
+        let next = max(0, minutes)
+        let current = retentionMinutes
+        let stricter = if current == 0 || next == 0 {
+            max(current, next)
+        } else {
+            min(current, next)
+        }
+        try purgeExpired(retentionMinutes: stricter)
+        retentionMinutes = next
+    }
+
+    private func purgeExpired(retentionMinutes: Int) throws {
+        guard isEnabled else { return }
         try ensureLoaded()
-        let cutoff = expiryCutoff(now: clock())
+        let cutoff = expiryCutoff(now: clock(), retentionMinutes: retentionMinutes)
         let live = entries.filter { !isExpired($0, cutoff: cutoff) }
         guard live.count != entries.count else { return }
         let previous = entries
         entries = live
         do {
-            try persist()
+            if live.isEmpty {
+                try forgetAll()
+            } else {
+                try persist()
+            }
         } catch {
             entries = previous
             throw error
@@ -325,6 +347,7 @@ public final class ScreenMemoryStore {
 
     /// Count and timestamp range of unexpired stored entries.
     public func stats() throws -> (count: Int, oldest: Date?, newest: Date?) {
+        guard isEnabled else { return (0, nil, nil) }
         try ensureLoaded()
         let live = liveEntries()
         let dates = live.map(\.timestamp)
@@ -339,8 +362,9 @@ public final class ScreenMemoryStore {
         }
     }
 
-    private func expiryCutoff(now: Date) -> Date? {
-        let minutes = retentionMinutes
+    var now: Date { clock() }
+
+    private func expiryCutoff(now: Date, retentionMinutes minutes: Int) -> Date? {
         guard minutes > 0 else { return nil }
         return now.addingTimeInterval(-Double(minutes) * 60)
     }
@@ -351,7 +375,7 @@ public final class ScreenMemoryStore {
     }
 
     private func liveEntries() -> [ScreenMemoryEntry] {
-        let cutoff = expiryCutoff(now: clock())
+        let cutoff = expiryCutoff(now: clock(), retentionMinutes: retentionMinutes)
         return entries.filter { !isExpired($0, cutoff: cutoff) }
     }
 

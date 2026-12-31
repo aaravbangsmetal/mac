@@ -1,5 +1,33 @@
 import Foundation
 
+/// Thread-safe box for the `UserDefaults` suite used by screen memory settings.
+///
+/// `UserDefaults` documents itself as thread-safe, but it is not `Sendable`, so the
+/// async manager passes this wrapper across isolation boundaries instead.
+public struct ScreenMemoryDefaults: @unchecked Sendable {
+    private let storage: UserDefaults
+
+    public init(_ defaults: UserDefaults) {
+        self.storage = defaults
+    }
+
+    public func object(forKey key: String) -> Any? {
+        storage.object(forKey: key)
+    }
+
+    public func bool(forKey key: String) -> Bool {
+        storage.bool(forKey: key)
+    }
+
+    public func integer(forKey key: String) -> Int {
+        storage.integer(forKey: key)
+    }
+
+    public func set(_ value: Any?, forKey key: String) {
+        storage.set(value, forKey: key)
+    }
+}
+
 /// Fixed size limits for stored screen-memory excerpts.
 ///
 /// These limits are deliberately small: screen memory stores short text excerpts,
@@ -90,6 +118,8 @@ public enum ScreenMemoryError: Error, Equatable, Sendable {
     case disabled
     /// The entry was flagged as sensitive (secure fields, password entry, and so on).
     case sensitiveContent
+    /// The excerpt was blank after sanitizing.
+    case emptyContent
     /// The input or store exceeded a hard size bound.
     case tooLarge
     /// Encryption, decryption or authentication failed (including tampering).

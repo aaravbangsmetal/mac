@@ -1,18 +1,33 @@
 import CryptoKit
 import Foundation
 import MacKit
+import Synchronization
 
-private final class ScreenMemoryTestClock {
-    var now: Date
+private final class ScreenMemoryTestClock: @unchecked Sendable {
+    private let lock: Mutex<Date>
 
     init(_ now: Date) {
-        self.now = now
+        self.lock = Mutex(now)
+    }
+
+    var now: Date {
+        get { lock.withLock { $0 } }
+        set { lock.withLock { $0 = newValue } }
     }
 }
 
 enum ScreenMemoryChecks {
     @MainActor
     static func register() {
+        CheckRunner.shared.add("screen-memory.manager.explicit-capture-and-local-recall") {
+            try await explicitCaptureAndLocalRecall()
+        }
+        CheckRunner.shared.add("screen-memory.manager.invalidates-in-flight-capture") {
+            try await invalidatesInFlightCapture()
+        }
+        CheckRunner.shared.add("screen-memory.manager.disable-deletion-failure") {
+            try await disableDeletionFailure()
+        }
         CheckRunner.shared.add("screen-memory.crypto.roundtrip-and-tamper") {
             try await cryptoRoundtripAndTamper()
         }
@@ -74,6 +89,13 @@ enum ScreenMemoryChecks {
         try? FileManager.default.removeItem(at: url)
     }
 
+    private static func makeDefaults(for directory: URL) throws -> UserDefaults {
+        guard let defaults = UserDefaults(suiteName: directory.lastPathComponent) else {
+            throw CheckFailure("could not create test UserDefaults suite")
+        }
+        return defaults
+    }
+
     @MainActor
     private static func expectError<T>(
         _ expected: ScreenMemoryError,
@@ -91,6 +113,131 @@ enum ScreenMemoryChecks {
     }
 
     // MARK: - Checks
+
+    @MainActor
+    private static func explicitCaptureAndLocalRecall() async throws {
+        let directory = try makeTemporaryDirectory()
+        defer { removeTemporaryDirectory(directory) }
+        let file = directory.appendingPathComponent(ScreenMemoryStore.fileName)
+        let keys = FakeScreenMemoryKeyProvider()
+        let base = Date(timeIntervalSince1970: 1_700_000_000)
+        let clock = Mutex(base)
+        let manager = ScreenMemoryManager(
+            directory: directory, keyProvider: keys, clock: { clock.withLock { $0 } }
+        )
+        let snapshot = ScreenMemorySnapshot(
+            app: "Notes", title: "Build", text: "Deploy failed. token=secret1234", isSensitive: false
+        )
+
+        try expectEqual(await manager.settings, ScreenMemorySettings(), "manager starts off")
+        var reads = 0
+        let disabled = try await manager.capture {
+            reads += 1
+            return snapshot
+        }
+        try expect(!disabled && reads == 0, "disabled capture never calls the reader")
+        try expectEqual(await manager.recall(query: "deploy"), ScreenMemoryRecall.emptyMessage, "disabled recall")
+
+        try await manager.setEnabled(true)
+        try expect(!keys.hasKey && !FileManager.default.fileExists(atPath: file.path), "enabling alone stores nothing")
+        try expect(!(try await manager.capture { nil }), "a missing read is skipped")
+        try expect(!(try await manager.capture {
+            ScreenMemorySnapshot(app: "Notes", title: "Build", text: "deploy secret", isSensitive: true)
+        }), "sensitive text is skipped")
+        try expect(!(try await manager.capture {
+            ScreenMemorySnapshot(app: "Notes", title: "Build", text: "  ", isSensitive: false)
+        }), "blank text is skipped")
+        try expect(!keys.hasKey && !FileManager.default.fileExists(atPath: file.path), "skipped reads store nothing")
+
+        try expect(try await manager.capture {
+            reads += 1
+            return snapshot
+        }, "explicit capture succeeds")
+        try expectEqual(reads, 1, "capture calls the reader once")
+        let answer = await manager.recall(query: "deploy")
+        try expect(answer.contains("Deploy failed") && answer.contains("[redacted]"), "recall contains redacted text")
+        try expect(!answer.contains("secret1234"), "recall omits secret values")
+
+        clock.withLock { $0 = base.addingTimeInterval(61 * 60) }
+        try await manager.setRetentionMinutes(0)
+        try expectEqual(await manager.recall(query: "deploy"), ScreenMemoryRecall.emptyMessage, "extending retention does not revive expired text")
+        try expect(!FileManager.default.fileExists(atPath: file.path), "expired-only store is deleted")
+
+        try expect(try await manager.capture { snapshot }, "capture works again after expiry")
+        try await manager.clear()
+        try expect((await manager.settings).enabled, "clear keeps memory enabled")
+        try expect(!FileManager.default.fileExists(atPath: file.path), "clear deletes stored text")
+    }
+
+    @MainActor
+    private static func invalidatesInFlightCapture() async throws {
+        let directory = try makeTemporaryDirectory()
+        defer { removeTemporaryDirectory(directory) }
+        let keys = FakeScreenMemoryKeyProvider()
+        let manager = ScreenMemoryManager(directory: directory, keyProvider: keys)
+        let snapshot = ScreenMemorySnapshot(app: "Notes", title: "Build", text: "stale text", isSensitive: false)
+        try await manager.setEnabled(true)
+
+        for disable in [false, true] {
+            var actionSucceeded = false
+            let captured = try await manager.capture {
+                do {
+                    if disable {
+                        try await manager.setEnabled(false)
+                        try await manager.setEnabled(true)
+                    } else {
+                        try await manager.clear()
+                    }
+                    actionSucceeded = true
+                } catch {
+                    return nil
+                }
+                return snapshot
+            }
+            try expect(actionSucceeded, "lifecycle change completed during the read")
+            try expect(!captured, "the in-flight read cannot repopulate memory")
+        }
+        try expect(!keys.hasKey, "discarded reads never touch the key provider")
+        try expectEqual(await manager.recall(query: "stale"), ScreenMemoryRecall.emptyMessage, "discarded reads stay out of recall")
+    }
+
+    @MainActor
+    private static func disableDeletionFailure() async throws {
+        let directory = try makeTemporaryDirectory()
+        defer { removeTemporaryDirectory(directory) }
+        let defaults = try makeDefaults(for: directory)
+        defer { defaults.removePersistentDomain(forName: directory.lastPathComponent) }
+        let file = directory.appendingPathComponent(ScreenMemoryStore.fileName)
+        let keys = FakeScreenMemoryKeyProvider()
+        let manager = ScreenMemoryManager(directory: directory, keyProvider: keys, defaults: ScreenMemoryDefaults(defaults))
+        try await manager.setEnabled(true)
+        try expect(try await manager.capture {
+            ScreenMemorySnapshot(app: "Notes", title: "Build", text: "stale text", isSensitive: false)
+        }, "capture writes a file before disable")
+
+        let files = FileManager.default
+        try files.setAttributes([.posixPermissions: 0o500], ofItemAtPath: directory.path)
+        defer { try? files.setAttributes([.posixPermissions: 0o700], ofItemAtPath: directory.path) }
+        do {
+            try await manager.setEnabled(false)
+            throw CheckFailure("disable must report the failed deletion")
+        } catch ScreenMemoryError.ioFailed {}
+        try expect(!(await manager.settings).enabled, "failed deletion still revokes access")
+        try expect(!defaults.bool(forKey: ScreenMemoryStore.enabledDefaultsKey), "disabled preference is persisted")
+        try expect(files.fileExists(atPath: file.path), "the test left a stale encrypted file")
+
+        let reopened = ScreenMemoryManager(directory: directory, keyProvider: keys, defaults: ScreenMemoryDefaults(defaults))
+        try expectEqual(await reopened.recall(query: "stale"), ScreenMemoryRecall.emptyMessage, "stale data stays hidden after restart")
+        do {
+            try await reopened.setEnabled(true)
+            throw CheckFailure("re-enable must retry deletion")
+        } catch ScreenMemoryError.ioFailed {}
+        try expect(!(await reopened.settings).enabled, "re-enable fails closed")
+        try files.setAttributes([.posixPermissions: 0o700], ofItemAtPath: directory.path)
+        try await reopened.setEnabled(true)
+        try expect(!files.fileExists(atPath: file.path), "retry removes stale data before re-enabling")
+        try expectEqual(await reopened.recall(query: "stale"), ScreenMemoryRecall.emptyMessage, "re-enable starts empty")
+    }
 
     @MainActor
     private static func cryptoRoundtripAndTamper() async throws {
@@ -218,10 +365,12 @@ enum ScreenMemoryChecks {
     private static func encryptedOnDiskAndReopen() async throws {
         let directory = try makeTemporaryDirectory()
         defer { removeTemporaryDirectory(directory) }
+        let defaults = try makeDefaults(for: directory)
+        defer { defaults.removePersistentDomain(forName: directory.lastPathComponent) }
 
         let clock = ScreenMemoryTestClock(Date(timeIntervalSince1970: 1_700_000_000))
         let keys = FakeScreenMemoryKeyProvider()
-        let store = ScreenMemoryStore(directory: directory, keyProvider: keys, clock: { clock.now })
+        let store = ScreenMemoryStore(directory: directory, keyProvider: keys, clock: { clock.now }, defaults: ScreenMemoryDefaults(defaults))
         store.isEnabled = true
 
         let plaintext = "Invoice 42 total is 19.99 for unique-marker-7391"
@@ -249,7 +398,7 @@ enum ScreenMemoryChecks {
         let permissions = (attributes[.posixPermissions] as? NSNumber)?.intValue
         try expectEqual(permissions, 0o600, "memory file permissions")
 
-        let reopened = ScreenMemoryStore(directory: directory, keyProvider: keys, clock: { clock.now })
+        let reopened = ScreenMemoryStore(directory: directory, keyProvider: keys, clock: { clock.now }, defaults: ScreenMemoryDefaults(defaults))
         try reopened.load()
         let found = try reopened.search("unique-marker-7391")
         try expectEqual(found.count, 1, "search after reopen finds the entry")
@@ -334,11 +483,13 @@ enum ScreenMemoryChecks {
     private static func retentionPurge() async throws {
         let directory = try makeTemporaryDirectory()
         defer { removeTemporaryDirectory(directory) }
+        let defaults = try makeDefaults(for: directory)
+        defer { defaults.removePersistentDomain(forName: directory.lastPathComponent) }
 
         let base = Date(timeIntervalSince1970: 1_700_200_000)
         let clock = ScreenMemoryTestClock(base)
         let keys = FakeScreenMemoryKeyProvider()
-        let store = ScreenMemoryStore(directory: directory, keyProvider: keys, clock: { clock.now })
+        let store = ScreenMemoryStore(directory: directory, keyProvider: keys, clock: { clock.now }, defaults: ScreenMemoryDefaults(defaults))
         store.isEnabled = true
         store.retentionMinutes = 60
 
@@ -361,7 +512,7 @@ enum ScreenMemoryChecks {
         try store.purgeExpired()
         try expectEqual(try store.stats().count, 0, "purge keeps store empty")
 
-        let reopened = ScreenMemoryStore(directory: directory, keyProvider: keys, clock: { clock.now })
+        let reopened = ScreenMemoryStore(directory: directory, keyProvider: keys, clock: { clock.now }, defaults: ScreenMemoryDefaults(defaults))
         try reopened.load()
         try expectEqual(try reopened.stats().count, 0, "purge persisted the removal")
 
@@ -393,11 +544,13 @@ enum ScreenMemoryChecks {
     private static func maxEntriesEviction() async throws {
         let directory = try makeTemporaryDirectory()
         defer { removeTemporaryDirectory(directory) }
+        let defaults = try makeDefaults(for: directory)
+        defer { defaults.removePersistentDomain(forName: directory.lastPathComponent) }
 
         let base = Date(timeIntervalSince1970: 1_700_300_000)
         let clock = ScreenMemoryTestClock(base)
         let keys = FakeScreenMemoryKeyProvider()
-        let store = ScreenMemoryStore(directory: directory, keyProvider: keys, clock: { clock.now })
+        let store = ScreenMemoryStore(directory: directory, keyProvider: keys, clock: { clock.now }, defaults: ScreenMemoryDefaults(defaults))
         store.isEnabled = true
         store.maxEntries = 3
 
@@ -424,7 +577,7 @@ enum ScreenMemoryChecks {
         try expectEqual(try store.search("secondmarker").count, 0, "second oldest entry evicted")
         try expectEqual(try store.search("newestmarker").count, 1, "newest entry kept")
 
-        let reopened = ScreenMemoryStore(directory: directory, keyProvider: keys, clock: { clock.now })
+        let reopened = ScreenMemoryStore(directory: directory, keyProvider: keys, clock: { clock.now }, defaults: ScreenMemoryDefaults(defaults))
         try reopened.load()
         try expectEqual(try reopened.stats().count, 3, "eviction persisted")
         try expectEqual(try reopened.recent(limit: 10).first?.text, "newestmarker", "newest entry persisted")
@@ -512,10 +665,12 @@ enum ScreenMemoryChecks {
     private static func tamperAndKeyFailure() async throws {
         let directory = try makeTemporaryDirectory()
         defer { removeTemporaryDirectory(directory) }
+        let defaults = try makeDefaults(for: directory)
+        defer { defaults.removePersistentDomain(forName: directory.lastPathComponent) }
 
         let base = Date(timeIntervalSince1970: 1_700_600_000)
         let keys = FakeScreenMemoryKeyProvider()
-        let store = ScreenMemoryStore(directory: directory, keyProvider: keys, clock: { base })
+        let store = ScreenMemoryStore(directory: directory, keyProvider: keys, clock: { base }, defaults: ScreenMemoryDefaults(defaults))
         store.isEnabled = true
         try store.record(
             ScreenMemoryEntry(
@@ -532,7 +687,7 @@ enum ScreenMemoryChecks {
         bytes[last] ^= 0x40
         try bytes.write(to: store.fileURL, options: .atomic)
 
-        let tampered = ScreenMemoryStore(directory: directory, keyProvider: keys, clock: { base })
+        let tampered = ScreenMemoryStore(directory: directory, keyProvider: keys, clock: { base }, defaults: ScreenMemoryDefaults(defaults))
         try expectError(.cryptoFailed, "tampered load") {
             try tampered.load()
         }
@@ -550,7 +705,7 @@ enum ScreenMemoryChecks {
         try expectEqual(try tampered.recent().count, 0, "forgetAll clears a tampered store")
         try expect(!FileManager.default.fileExists(atPath: tampered.fileURL.path), "forgetAll removes tampered file")
 
-        let missing = ScreenMemoryStore(directory: directory, keyProvider: keys, clock: { base })
+        let missing = ScreenMemoryStore(directory: directory, keyProvider: keys, clock: { base }, defaults: ScreenMemoryDefaults(defaults))
         try missing.load()
         try expectEqual(try missing.stats().count, 0, "missing file loads as empty")
 
@@ -745,7 +900,7 @@ enum ScreenMemoryChecks {
         defer { defaults.removePersistentDomain(forName: suiteName) }
 
         let keys = FakeScreenMemoryKeyProvider()
-        let first = ScreenMemoryStore(directory: directory, keyProvider: keys, clock: { base }, defaults: defaults)
+        let first = ScreenMemoryStore(directory: directory, keyProvider: keys, clock: { base }, defaults: ScreenMemoryDefaults(defaults))
         try expectEqual(first.isEnabled, false, "defaults start OFF")
         try expectEqual(first.retentionMinutes, 60, "default retention from defaults")
         try expectEqual(first.maxEntries, 500, "default max entries from defaults")
@@ -754,7 +909,7 @@ enum ScreenMemoryChecks {
         first.retentionMinutes = 480
         first.maxEntries = 42
 
-        let second = ScreenMemoryStore(directory: directory, keyProvider: keys, clock: { base }, defaults: defaults)
+        let second = ScreenMemoryStore(directory: directory, keyProvider: keys, clock: { base }, defaults: ScreenMemoryDefaults(defaults))
         try expectEqual(second.isEnabled, true, "enabled persists in defaults")
         try expectEqual(second.retentionMinutes, 480, "retention persists in defaults")
         try expectEqual(second.maxEntries, 42, "max entries persists in defaults")

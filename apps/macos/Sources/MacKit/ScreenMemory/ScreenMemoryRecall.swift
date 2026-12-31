@@ -4,8 +4,7 @@ import Foundation
 /// such as "what did that error say?" from local, encrypted screen memory.
 ///
 /// It never logs queries, results, titles or text. All formatting is bounded so the
-/// recalled snippet stays small in the model context.
-@MainActor
+/// recalled snippet stays small for local display.
 public final class ScreenMemoryRecall {
     public static let emptyMessage = "Nothing stored..."
     public static let unavailableMessage = "Screen memory is unavailable."
@@ -22,9 +21,12 @@ public final class ScreenMemoryRecall {
     /// Returns compact lines for matching entries:
     /// `[2m ago] App — Title: excerpt`, with `[redacted]` preserved.
     /// Returns `Nothing stored...` when memory is disabled or has no match.
+    @MainActor
     public func recall(query: String, now: Date = Date()) async -> String {
-        guard store.isEnabled else { return Self.emptyMessage }
+        localText(query: query, now: now)
+    }
 
+    func localText(query: String, now: Date) -> String {
         let results: [ScreenMemoryEntry]
         do {
             results = try store.search(query, limit: Self.maxEntries)

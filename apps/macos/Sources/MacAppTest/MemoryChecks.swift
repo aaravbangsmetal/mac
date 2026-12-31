@@ -7,8 +7,8 @@ enum MemoryChecks {
         check("memory.skillstore.lifecycle") { try await skillStoreLifecycle() }
         check("memory.skillstore.validation") { try await skillStoreValidation() }
         check("memory.skillstore.corrupt-and-collisions") { try await skillStoreCorruptAndCollisions() }
-        check("memory.skillrecorder.mapping") { try await skillRecorderMapping() }
-        check("memory.skillrecorder.cap-and-secrets") { try await skillRecorderCapAndSecrets() }
+        check("memory.skillrecorder.projection") { try await skillRecorderProjection() }
+        check("memory.skillrecorder.consent-and-cap") { try await skillRecorderConsentAndCap() }
         check("memory.skillrunner.run") { try await skillRunnerRun() }
         check("memory.skillrunner.failures") { try await skillRunnerFailures() }
         check("memory.tracestore.ring-and-exports") { try await traceStoreChecks() }
@@ -17,6 +17,9 @@ enum MemoryChecks {
         check("memory.timelinestore.ring") { try await timelineStoreChecks() }
         check("memory.notesstore.persistence-and-caps") { try await notesStoreChecks() }
         check("memory.mcp.jsonrpc-framing") { try await jsonRPCFramingChecks() }
+        check("memory.mcp.child-environment") { try await mcpChildEnvironment() }
+        check("memory.mcp.start-cancellation") { try await mcpStartCancellation() }
+        check("memory.mcp.closed-stdin") { try await mcpClosedStdin() }
     }
 
     // MARK: - Temporary directories
@@ -255,115 +258,122 @@ enum MemoryChecks {
     // MARK: - SkillRecorder
 
     @MainActor
-    private static func skillRecorderMapping() async throws {
-        let calls: [RecordedCall] = [
-            RecordedCall(name: "screen_read", arguments: [:]),
-            RecordedCall(name: "window_list", arguments: [:]),
-            RecordedCall(name: "clipboard_get", arguments: [:]),
-            RecordedCall(name: "wait", arguments: ["ms": 250]),
-            RecordedCall(name: "cursor_point", arguments: ["x": 10, "y": 20]),
-            RecordedCall(name: "ui_click", arguments: ["target": "#4", "x": 120, "y": 240]),
-            RecordedCall(name: "ui_click", arguments: ["x": 10, "y": 20]),
-            RecordedCall(name: "ui_type", arguments: ["target": "#5", "text": "hello", "replace": true, "enter": true, "x": 12, "y": 14]),
-            RecordedCall(name: "ui_keys", arguments: ["keys": "cmd+s"]),
-            RecordedCall(name: "ui_press", arguments: ["target": "#6"]),
-            RecordedCall(name: "ui_focus", arguments: ["target": "#2"]),
-            RecordedCall(name: "ui_set_value", arguments: ["target": "#3", "value": "42"]),
-            RecordedCall(name: "ui_scroll", arguments: ["direction": "down", "amount": 3.0]),
-            RecordedCall(name: "ui_move", arguments: ["x": 50, "y": 60.5]),
-            RecordedCall(name: "app_open", arguments: ["name": "Notes"]),
-            RecordedCall(name: "open_url", arguments: ["url": "https://example.com"]),
-            RecordedCall(name: "window_focus", arguments: ["app": "Notes"]),
-            RecordedCall(name: "window_arrange", arguments: ["position": "left", "app": "Notes"]),
-            RecordedCall(name: "clipboard_set", arguments: ["text": "copied"]),
-            RecordedCall(name: "draw_text", arguments: ["text": "hello", "x": 400, "y": 500]),
-            RecordedCall(name: "draw_mark", arguments: ["shape": "circle", "target": "#7", "x": 1, "y": 2]),
-            RecordedCall(name: "shell_run", arguments: ["command": "echo secret-token-here", "timeout_ms": 5000]),
-            RecordedCall(name: "screen_shot", arguments: [:]),
-            RecordedCall(name: "unknown_tool", arguments: ["target": "#1"]),
-        ]
-        let steps = SkillRecorder.steps(from: calls)
-        try expectEqual(steps.map(\.op), [
-            "ui_click", "ui_click", "ui_type", "ui_keys", "ui_press", "ui_focus", "ui_set_value",
-            "ui_scroll", "ui_move", "app_open", "open_url", "window_focus",
-            "window_arrange", "clipboard_set", "draw_text", "draw_mark", "shell_run",
-        ], "read-only and unknown tools skipped, mutating tools kept in order")
+    private static func skillRecorderProjection() async throws {
+        try await withTempDirectory { dir in
+            let recorder = SkillRecorder()
+            let session = recorder.beginRecording()
+            let sensitive = "private-capture-fixture"
+            let result = ToolResult(ok: true, output: ["text": sensitive, "image_base64": sensitive])
 
-        try expectEqual(steps[0].arguments, ["target": "#4"], "coords dropped when target exists")
-        try expectEqual(steps[0].label, "Click #4", "click label")
-        try expectEqual(steps[1].arguments, ["x": "10", "y": "20"], "coords kept without target")
-        try expect(steps[1].label.contains("10"), "coordinate click label")
+            for name in [
+                "screen_read", "screen_shot", "clipboard_get", "clipboard_set", "shell_run",
+                "ui_type", "ui_set_value", "ui_keys", "ui_click", "ui_press", "ui_focus",
+                "open_url", "draw_text", "ui_move", "unknown_tool",
+            ] {
+                let request = ToolCallRequest(id: name, name: name, arguments: [
+                    "target": "#1", "command": sensitive, "text": sensitive, "value": sensitive,
+                    "url": "https://user:\(sensitive)@example.com", "keys": sensitive,
+                ])
+                try expect(
+                    !recorder.recordCompletedTool(request, result: result, classification: .providerAllowed, session: session),
+                    "tool excluded from recording"
+                )
+            }
 
-        let typed = steps[2]
-        try expectEqual(typed.arguments["text"], "hello", "text preserved")
-        try expectEqual(typed.arguments["target"], "#5", "target preserved")
-        try expectEqual(typed.arguments["replace"], "true", "bool stringified")
-        try expectEqual(typed.arguments["enter"], "true", "bool stringified")
-        try expect(typed.arguments["x"] == nil, "coords dropped when target exists on ui_type")
-        try expect(!typed.label.contains("hello"), "type label does not echo text")
-        try expect(!typed.label.isEmpty, "type has a label")
+            let calls = [
+                ToolCallRequest(id: "open", name: "app_open", arguments: ["name": sensitive]),
+                ToolCallRequest(id: "arrange", name: "window_arrange", arguments: [
+                    "app": sensitive, "title": sensitive, "position": "LEFT", "text": sensitive,
+                ]),
+                ToolCallRequest(id: "focus", name: "window_focus", arguments: ["title": sensitive]),
+                ToolCallRequest(id: "scroll", name: "ui_scroll", arguments: [
+                    "direction": "DOWN", "amount": 200, "label": sensitive,
+                ]),
+            ]
+            for request in calls {
+                try expect(
+                    recorder.recordCompletedTool(request, result: result, classification: .providerAllowed, session: session),
+                    "completed call recorded"
+                )
+            }
+            let malformed = ToolCallRequest(id: "bad", name: "ui_scroll", arguments: ["direction": "up", "amount": true])
+            try expect(
+                !recorder.recordCompletedTool(malformed, result: result, classification: .providerAllowed, session: session),
+                "malformed argument rejected"
+            )
 
-        try expectEqual(steps[3].arguments, ["keys": "cmd+s"], "keys preserved")
-        try expectEqual(steps[4].arguments, ["target": "#6"], "press target")
-        try expectEqual(steps[5].arguments, ["target": "#2"], "focus target")
-        try expectEqual(steps[6].arguments, ["target": "#3", "value": "42"], "set value")
-        try expectEqual(steps[7].arguments, ["direction": "down", "amount": "3"], "scroll args")
-        try expectEqual(steps[8].arguments, ["x": "50", "y": "60.5"], "move args")
-        try expectEqual(steps[9].arguments, ["name": "Notes"], "app_open name")
-        try expectEqual(steps[10].arguments, ["url": "https://example.com"], "url preserved")
-        try expect(!steps[10].label.contains("example.com"), "link label does not echo url")
-        try expectEqual(steps[11].arguments, ["app": "Notes"], "window_focus app")
-        try expectEqual(steps[12].arguments, ["position": "left", "app": "Notes"], "window_arrange")
-        try expectEqual(steps[13].arguments, ["text": "copied"], "clipboard_set text preserved")
-        try expect(!steps[13].label.contains("copied"), "clipboard label does not echo text")
-        try expectEqual(steps[14].arguments, ["text": "hello", "x": "400", "y": "500"], "draw_text keeps coords")
-        try expectEqual(steps[15].arguments, ["shape": "circle", "target": "#7"], "draw_mark drops coords with target")
-        try expectEqual(steps[16].arguments, ["command": "echo secret-token-here", "timeout_ms": "5000"], "shell args")
-        try expect(!steps[16].label.contains("echo"), "shell label does not echo command")
+            let steps = try require(recorder.finishRecording(session: session), "recorded draft")
+            try expectEqual(steps, [
+                SkillStep(op: "app_open", label: "Open app", arguments: ["name": "{{app_1}}"]),
+                SkillStep(op: "window_arrange", label: "Arrange window left", arguments: [
+                    "app": "{{app_2}}", "title": "{{window_2}}", "position": "left",
+                ]),
+                SkillStep(op: "window_focus", label: "Focus window", arguments: ["title": "{{window_3}}"]),
+                SkillStep(op: "ui_scroll", label: "Scroll down", arguments: ["direction": "down", "amount": "100"]),
+            ], "draft contains only structural arguments and generated parameters")
 
-        for step in steps {
-            try expect(!step.label.isEmpty, "every step has a label")
-            try expect(step.expect == nil, "recorder leaves expect nil")
+            let store = SkillStore(directory: dir)
+            let saved = try store.save(Skill(name: "Layout", steps: steps))
+            try expectEqual(try store.load(named: "Layout"), saved, "safe draft survives persistence")
+            let files = try FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil)
+            let file = try require(files.first, "saved skill file")
+            try expect(!(try String(contentsOf: file, encoding: .utf8)).contains(sensitive), "raw content absent from disk")
         }
-
-        // Argument keys outside the semantic allowlist are dropped.
-        let noisy = SkillRecorder.steps(from: [
-            RecordedCall(name: "ui_click", arguments: ["target": "#1", "debug": "junk", "x": 1, "y": 2]),
-        ])
-        try expectEqual(noisy.first?.arguments, ["target": "#1"], "unknown keys dropped")
     }
 
     @MainActor
-    private static func skillRecorderCapAndSecrets() async throws {
-        let secretCalls: [RecordedCall] = [
-            RecordedCall(name: "ui_type", arguments: ["target": "Password", "text": "hunter2"]),
-            RecordedCall(name: "ui_type", arguments: ["target": "#9", "text": "hello"]),
-            RecordedCall(name: "ui_set_value", arguments: ["target": "Account Secret", "value": "hunter2"]),
-            RecordedCall(name: "ui_set_value", arguments: ["target": "API token", "value": "abc"]),
-            RecordedCall(name: "ui_type", arguments: ["target": "Recovery Passcode", "text": "1234"]),
-            RecordedCall(name: "ui_type", arguments: ["target": "Key", "text": "abc"]),
-            RecordedCall(name: "ui_type", arguments: ["target": "Monkey notes", "text": "ok"]),
-            RecordedCall(name: "ui_set_value", arguments: ["target": "Notes", "value": "ok"]),
-        ]
-        let kept = SkillRecorder.steps(from: secretCalls)
-        try expectEqual(kept.count, 3, "secret-looking targets skipped")
-        try expectEqual(kept.map { $0.arguments["target"] ?? "" }, ["#9", "Monkey notes", "Notes"], "remaining targets")
+    private static func skillRecorderConsentAndCap() async throws {
+        let recorder = SkillRecorder()
+        let request = ToolCallRequest(id: "scroll", name: "ui_scroll", arguments: ["direction": "up"])
+        let success = ToolResult(ok: true)
+        try expect(recorder.activeSession == nil, "recording starts disabled")
         try expect(
-            !kept.contains { $0.arguments["text"] == "hunter2" || $0.arguments["value"] == "hunter2" },
-            "secret text not recorded"
+            !recorder.recordCompletedTool(request, result: success, classification: .providerAllowed, session: UUID()),
+            "completion without user-enabled session is ignored"
         )
 
-        // Cap at 40 steps, marking the last kept step.
-        let many = (0..<55).map { _ in RecordedCall(name: "ui_keys", arguments: ["keys": "down"]) }
-        let capped = SkillRecorder.steps(from: many)
-        try expectEqual(capped.count, 40, "capped at 40 steps")
-        try expect(capped[39].label.hasSuffix("(truncated)"), "last kept step marked truncated")
-        try expect(!capped[38].label.contains("truncated"), "earlier steps not marked")
-        try expectEqual(capped[39].arguments, ["keys": "down"], "capped step keeps its arguments")
+        let cancelled = recorder.beginRecording()
+        try expect(
+            recorder.recordCompletedTool(request, result: success, classification: .providerAllowed, session: cancelled),
+            "step in the cancelled draft"
+        )
+        recorder.cancelRecording()
+        let session = recorder.beginRecording()
+        try expect(recorder.finishRecording(session: cancelled) == nil, "stale finish leaves current session active")
+        try expect(
+            !recorder.recordCompletedTool(request, result: success, classification: .providerAllowed, session: cancelled),
+            "stale completion is ignored"
+        )
+        for classification in [SkillRecorder.Classification.providerConfirmed, .other] {
+            try expect(
+                !recorder.recordCompletedTool(request, result: success, classification: classification, session: session),
+                "only provider calls allowed without confirmation can enter the draft"
+            )
+        }
+        for failure in [ToolResult(ok: false), ToolResult(ok: true, error: "cancelled")] {
+            try expect(
+                !recorder.recordCompletedTool(request, result: failure, classification: .providerAllowed, session: session),
+                "failed or inconsistent completion is ignored"
+            )
+        }
+        try expectEqual(recorder.finishRecording(session: session), [], "all rejected completions leave no steps")
 
-        let exact = SkillRecorder.steps(from: Array(many.prefix(40)))
-        try expectEqual(exact.count, 40, "40 steps kept")
-        try expect(!exact[39].label.contains("truncated"), "exact cap is not marked")
+        for count in [SkillStore.maxSteps, SkillStore.maxSteps + 5] {
+            let session = recorder.beginRecording()
+            for index in 0..<count {
+                let call = ToolCallRequest(id: "scroll-\(index)", name: request.name, arguments: request.arguments)
+                let appended = recorder.recordCompletedTool(call, result: success, classification: .providerAllowed, session: session)
+                try expectEqual(appended, index < SkillStore.maxSteps, "recording cap")
+            }
+            let draft = try require(recorder.finishRecording(session: session), "capped draft")
+            try expectEqual(draft.count, SkillStore.maxSteps, "draft has at most 40 steps")
+            let last = try require(draft.last, "last recorded step")
+            try expectEqual(last.label, count > SkillStore.maxSteps ? "Scroll up (truncated)" : "Scroll up", "overflow marker")
+            try expect(
+                !recorder.recordCompletedTool(request, result: success, classification: .providerAllowed, session: session),
+                "completion after finish is ignored"
+            )
+        }
     }
 
     // MARK: - SkillRunner
@@ -795,6 +805,120 @@ enum MemoryChecks {
             try expect(corruptStore.all().isEmpty, "corrupt notes file reads as empty")
             try corruptStore.setNote(app: "Notes", note: "fresh")
             try expectEqual(corruptStore.note(for: "Notes"), "fresh", "corrupt file overwritten on set")
+        }
+    }
+
+    // MARK: - MCP stdio
+
+    @MainActor
+    private static func writeMCPFixture(_ script: String, at url: URL) throws {
+        try ("#!/bin/sh\n" + script + "\n").write(to: url, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: url.path)
+    }
+
+    @MainActor
+    private static func mcpChildEnvironment() async throws {
+        try await withTempDirectory { dir in
+            let command = "mcp-environment-fixture"
+            let ambientToken = "MAC_MCP_FIXTURE_TOKEN_\(UUID().uuidString.replacingOccurrences(of: "-", with: ""))"
+            let ambientConfig = "MAC_MCP_FIXTURE_CONFIG_\(UUID().uuidString.replacingOccurrences(of: "-", with: ""))"
+            defer {
+                unsetenv(ambientToken)
+                unsetenv(ambientConfig)
+            }
+            try expectEqual(setenv(ambientToken, "fixture-token", 1), 0, "seed ambient token")
+            try expectEqual(setenv(ambientConfig, "ambient", 1), 0, "seed ambient runtime configuration")
+
+            try writeMCPFixture(
+                """
+                IFS= read -r line || exit 1
+                if [ "${\(ambientToken)+present}" = present ] ||
+                   [ "${\(ambientConfig)}" != explicit ] ||
+                   [ "$PATH" != "$1" ] || [ "$HOME" != "$2" ] || [ "$TMPDIR" != "$3" ]; then
+                    printf '%s\\n' '{"jsonrpc":"2.0","id":1,"error":{"code":-32603,"message":"unexpected fixture environment"}}'
+                else
+                    printf '%s\\n' '{"jsonrpc":"2.0","id":1,"result":{}}'
+                fi
+                while IFS= read -r line; do :; done
+                """,
+                at: dir.appendingPathComponent(command)
+            )
+
+            let parent = ProcessInfo.processInfo.environment
+            let client = MCPClient(
+                command: command,
+                arguments: [dir.path, parent["HOME"] ?? "", parent["TMPDIR"] ?? ""],
+                environment: ["PATH": dir.path, ambientConfig: "explicit"]
+            )
+            try await client.start()
+            let running = await client.isRunning
+            await client.stop()
+            try expect(running, "fixture initialized with the expected child environment")
+        }
+    }
+
+    @MainActor
+    private static func mcpStartCancellation() async throws {
+        try await withTempDirectory { dir in
+            let fixture = dir.appendingPathComponent("mcp-cancellation-fixture")
+            let firstLaunch = dir.appendingPathComponent("first-launch")
+            try writeMCPFixture(
+                """
+                IFS= read -r line || exit 1
+                if [ -f "$1" ]; then
+                    printf '%s\\n' '{"jsonrpc":"2.0","id":1,"result":{}}'
+                else
+                    : > "$1"
+                fi
+                while IFS= read -r line; do :; done
+                """,
+                at: fixture
+            )
+            let client = MCPClient(command: fixture.path, arguments: [firstLaunch.path])
+            let startup = Task { try await client.start() }
+            defer { startup.cancel() }
+            let clock = ContinuousClock()
+            let deadline = clock.now + .seconds(2)
+            while !FileManager.default.fileExists(atPath: firstLaunch.path), clock.now < deadline {
+                try await Task.sleep(for: .milliseconds(10))
+            }
+            try expect(FileManager.default.fileExists(atPath: firstLaunch.path), "fixture received initialize")
+            startup.cancel()
+            do {
+                try await startup.value
+                throw CheckFailure("cancelled MCP startup succeeded")
+            } catch is CancellationError {
+                let running = await client.isRunning
+                try expect(!running, "cancelled startup left the client stopped")
+            }
+            try await client.start()
+            let running = await client.isRunning
+            await client.stop()
+            try expect(running, "MCP client can start again after cancellation")
+        }
+    }
+
+    @MainActor
+    private static func mcpClosedStdin() async throws {
+        try await withTempDirectory { dir in
+            let fixture = dir.appendingPathComponent("mcp-closed-stdin-fixture")
+            try writeMCPFixture(
+                """
+                IFS= read -r line || exit 1
+                exec 0<&-
+                printf '%s\\n' '{"jsonrpc":"2.0","id":1,"result":{}}'
+                exec /bin/sleep 10
+                """,
+                at: fixture
+            )
+            let client = MCPClient(command: fixture.path, arguments: [])
+            do {
+                try await client.start()
+                await client.stop()
+                throw CheckFailure("initialization succeeded with the server's stdin closed")
+            } catch let error as MCPError {
+                try expectEqual(error, .processFailed, "closed stdin is a transport failure")
+            }
         }
     }
 

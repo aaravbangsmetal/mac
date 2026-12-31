@@ -414,7 +414,9 @@ test "c abi confirm deny: shell_run asks and denial returns declined_by_user to 
 
     const confirm = (try waitForType(core, gpa, "confirm", 2000)) orelse return error.Timeout;
     defer confirm.parsed.deinit();
-    try testing.expectEqualStrings("call_shell", confirm.root.get("id").?.string);
+    const confirm_id = confirm.root.get("id").?.string;
+    try testing.expect(std.mem.startsWith(u8, confirm_id, "call_"));
+    try testing.expect(!std.mem.eql(u8, "call_shell", confirm_id));
     try testing.expectEqualStrings("shell_run", confirm.root.get("name").?.string);
     try testing.expect(confirm.root.get("reason").?.string.len > 0);
     try testing.expectEqualStrings("ls -la", confirm.root.get("arguments").?.object.get("command").?.string);

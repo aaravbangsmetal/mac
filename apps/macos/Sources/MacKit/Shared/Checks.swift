@@ -56,3 +56,10 @@ public func expectEqual<T: Equatable>(_ actual: T, _ expected: T, _ message: Str
         throw CheckFailure("\(message): expected \(expected), got \(actual)")
     }
 }
+
+public func require<T>(_ value: T?, _ message: String) throws -> T {
+    guard let value else {
+        throw CheckFailure("missing \(message)")
+    }
+    return value
+}

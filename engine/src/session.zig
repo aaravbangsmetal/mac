@@ -273,6 +273,17 @@ pub const Engine = struct {
     screen_map: gate.ScreenMap = undefined,
     last_partial: []u8 = &.{},
 
+    /// App names already emitted as early `app_open` calls in this generation.
+    early_emitted: std.ArrayList([]u8) = .empty,
+    early_gen: u64 = 0,
+    early_seq: u64 = 0,
+    /// Mid-turn steering note waiting for the next provider request.
+    steer_text: []u8 = &.{},
+    steer_last_sent: []u8 = &.{},
+    steer_new_words: usize = 0,
+    steer_seen_words: usize = 0,
+    steer_last_ms: i64 = 0,
+
     pub fn create(alloc: Allocator) !*Engine {
         const engine = try alloc.create(Engine);
         engine.* = .{
@@ -299,7 +310,7 @@ pub const Engine = struct {
         engine.screen_map = gate.ScreenMap.init(alloc);
         errdefer engine.screen_map.deinit();
 
-        engine.threaded = std.Io.Threaded.init(alloc, .{});
+        engine.threaded = std.Io.Threaded.init(alloc, .{ .environ = processEnviron() });
         errdefer engine.threaded.deinit();
         engine.io = engine.threaded.io();
         engine.http_client = .{
@@ -336,6 +347,10 @@ pub const Engine = struct {
         self.screen_map.deinit();
         self.agenda.deinit();
         if (self.last_partial.len > 0) self.alloc.free(self.last_partial);
+        self.clearEarlyLocked();
+        self.early_emitted.deinit(self.alloc);
+        freeOwned(self.alloc, &self.steer_text);
+        freeOwned(self.alloc, &self.steer_last_sent);
         freeOwned(self.alloc, &self.cfg_provider);
         freeOwned(self.alloc, &self.cfg_base_url);
         freeOwned(self.alloc, &self.cfg_model);
@@ -606,6 +621,8 @@ pub const Engine = struct {
         self.agenda.clear();
         self.session_open = false;
         freeOwned(self.alloc, &self.last_partial);
+        self.clearEarlyLocked();
+        self.clearSteerLocked();
         if (self.conversation) |conv| {
             conv.destroy(self.alloc);
             self.conversation = null;
@@ -621,6 +638,111 @@ pub const Engine = struct {
         const copy = self.alloc.dupe(u8, text) catch return;
         if (self.last_partial.len > 0) self.alloc.free(self.last_partial);
         self.last_partial = copy;
+
+        // Partial transcripts drive two independent heuristics: early app
+        // opens before a turn starts, and steering notes while one is active.
+        // The steering throttle uses word growth plus elapsed time from
+        // session_ext.early.nextSteer; the note is only attached to the next
+        // provider request after tool results.
+        if (self.session_open and self.agenda.active() == null and self.active_turns == 0) {
+            self.handleEarlyActionsLocked(text);
+        } else if (self.agenda.active() != null) {
+            const words = countWords(text);
+            if (words > self.steer_seen_words) self.steer_new_words +|= words - self.steer_seen_words;
+            self.steer_seen_words = words;
+            self.evaluateSteerLocked();
+        }
+    }
+
+    fn clearEarlyLocked(self: *Engine) void {
+        for (self.early_emitted.items) |name| self.alloc.free(name);
+        self.early_emitted.clearRetainingCapacity();
+        self.early_gen = self.generation.value;
+    }
+
+    fn clearSteerLocked(self: *Engine) void {
+        freeOwned(self.alloc, &self.steer_text);
+        freeOwned(self.alloc, &self.steer_last_sent);
+        self.steer_new_words = 0;
+        self.steer_seen_words = 0;
+    }
+
+    fn evaluateSteerLocked(self: *Engine) void {
+        if (self.agenda.active() == null) return;
+        if (self.last_partial.len == 0) return;
+        const now = nowMs(self.io);
+        const elapsed: u64 = if (now > self.steer_last_ms) @intCast(now - self.steer_last_ms) else 0;
+        const candidate = session_ext.early.nextSteer(self.last_partial, self.steer_last_sent, self.steer_new_words, elapsed) orelse return;
+        const max_len: usize = 500;
+        var clipped = candidate;
+        if (clipped.len > max_len) {
+            var end: usize = max_len;
+            while (end > 0 and clipped[end] & 0xc0 == 0x80) end -= 1;
+            clipped = clipped[0..end];
+        }
+        if (clipped.len == 0) return;
+        const text_copy = self.alloc.dupe(u8, clipped) catch return;
+        const sent_copy = self.alloc.dupe(u8, clipped) catch {
+            self.alloc.free(text_copy);
+            return;
+        };
+        freeOwned(self.alloc, &self.steer_text);
+        freeOwned(self.alloc, &self.steer_last_sent);
+        self.steer_text = text_copy;
+        self.steer_last_sent = sent_copy;
+        self.steer_new_words = 0;
+        self.steer_last_ms = now;
+    }
+
+    fn takeSteer(self: *Engine) ?[]u8 {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        if (self.closed) return null;
+        self.evaluateSteerLocked();
+        if (self.steer_text.len == 0) return null;
+        const out = self.steer_text;
+        self.steer_text = &.{};
+        return out;
+    }
+
+    fn handleEarlyActionsLocked(self: *Engine, text: []const u8) void {
+        if (self.early_gen != self.generation.value) self.clearEarlyLocked();
+        var actions: std.ArrayList(session_ext.early.EarlyAction) = .empty;
+        defer actions.deinit(self.alloc);
+        session_ext.early.parseEarlyActions(text, &actions, self.alloc) catch return;
+        for (actions.items) |action| {
+            const app = switch (action) {
+                .open_app => |name| name,
+                // Window arrangement waits for the model-planned turn.
+                .arrange_window => continue,
+            };
+            if (app.len == 0 or app.len > 128) continue;
+            var seen = false;
+            for (self.early_emitted.items) |existing| {
+                if (std.ascii.eqlIgnoreCase(existing, app)) {
+                    seen = true;
+                    break;
+                }
+            }
+            if (seen) continue;
+
+            const Args = struct { name: []const u8 };
+            var arena = std.heap.ArenaAllocator.init(self.alloc);
+            defer arena.deinit();
+            const args_json = std.json.Stringify.valueAlloc(arena.allocator(), Args{ .name = app }, .{}) catch continue;
+            if (gate.evaluate("app_open", args_json, &self.screen_map).action != .allow) continue;
+
+            const name_copy = self.alloc.dupe(u8, app) catch continue;
+            self.early_emitted.append(self.alloc, name_copy) catch {
+                self.alloc.free(name_copy);
+                continue;
+            };
+            self.early_seq +%= 1;
+            var id_buffer: [48]u8 = undefined;
+            const wire_id = std.fmt.bufPrint(&id_buffer, "early_{d}", .{self.early_seq}) catch continue;
+            const ev = protocol.encodeToolCall(event_alloc, wire_id, "app_open", args_json) catch continue;
+            _ = self.emitLocked(self.generation.value, ev);
+        }
     }
 
     fn handleUserFinal(self: *Engine, text: []const u8) void {
@@ -682,6 +804,9 @@ pub const Engine = struct {
     fn interruptTurnLocked(self: *Engine) bool {
         self.generation = self.generation.bump();
         self.clearPendingLocked();
+        self.clearEarlyLocked();
+        self.clearSteerLocked();
+        freeOwned(self.alloc, &self.last_partial);
         if (self.agenda.active() == null) return false;
         self.agenda.pauseActive();
         self.screen_map.clear();
@@ -697,6 +822,9 @@ pub const Engine = struct {
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
         if (self.closed) return;
+        // Early app_open calls are fire-and-forget; their result is accepted
+        // and ignored without being tied to an active turn.
+        if (std.mem.startsWith(u8, tr.id, "early_")) return;
         const p = if (self.pending) |*pp| pp else return;
         if (p.kind != .tool or p.decided) return;
         if (!std.mem.eql(u8, p.id, tr.id)) return;
@@ -734,6 +862,11 @@ pub const Engine = struct {
     // --- controller: starting a turn ---------------------------------------
 
     fn startTurnLocked(self: *Engine, text: []const u8) void {
+        self.clearSteerLocked();
+        freeOwned(self.alloc, &self.last_partial);
+        self.steer_last_ms = nowMs(self.io);
+        self.steer_seen_words = 0;
+        self.steer_new_words = 0;
         const kind_opt = providers.ProviderKind.fromName(self.cfg_provider);
         const kind: providers.ProviderKind = kind_opt orelse .openai;
 
@@ -851,9 +984,39 @@ pub const Engine = struct {
     }
 };
 
+/// Parent process environment for CLI-route children. The bundled Io init
+/// otherwise starts with an empty environment and the fallback PATH only.
+fn processEnviron() std.process.Environ {
+    const builtin = @import("builtin");
+    if (builtin.link_libc and (builtin.os.tag == .macos or builtin.os.tag == .linux)) {
+        const raw: [*:null]const ?[*:0]const u8 = @ptrCast(std.c.environ);
+        const len = std.mem.len(raw);
+        return .{ .block = .{ .slice = raw[0..len :null] } };
+    }
+    return .empty;
+}
+
 fn freeOwned(alloc: Allocator, field: *[]u8) void {
     if (field.*.len > 0) alloc.free(field.*);
     field.* = &.{};
+}
+
+fn nowMs(io: std.Io) i64 {
+    return @intCast(@divTrunc(std.Io.Clock.Timestamp.now(io, .awake).raw.nanoseconds, std.time.ns_per_ms));
+}
+
+fn countWords(text: []const u8) usize {
+    var count: usize = 0;
+    var in_word = false;
+    for (text) |c| {
+        if (std.ascii.isWhitespace(c)) {
+            in_word = false;
+        } else if (!in_word) {
+            in_word = true;
+            count += 1;
+        }
+    }
+    return count;
 }
 
 // --- turn worker ------------------------------------------------------------
@@ -909,6 +1072,7 @@ fn finishLocked(engine: *Engine, job: *TurnJob, status: []const u8, notice: ?Not
 
     engine.agenda.removeActive();
     engine.clearPendingLocked();
+    engine.clearSteerLocked();
     // Only a completed turn joins the shared conversation. A failed or
     // cancelled turn never leaves half a tool-call exchange behind.
     if (std.mem.eql(u8, status, "ok")) {
@@ -938,6 +1102,7 @@ fn failProviderError(job: *TurnJob, err: providers.Error) void {
         error.Timeout => failTurn(job, "timeout", "The model provider did not respond in time.", null),
         error.Unreachable => failTurn(job, "unreachable", "Could not reach the model provider.", null),
         error.Cancelled => {},
+        error.CliNotFound => failTurn(job, "provider_error", "The configured CLI was not found.", null),
         error.OutOfMemory => failTurn(job, "provider_error", "The engine ran out of memory.", null),
         error.ProviderError => failTurn(job, "provider_error", "The model provider returned an error.", null),
     }
@@ -1038,7 +1203,7 @@ fn runTurn(job: *TurnJob) void {
             failTurn(job, oom_notice.code, oom_notice.message, null);
             return;
         },
-        .mock => "[]",
+        .mock, .codex, .claude, .opencode => "[]",
     };
     const fixed_tokens = estimateTextTokens(system_prompt) +| estimateTextTokens(tools_json);
 
@@ -1068,6 +1233,22 @@ fn runTurn(job: *TurnJob) void {
         }
         if (isCancelled(engine, gen)) return;
 
+        // A steer note from mid-turn partials is attached only to the next
+        // provider request after tool results, as a temporary user message
+        // outside the stored conversation history.
+        var request_messages: []const providers.Message = job.conversation.?.messages.items;
+        if (budget.model_calls > 1) {
+            if (engine.takeSteer()) |steer| {
+                defer engine.alloc.free(steer);
+                if (std.fmt.allocPrint(arena, "The user is still speaking and adds: {s}. Treat it as part of the request.", .{steer})) |note| {
+                    if (arena.alloc(providers.Message, request_messages.len + 1)) |extra| {
+                        @memcpy(extra[0..request_messages.len], request_messages);
+                        extra[request_messages.len] = .{ .role = .user, .text = note };
+                        request_messages = extra;
+                    } else |_| {}
+                } else |_| {}
+            }
+        }
         const provider_cfg = job.providerConfig();
         const ctx = providers.Context{
             .alloc = arena,
@@ -1075,12 +1256,13 @@ fn runTurn(job: *TurnJob) void {
             .client = &engine.http_client,
             .config = provider_cfg,
             .system_prompt = system_prompt,
-            .messages = job.conversation.?.messages.items,
+            .messages = request_messages,
             .tools_json = tools_json,
             .on_delta = onProviderDelta,
             .on_delta_ctx = @ptrCast(job),
             .should_cancel = providerShouldCancel,
             .cancel_ctx = @ptrCast(job),
+            .scratch = engine.alloc,
         };
         const response = providers.stream(&ctx) catch |err| {
             if (err == error.Cancelled) return;
@@ -1761,4 +1943,193 @@ fn expectSessionEvent(engine: *Engine, event_type: []const u8, key: []const u8, 
         }
     }
     return error.MissingSessionEvent;
+}
+
+const SteerHook = struct {
+    calls: std.atomic.Value(usize) = .init(0),
+    saw_steer: std.atomic.Value(bool) = .init(false),
+};
+
+var steer_test_hook_state: SteerHook = .{};
+
+fn steerTestProviderHook(ctx: *const providers.Context) providers.Error!providers.Response {
+    const n = steer_test_hook_state.calls.fetchAdd(1, .monotonic);
+    if (n == 0) {
+        const calls = ctx.alloc.alloc(providers.ToolCall, 1) catch return error.OutOfMemory;
+        calls[0] = .{
+            .id = ctx.alloc.dupe(u8, "hook_tool_1") catch return error.OutOfMemory,
+            .name = ctx.alloc.dupe(u8, "clipboard_get") catch return error.OutOfMemory,
+            .arguments = ctx.alloc.dupe(u8, "{}") catch return error.OutOfMemory,
+        };
+        return .{ .text = ctx.alloc.dupe(u8, "") catch return error.OutOfMemory, .tool_calls = calls };
+    }
+    for (ctx.messages) |m| {
+        if (m.role == .user and
+            std.mem.indexOf(u8, m.text, "The user is still speaking and adds:") != null and
+            std.mem.indexOf(u8, m.text, "open Safari now") != null)
+        {
+            steer_test_hook_state.saw_steer.store(true, .release);
+        }
+    }
+    return .{ .text = ctx.alloc.dupe(u8, "Steered.") catch return error.OutOfMemory, .tool_calls = &.{} };
+}
+
+test "user.partial emits early app_open tool call without starting a turn" {
+    const testing = std.testing;
+    const gpa = testing.allocator;
+    const engine = try Engine.create(gpa);
+    defer engine.destroy();
+
+    try testing.expect(engine.enqueueInbox("{\"type\":\"configure\",\"provider\":\"mock\"}"));
+    try testing.expect(engine.enqueueInbox("{\"type\":\"session.start\"}"));
+    try expectSessionEvent(engine, "state", "state", "listening");
+
+    try testing.expect(engine.enqueueInbox("{\"type\":\"user.partial\",\"text\":\"open Calendar\"}"));
+    var early_id: []u8 = &.{};
+    defer if (early_id.len > 0) gpa.free(early_id);
+    {
+        var found = false;
+        for (0..16) |_| {
+            const ev = engine.waitEvent(2000) orelse break;
+            defer event_alloc.free(ev);
+            const parsed = try std.json.parseFromSlice(std.json.Value, gpa, ev, .{});
+            defer parsed.deinit();
+            const root = parsed.value.object;
+            if (!std.mem.eql(u8, root.get("type").?.string, "tool.call")) continue;
+            try testing.expectEqualStrings("app_open", root.get("name").?.string);
+            try testing.expect(std.mem.startsWith(u8, root.get("id").?.string, "early_"));
+            const args = root.get("arguments").?.object;
+            try testing.expectEqualStrings("Calendar", args.get("name").?.string);
+            early_id = try gpa.dupe(u8, root.get("id").?.string);
+            found = true;
+            break;
+        }
+        try testing.expect(found);
+    }
+
+    const result = try std.fmt.allocPrint(gpa, "{{\"type\":\"tool.result\",\"id\":\"{s}\",\"ok\":true,\"output\":{{}}}}", .{early_id});
+    defer gpa.free(result);
+    try testing.expect(engine.enqueueInbox(result));
+    try testing.expect(engine.enqueueInbox("{\"type\":\"user.partial\",\"text\":\"open Calendar and\"}"));
+    {
+        engine.mutex.lockUncancelable(engine.io);
+        const active = engine.agenda.active() != null;
+        const has_pending = engine.pending != null;
+        engine.mutex.unlock(engine.io);
+        try testing.expect(!active);
+        try testing.expect(!has_pending);
+    }
+
+    try testing.expect(engine.enqueueInbox("{\"type\":\"user.final\",\"text\":\"echo hi\"}"));
+    var saw_say = false;
+    var saw_done = false;
+    for (0..32) |_| {
+        const ev = engine.waitEvent(2000) orelse break;
+        defer event_alloc.free(ev);
+        const parsed = try std.json.parseFromSlice(std.json.Value, gpa, ev, .{});
+        defer parsed.deinit();
+        const root = parsed.value.object;
+        const typ = root.get("type").?.string;
+        if (std.mem.eql(u8, typ, "tool.call")) {
+            return error.UnexpectedEarlyToolCall;
+        } else if (std.mem.eql(u8, typ, "say")) {
+            try testing.expectEqualStrings("hi", root.get("text").?.string);
+            saw_say = true;
+        } else if (std.mem.eql(u8, typ, "turn.done")) {
+            try testing.expectEqualStrings("ok", root.get("status").?.string);
+            saw_done = true;
+            break;
+        }
+    }
+    try testing.expect(saw_say and saw_done);
+}
+
+test "mid-turn partial steers the next provider request after tool results" {
+    const testing = std.testing;
+    const gpa = testing.allocator;
+    const engine = try Engine.create(gpa);
+    defer engine.destroy();
+    steer_test_hook_state = .{};
+    providers.test_hook = steerTestProviderHook;
+    defer providers.test_hook = null;
+
+    try testing.expect(engine.enqueueInbox("{\"type\":\"configure\",\"provider\":\"mock\"}"));
+    try testing.expect(engine.enqueueInbox("{\"type\":\"session.start\"}"));
+    try expectSessionEvent(engine, "state", "state", "listening");
+
+    try testing.expect(engine.enqueueInbox("{\"type\":\"user.final\",\"text\":\"check the clipboard\"}"));
+    var call_id: []u8 = &.{};
+    defer if (call_id.len > 0) gpa.free(call_id);
+    {
+        var found = false;
+        for (0..16) |_| {
+            const ev = engine.waitEvent(2000) orelse break;
+            defer event_alloc.free(ev);
+            const parsed = try std.json.parseFromSlice(std.json.Value, gpa, ev, .{});
+            defer parsed.deinit();
+            const root = parsed.value.object;
+            if (std.mem.eql(u8, root.get("type").?.string, "tool.call")) {
+                try testing.expectEqualStrings("clipboard_get", root.get("name").?.string);
+                call_id = try gpa.dupe(u8, root.get("id").?.string);
+                found = true;
+                break;
+            }
+        }
+        try testing.expect(found);
+    }
+
+    try testing.expect(engine.enqueueInbox("{\"type\":\"user.partial\",\"text\":\"open Safari now\"}"));
+    var processed = false;
+    for (0..100) |_| {
+        engine.mutex.lockUncancelable(engine.io);
+        processed = std.mem.eql(u8, engine.last_partial, "open Safari now");
+        engine.mutex.unlock(engine.io);
+        if (processed) break;
+        std.Io.sleep(engine.io, .{ .nanoseconds = 10 * std.time.ns_per_ms }, .awake) catch {};
+    }
+    try testing.expect(processed);
+    std.Io.sleep(engine.io, .{ .nanoseconds = 300 * std.time.ns_per_ms }, .awake) catch {};
+
+    const tool_result = try std.fmt.allocPrint(gpa, "{{\"type\":\"tool.result\",\"id\":\"{s}\",\"ok\":true,\"output\":{{\"text\":\"copied\"}}}}", .{call_id});
+    defer gpa.free(tool_result);
+    try testing.expect(engine.enqueueInbox(tool_result));
+
+    try expectSessionEvent(engine, "say", "text", "Steered.");
+    try expectSessionEvent(engine, "turn.done", "status", "ok");
+    try testing.expect(steer_test_hook_state.saw_steer.load(.acquire));
+    try testing.expectEqual(@as(usize, 2), steer_test_hook_state.calls.load(.monotonic));
+}
+
+test "cli provider spawn failure reports provider_error notice" {
+    const testing = std.testing;
+    const engine = try Engine.create(testing.allocator);
+    defer engine.destroy();
+    providers.cli.test_force_spawn_error = error.CliNotFound;
+    defer providers.cli.test_force_spawn_error = null;
+
+    try testing.expect(engine.enqueueInbox("{\"type\":\"configure\",\"provider\":\"codex\"}"));
+    try testing.expect(engine.enqueueInbox("{\"type\":\"session.start\"}"));
+    try expectSessionEvent(engine, "state", "state", "listening");
+    try testing.expect(engine.enqueueInbox("{\"type\":\"user.final\",\"text\":\"hello\"}"));
+
+    var saw_notice = false;
+    var saw_failed = false;
+    for (0..16) |_| {
+        const ev = engine.waitEvent(2000) orelse break;
+        defer event_alloc.free(ev);
+        const parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, ev, .{});
+        defer parsed.deinit();
+        const root = parsed.value.object;
+        const typ = root.get("type").?.string;
+        if (std.mem.eql(u8, typ, "notice")) {
+            try testing.expectEqualStrings("provider_error", root.get("code").?.string);
+            try testing.expectEqualStrings("The configured CLI was not found.", root.get("message").?.string);
+            saw_notice = true;
+        } else if (std.mem.eql(u8, typ, "turn.done")) {
+            try testing.expectEqualStrings("failed", root.get("status").?.string);
+            saw_failed = true;
+            break;
+        }
+    }
+    try testing.expect(saw_notice and saw_failed);
 }

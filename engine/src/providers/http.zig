@@ -42,7 +42,7 @@ pub fn isLoopbackHost(host: []const u8) bool {
 /// The mock route never needs a key, model or URL.
 pub fn validateConfig(config: types.Config) types.Error!void {
     switch (config.kind) {
-        .mock => return,
+        .mock, .codex, .claude, .opencode => return,
         .openai, .anthropic => {},
     }
     if (!validateBaseUrl(config.base_url)) return error.BadConfig;

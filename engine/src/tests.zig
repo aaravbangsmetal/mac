@@ -11,6 +11,7 @@ test {
     _ = @import("providers/openai.zig");
     _ = @import("providers/anthropic.zig");
     _ = @import("providers/mock.zig");
+    _ = @import("providers/cli.zig");
     _ = @import("session.zig");
     _ = @import("abi.zig");
 }

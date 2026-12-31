@@ -1,0 +1,1429 @@
+//! Agent engine: inbox/outbox queues, session state machine, the turn worker,
+//! screen result formatting and cancellation through a generation counter.
+
+const std = @import("std");
+const Allocator = std.mem.Allocator;
+
+const protocol = @import("protocol.zig");
+const providers = @import("providers.zig");
+const catalog = @import("catalog.zig");
+const prompt_mod = @import("prompt.zig");
+const gate = @import("gate.zig");
+const task = @import("task.zig");
+
+/// Outbound events always come from this allocator because the app frees
+/// them with mac_core_free (std.c.free).
+const event_alloc = std.heap.c_allocator;
+
+const OwnedMessage = struct {
+    bytes: []u8,
+};
+
+const OwnedEvent = [:0]u8;
+
+const PendingKind = enum { tool, permission };
+
+const Pending = struct {
+    kind: PendingKind,
+    id: []u8,
+    decided: bool = false,
+    ok: bool = false,
+    output_json: []u8 = &.{},
+    @"error": ?[]u8 = null,
+    allow: bool = false,
+
+    fn deinit(self: *Pending, alloc: Allocator) void {
+        alloc.free(self.id);
+        if (self.output_json.len > 0) alloc.free(self.output_json);
+        if (self.@"error") |e| alloc.free(e);
+        self.* = undefined;
+    }
+};
+
+pub const Conversation = struct {
+    arena: std.heap.ArenaAllocator,
+    messages: std.ArrayList(providers.Message) = .empty,
+
+    fn create(alloc: Allocator) Allocator.Error!*Conversation {
+        const conv = try alloc.create(Conversation);
+        conv.* = .{ .arena = std.heap.ArenaAllocator.init(alloc) };
+        return conv;
+    }
+
+    fn destroy(self: *Conversation, alloc: Allocator) void {
+        const a = self.arena.allocator();
+        self.messages.deinit(a);
+        self.arena.deinit();
+        alloc.destroy(self);
+    }
+
+    fn clone(self: *const Conversation, alloc: Allocator) Allocator.Error!*Conversation {
+        const conv = try Conversation.create(alloc);
+        errdefer conv.destroy(alloc);
+        const a = conv.arena.allocator();
+        try conv.messages.ensureTotalCapacity(a, self.messages.items.len);
+        for (self.messages.items) |m| {
+            try conv.messages.append(a, try cloneMessage(a, m));
+        }
+        return conv;
+    }
+};
+
+fn cloneToolCalls(a: Allocator, calls: []const providers.ToolCall) Allocator.Error![]providers.ToolCall {
+    if (calls.len == 0) return &.{};
+    const out = try a.alloc(providers.ToolCall, calls.len);
+    for (calls, 0..) |tc, i| {
+        out[i] = .{
+            .id = try a.dupe(u8, tc.id),
+            .name = try a.dupe(u8, tc.name),
+            .arguments = try a.dupe(u8, tc.arguments),
+        };
+    }
+    return out;
+}
+
+fn cloneMessage(a: Allocator, m: providers.Message) Allocator.Error!providers.Message {
+    var out = providers.Message{
+        .role = m.role,
+        .text = try a.dupe(u8, m.text),
+        .tool_calls = try cloneToolCalls(a, m.tool_calls),
+        .tool_call_id = try a.dupe(u8, m.tool_call_id),
+        .tool_name = try a.dupe(u8, m.tool_name),
+        .is_error = m.is_error,
+    };
+    if (m.image) |img| {
+        out.image = .{
+            .mime = try a.dupe(u8, img.mime),
+            .base64 = try a.dupe(u8, img.base64),
+            .width = img.width,
+            .height = img.height,
+            .scale = img.scale,
+        };
+    }
+    return out;
+}
+
+const TurnJob = struct {
+    engine: *Engine,
+    gen: u64,
+    user_text: []u8,
+    provider_valid: bool,
+    kind: providers.ProviderKind,
+    cfg_base_url: []u8,
+    cfg_model: []u8,
+    cfg_api_key: []u8,
+    cfg_language: []u8,
+    conversation: ?*Conversation,
+    screen_map: gate.ScreenMap,
+
+    fn providerConfig(self: *const TurnJob) providers.Config {
+        return .{
+            .kind = self.kind,
+            .base_url = self.cfg_base_url,
+            .model = self.cfg_model,
+            .api_key = self.cfg_api_key,
+            .language = self.cfg_language,
+        };
+    }
+};
+
+const Notice = struct {
+    code: []const u8,
+    message: []const u8,
+    open: ?[]const u8 = null,
+};
+
+pub const Engine = struct {
+    alloc: Allocator,
+    threaded: std.Io.Threaded,
+    io: std.Io,
+    http_client: std.http.Client,
+    mutex: std.Io.Mutex = .init,
+    /// Wakes the controller for inbox work and turn workers for pending
+    /// results, cancellation and shutdown.
+    cond: std.Io.Condition = .init,
+    /// Wakes mac_core_wait callers when an event is queued.
+    out_cond: std.Io.Condition = .init,
+    inbox: std.ArrayList(OwnedMessage) = .empty,
+    outbox: std.ArrayList(OwnedEvent) = .empty,
+    closed: bool = false,
+    controller: ?std.Thread = null,
+
+    // Everything below is protected by `mutex`.
+    session_open: bool = false,
+    generation: u64 = 0,
+    turn_active: bool = false,
+    active_turns: usize = 0,
+    pending: ?Pending = null,
+
+    cfg_provider: []u8 = &.{},
+    cfg_base_url: []u8 = &.{},
+    cfg_model: []u8 = &.{},
+    cfg_api_key: []u8 = &.{},
+    cfg_language: []u8 = &.{},
+    cfg_speak: bool = false,
+
+    conversation: ?*Conversation = null,
+    screen_map: gate.ScreenMap = undefined,
+    last_partial: []u8 = &.{},
+
+    pub fn create(alloc: Allocator) !*Engine {
+        const engine = try alloc.create(Engine);
+        engine.* = .{
+            .alloc = alloc,
+            .threaded = undefined,
+            .io = undefined,
+            .http_client = undefined,
+            .screen_map = undefined,
+        };
+        errdefer alloc.destroy(engine);
+
+        engine.cfg_provider = try alloc.dupe(u8, "openai");
+        errdefer alloc.free(engine.cfg_provider);
+        engine.cfg_base_url = try alloc.dupe(u8, "");
+        errdefer alloc.free(engine.cfg_base_url);
+        engine.cfg_model = try alloc.dupe(u8, "");
+        errdefer alloc.free(engine.cfg_model);
+        engine.cfg_api_key = try alloc.dupe(u8, "");
+        errdefer alloc.free(engine.cfg_api_key);
+        engine.cfg_language = try alloc.dupe(u8, "en");
+        errdefer alloc.free(engine.cfg_language);
+        engine.cfg_speak = false;
+
+        engine.screen_map = gate.ScreenMap.init(alloc);
+        errdefer engine.screen_map.deinit();
+
+        engine.threaded = std.Io.Threaded.init(alloc, .{});
+        errdefer engine.threaded.deinit();
+        engine.io = engine.threaded.io();
+        engine.http_client = .{
+            .allocator = alloc,
+            .io = engine.io,
+            .read_buffer_size = 128 * 1024,
+        };
+        errdefer engine.http_client.deinit();
+
+        engine.controller = try std.Thread.spawn(.{}, controllerMain, .{engine});
+        return engine;
+    }
+
+    pub fn destroy(self: *Engine) void {
+        self.mutex.lockUncancelable(self.io);
+        self.closed = true;
+        self.generation += 1;
+        self.clearPendingLocked();
+        self.cond.broadcast(self.io);
+        self.out_cond.broadcast(self.io);
+        self.mutex.unlock(self.io);
+
+        if (self.controller) |thread| thread.join();
+
+        self.mutex.lockUncancelable(self.io);
+        while (self.active_turns > 0) {
+            self.cond.waitUncancelable(self.io, &self.mutex);
+        }
+        for (self.inbox.items) |msg| self.alloc.free(msg.bytes);
+        self.inbox.deinit(self.alloc);
+        for (self.outbox.items) |ev| event_alloc.free(ev);
+        self.outbox.deinit(event_alloc);
+        if (self.conversation) |conv| conv.destroy(self.alloc);
+        self.screen_map.deinit();
+        if (self.last_partial.len > 0) self.alloc.free(self.last_partial);
+        freeOwned(self.alloc, &self.cfg_provider);
+        freeOwned(self.alloc, &self.cfg_base_url);
+        freeOwned(self.alloc, &self.cfg_model);
+        freeOwned(self.alloc, &self.cfg_api_key);
+        freeOwned(self.alloc, &self.cfg_language);
+        self.mutex.unlock(self.io);
+
+        self.http_client.deinit();
+        self.threaded.deinit();
+        self.alloc.destroy(self);
+    }
+
+    /// Copies one inbound message into the inbox and wakes the controller.
+    /// Never waits on provider or tool work.
+    pub fn enqueueInbox(self: *Engine, bytes: []const u8) bool {
+        const copy = self.alloc.dupe(u8, bytes) catch return false;
+        self.mutex.lockUncancelable(self.io);
+        if (self.closed) {
+            self.mutex.unlock(self.io);
+            self.alloc.free(copy);
+            return false;
+        }
+        self.inbox.append(self.alloc, .{ .bytes = copy }) catch {
+            self.mutex.unlock(self.io);
+            self.alloc.free(copy);
+            return false;
+        };
+        self.cond.signal(self.io);
+        self.mutex.unlock(self.io);
+        return true;
+    }
+
+    pub fn pollEvent(self: *Engine) ?OwnedEvent {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        if (self.outbox.items.len == 0) return null;
+        return self.outbox.orderedRemove(0);
+    }
+
+    pub fn waitEvent(self: *Engine, timeout_ms: i32) ?OwnedEvent {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        if (timeout_ms < 0) {
+            while (self.outbox.items.len == 0 and !self.closed) {
+                self.out_cond.waitUncancelable(self.io, &self.mutex);
+            }
+        } else {
+            const deadline = std.Io.Clock.Timestamp.fromNow(self.io, .{ .raw = std.Io.Duration.fromMilliseconds(timeout_ms), .clock = .awake });
+            while (self.outbox.items.len == 0 and !self.closed) {
+                self.out_cond.waitTimeout(self.io, &self.mutex, .{ .deadline = deadline }) catch |err| switch (err) {
+                    error.Timeout, error.Canceled => break,
+                };
+            }
+        }
+        if (self.outbox.items.len == 0) return null;
+        return self.outbox.orderedRemove(0);
+    }
+
+    // --- event helpers ------------------------------------------------------
+
+    fn pushEventLocked(self: *Engine, bytes: []u8) void {
+        const z = event_alloc.allocSentinel(u8, bytes.len, 0) catch {
+            event_alloc.free(bytes);
+            return;
+        };
+        @memcpy(z[0..bytes.len], bytes);
+        event_alloc.free(bytes);
+        self.outbox.append(event_alloc, z) catch {
+            event_alloc.free(z);
+            return;
+        };
+        self.out_cond.signal(self.io);
+    }
+
+    /// Appends one encoded event (allocated with event_alloc) when the engine
+    /// is open and the generation still matches. Takes the lock.
+    fn emit(self: *Engine, gen: ?u64, bytes: []u8) bool {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        return self.emitLocked(gen, bytes);
+    }
+
+    fn emitLocked(self: *Engine, gen: ?u64, bytes: []u8) bool {
+        if (self.closed or (gen != null and self.generation != gen.?)) {
+            event_alloc.free(bytes);
+            return false;
+        }
+        self.pushEventLocked(bytes);
+        return true;
+    }
+
+    fn sendStateLocked(self: *Engine, gen: ?u64, state: protocol.State) void {
+        const ev = protocol.encodeState(event_alloc, state) catch return;
+        _ = self.emitLocked(gen, ev);
+    }
+
+    fn sendState(self: *Engine, gen: ?u64, state: protocol.State) void {
+        const ev = protocol.encodeState(event_alloc, state) catch return;
+        _ = self.emit(gen, ev);
+    }
+
+    fn sendTurnDoneLocked(self: *Engine, gen: ?u64, status: []const u8) void {
+        const ev = protocol.encodeTurnDone(event_alloc, status) catch return;
+        _ = self.emitLocked(gen, ev);
+    }
+
+    fn sendNoticeLocked(self: *Engine, gen: ?u64, code: []const u8, message: []const u8, open: ?[]const u8) void {
+        const ev = protocol.encodeNotice(event_alloc, code, message, open) catch return;
+        _ = self.emitLocked(gen, ev);
+    }
+
+    fn sendStep(self: *Engine, gen: ?u64, id: []const u8, label: []const u8, status: []const u8) void {
+        const ev = protocol.encodeStep(event_alloc, id, label, status) catch return;
+        _ = self.emit(gen, ev);
+    }
+
+    fn sendConfirm(self: *Engine, gen: ?u64, id: []const u8, name: []const u8, args_json: []const u8, reason: []const u8) void {
+        const ev = protocol.encodeConfirm(event_alloc, id, name, args_json, reason) catch return;
+        _ = self.emit(gen, ev);
+    }
+
+    fn sendToolCall(self: *Engine, gen: ?u64, id: []const u8, name: []const u8, args_json: []const u8) void {
+        const ev = protocol.encodeToolCall(event_alloc, id, name, args_json) catch return;
+        _ = self.emit(gen, ev);
+    }
+
+    // --- pending tool / confirmation slot -----------------------------------
+
+    fn clearPendingLocked(self: *Engine) void {
+        if (self.pending) |*p| {
+            p.deinit(self.alloc);
+            self.pending = null;
+        }
+        self.cond.broadcast(self.io);
+    }
+
+    fn beginPending(self: *Engine, gen: u64, kind: PendingKind, id: []const u8) bool {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        if (self.closed or self.generation != gen) return false;
+        if (self.pending) |*p| {
+            p.deinit(self.alloc);
+            self.pending = null;
+        }
+        const id_copy = self.alloc.dupe(u8, id) catch return false;
+        self.pending = .{ .kind = kind, .id = id_copy };
+        return true;
+    }
+
+    const ToolWait = struct {
+        ok: bool,
+        output_json: []const u8,
+        @"error": ?[]const u8,
+    };
+
+    fn waitToolResult(self: *Engine, gen: u64, arena: Allocator) ?ToolWait {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        while (true) {
+            if (self.closed or self.generation != gen) return null;
+            if (self.pending) |*p| {
+                if (p.kind == .tool and p.decided) {
+                    const out_src = if (p.output_json.len > 0) p.output_json else "{}";
+                    const out = arena.dupe(u8, out_src) catch return null;
+                    const err_copy: ?[]const u8 = if (p.@"error") |e| (arena.dupe(u8, e) catch null) else null;
+                    const ok = p.ok;
+                    p.deinit(self.alloc);
+                    self.pending = null;
+                    return .{ .ok = ok, .output_json = out, .@"error" = err_copy };
+                }
+            }
+            self.cond.waitUncancelable(self.io, &self.mutex);
+        }
+    }
+
+    fn waitPermission(self: *Engine, gen: u64) ?bool {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        while (true) {
+            if (self.closed or self.generation != gen) return null;
+            if (self.pending) |*p| {
+                if (p.kind == .permission and p.decided) {
+                    const allow = p.allow;
+                    p.deinit(self.alloc);
+                    self.pending = null;
+                    return allow;
+                }
+            }
+            self.cond.waitUncancelable(self.io, &self.mutex);
+        }
+    }
+
+    // --- controller: inbound messages --------------------------------------
+
+    fn controllerMain(self: *Engine) void {
+        self.mutex.lockUncancelable(self.io);
+        while (true) {
+            while (self.inbox.items.len == 0 and !self.closed) {
+                self.cond.waitUncancelable(self.io, &self.mutex);
+            }
+            if (self.closed) break;
+            const msg = self.inbox.orderedRemove(0);
+            self.mutex.unlock(self.io);
+            self.handleMessage(msg.bytes);
+            self.alloc.free(msg.bytes);
+            self.mutex.lockUncancelable(self.io);
+        }
+        self.mutex.unlock(self.io);
+    }
+
+    fn handleMessage(self: *Engine, bytes: []const u8) void {
+        var arena = std.heap.ArenaAllocator.init(self.alloc);
+        defer arena.deinit();
+        const parsed = protocol.parseInbound(arena.allocator(), bytes) catch return;
+        const msg = parsed orelse return;
+        switch (msg) {
+            .configure => |cfg| self.handleConfigure(cfg),
+            .session_start => self.handleSessionStart(),
+            .session_stop => self.handleSessionStop(),
+            .user_partial => |text| self.handleUserPartial(text),
+            .user_final => |final| self.handleUserFinal(final.text),
+            .user_interrupt => self.handleUserInterrupt(),
+            .tool_result => |tr| self.handleToolResult(tr),
+            .permission_decision => |pd| self.handlePermissionDecision(pd),
+        }
+    }
+
+    fn handleConfigure(self: *Engine, cfg: protocol.Configure) void {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        if (self.closed) return;
+        if (cfg.provider) |v| self.replaceOwned(&self.cfg_provider, v);
+        if (cfg.base_url) |v| self.replaceOwned(&self.cfg_base_url, v);
+        if (cfg.model) |v| self.replaceOwned(&self.cfg_model, v);
+        if (cfg.api_key) |v| self.replaceOwned(&self.cfg_api_key, v);
+        if (cfg.language) |v| self.replaceOwned(&self.cfg_language, v);
+        if (cfg.speak) |v| self.cfg_speak = v;
+        const ev = protocol.encodeConfigured(
+            event_alloc,
+            self.cfg_provider,
+            self.cfg_model,
+            self.cfg_api_key.len > 0,
+        ) catch return;
+        _ = self.emitLocked(null, ev);
+    }
+
+    fn handleSessionStart(self: *Engine) void {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        if (self.closed) return;
+        self.session_open = true;
+        self.sendStateLocked(null, .listening);
+    }
+
+    fn handleSessionStop(self: *Engine) void {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        if (self.closed) return;
+        self.generation += 1;
+        self.clearPendingLocked();
+        if (self.turn_active) {
+            self.sendTurnDoneLocked(null, "cancelled");
+            self.turn_active = false;
+        }
+        self.session_open = false;
+        if (self.conversation) |conv| {
+            conv.destroy(self.alloc);
+            self.conversation = null;
+        }
+        self.screen_map.clear();
+        self.sendStateLocked(null, .idle);
+    }
+
+    fn handleUserPartial(self: *Engine, text: []const u8) void {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        if (self.closed) return;
+        const copy = self.alloc.dupe(u8, text) catch return;
+        if (self.last_partial.len > 0) self.alloc.free(self.last_partial);
+        self.last_partial = copy;
+    }
+
+    fn handleUserFinal(self: *Engine, text: []const u8) void {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        if (self.closed) return;
+        if (self.turn_active) {
+            self.generation += 1;
+            self.clearPendingLocked();
+            self.sendTurnDoneLocked(null, "cancelled");
+            self.turn_active = false;
+        }
+        self.generation += 1;
+        self.clearPendingLocked();
+        self.startTurnLocked(text);
+    }
+
+    fn handleUserInterrupt(self: *Engine) void {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        if (self.closed) return;
+        self.generation += 1;
+        self.clearPendingLocked();
+        if (self.turn_active) {
+            self.sendTurnDoneLocked(null, "cancelled");
+            self.turn_active = false;
+        }
+        const st: protocol.State = if (self.session_open) .listening else .idle;
+        self.sendStateLocked(null, st);
+    }
+
+    fn handleToolResult(self: *Engine, tr: protocol.ToolResult) void {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        if (self.closed) return;
+        const p = if (self.pending) |*pp| pp else return;
+        if (p.kind != .tool or p.decided) return;
+        if (!std.mem.eql(u8, p.id, tr.id)) return;
+        const out = self.alloc.dupe(u8, tr.output_json) catch return;
+        const err_copy: ?[]u8 = if (tr.@"error") |e| (self.alloc.dupe(u8, e) catch {
+            self.alloc.free(out);
+            return;
+        }) else null;
+        p.ok = tr.ok;
+        p.output_json = out;
+        p.@"error" = err_copy;
+        p.decided = true;
+        self.cond.signal(self.io);
+    }
+
+    fn handlePermissionDecision(self: *Engine, pd: protocol.PermissionDecision) void {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        if (self.closed) return;
+        const p = if (self.pending) |*pp| pp else return;
+        if (p.kind != .permission or p.decided) return;
+        if (!std.mem.eql(u8, p.id, pd.id)) return;
+        p.allow = pd.allow;
+        p.decided = true;
+        self.cond.signal(self.io);
+    }
+
+    fn replaceOwned(self: *Engine, field: *[]u8, value: []const u8) void {
+        const copy = self.alloc.dupe(u8, value) catch return;
+        freeOwned(self.alloc, field);
+        field.* = copy;
+    }
+
+    // --- controller: starting a turn ---------------------------------------
+
+    fn startTurnLocked(self: *Engine, text: []const u8) void {
+        const kind_opt = providers.ProviderKind.fromName(self.cfg_provider);
+        const kind: providers.ProviderKind = kind_opt orelse .openai;
+
+        const conv: *Conversation = blk: {
+            if (self.conversation) |existing| {
+                break :blk existing.clone(self.alloc) catch {
+                    self.emitTurnStartFailureLocked("The engine ran out of memory.");
+                    return;
+                };
+            }
+            break :blk Conversation.create(self.alloc) catch {
+                self.emitTurnStartFailureLocked("The engine ran out of memory.");
+                return;
+            };
+        };
+        var map_copy = self.screen_map.clone(self.alloc) catch {
+            conv.destroy(self.alloc);
+            self.emitTurnStartFailureLocked("The engine ran out of memory.");
+            return;
+        };
+
+        const job = self.alloc.create(TurnJob) catch {
+            map_copy.deinit();
+            conv.destroy(self.alloc);
+            self.emitTurnStartFailureLocked("The engine ran out of memory.");
+            return;
+        };
+        const user_copy = self.alloc.dupe(u8, text) catch {
+            self.alloc.destroy(job);
+            map_copy.deinit();
+            conv.destroy(self.alloc);
+            self.emitTurnStartFailureLocked("The engine ran out of memory.");
+            return;
+        };
+        const base_copy = self.alloc.dupe(u8, self.cfg_base_url) catch {
+            self.alloc.free(user_copy);
+            self.alloc.destroy(job);
+            map_copy.deinit();
+            conv.destroy(self.alloc);
+            self.emitTurnStartFailureLocked("The engine ran out of memory.");
+            return;
+        };
+        const model_copy = self.alloc.dupe(u8, self.cfg_model) catch {
+            self.alloc.free(base_copy);
+            self.alloc.free(user_copy);
+            self.alloc.destroy(job);
+            map_copy.deinit();
+            conv.destroy(self.alloc);
+            self.emitTurnStartFailureLocked("The engine ran out of memory.");
+            return;
+        };
+        const key_copy = self.alloc.dupe(u8, self.cfg_api_key) catch {
+            self.alloc.free(model_copy);
+            self.alloc.free(base_copy);
+            self.alloc.free(user_copy);
+            self.alloc.destroy(job);
+            map_copy.deinit();
+            conv.destroy(self.alloc);
+            self.emitTurnStartFailureLocked("The engine ran out of memory.");
+            return;
+        };
+        const lang_copy = self.alloc.dupe(u8, self.cfg_language) catch {
+            self.alloc.free(key_copy);
+            self.alloc.free(model_copy);
+            self.alloc.free(base_copy);
+            self.alloc.free(user_copy);
+            self.alloc.destroy(job);
+            map_copy.deinit();
+            conv.destroy(self.alloc);
+            self.emitTurnStartFailureLocked("The engine ran out of memory.");
+            return;
+        };
+
+        job.* = .{
+            .engine = self,
+            .gen = self.generation,
+            .user_text = user_copy,
+            .provider_valid = kind_opt != null,
+            .kind = kind,
+            .cfg_base_url = base_copy,
+            .cfg_model = model_copy,
+            .cfg_api_key = key_copy,
+            .cfg_language = lang_copy,
+            .conversation = conv,
+            .screen_map = map_copy,
+        };
+
+        self.turn_active = true;
+        self.active_turns += 1;
+        self.sendStateLocked(self.generation, .thinking);
+        const thread = std.Thread.spawn(.{}, turnMain, .{job}) catch {
+            self.active_turns -= 1;
+            self.turn_active = false;
+            self.alloc.free(lang_copy);
+            self.alloc.free(key_copy);
+            self.alloc.free(model_copy);
+            self.alloc.free(base_copy);
+            self.alloc.free(user_copy);
+            conv.destroy(self.alloc);
+            map_copy.deinit();
+            self.alloc.destroy(job);
+            self.finishWithoutJobLocked("provider_error", "The engine could not start the turn.", null);
+            return;
+        };
+        thread.detach();
+    }
+
+    fn emitTurnStartFailureLocked(self: *Engine, message: []const u8) void {
+        self.finishWithoutJobLocked("provider_error", message, null);
+    }
+
+    fn finishWithoutJobLocked(self: *Engine, code: []const u8, message: []const u8, open: ?[]const u8) void {
+        self.sendNoticeLocked(self.generation, code, message, open);
+        self.sendTurnDoneLocked(self.generation, "failed");
+        const st: protocol.State = if (self.session_open) .listening else .idle;
+        self.sendStateLocked(self.generation, st);
+    }
+};
+
+fn freeOwned(alloc: Allocator, field: *[]u8) void {
+    if (field.*.len > 0) alloc.free(field.*);
+    field.* = &.{};
+}
+
+// --- turn worker ------------------------------------------------------------
+
+fn turnMain(job: *TurnJob) void {
+    const engine = job.engine;
+    defer {
+        if (job.conversation) |conv| conv.destroy(engine.alloc);
+        job.screen_map.deinit();
+        engine.alloc.free(job.user_text);
+        freeOwned(engine.alloc, &job.cfg_base_url);
+        freeOwned(engine.alloc, &job.cfg_model);
+        freeOwned(engine.alloc, &job.cfg_api_key);
+        freeOwned(engine.alloc, &job.cfg_language);
+        engine.alloc.destroy(job);
+
+        engine.mutex.lockUncancelable(engine.io);
+        engine.active_turns -= 1;
+        engine.cond.broadcast(engine.io);
+        engine.mutex.unlock(engine.io);
+    }
+    runTurn(job);
+}
+
+fn isCancelled(engine: *Engine, gen: u64) bool {
+    engine.mutex.lockUncancelable(engine.io);
+    defer engine.mutex.unlock(engine.io);
+    return engine.closed or engine.generation != gen;
+}
+
+fn onProviderDelta(ctx: ?*anyopaque, delta: []const u8) void {
+    const job: *TurnJob = @ptrCast(@alignCast(ctx.?));
+    if (delta.len == 0) return;
+    const ev = protocol.encodeSayDelta(event_alloc, delta) catch return;
+    _ = job.engine.emit(job.gen, ev);
+}
+
+fn providerShouldCancel(ctx: ?*anyopaque) bool {
+    const job: *TurnJob = @ptrCast(@alignCast(ctx.?));
+    return isCancelled(job.engine, job.gen);
+}
+
+fn finishLocked(engine: *Engine, job: *TurnJob, status: []const u8, notice: ?Notice) void {
+    if (engine.closed or engine.generation != job.gen) return;
+    if (notice) |n| {
+        if (protocol.encodeNotice(event_alloc, n.code, n.message, n.open)) |ev| {
+            _ = engine.emitLocked(job.gen, ev);
+        } else |_| {}
+    }
+    if (protocol.encodeTurnDone(event_alloc, status)) |ev| {
+        _ = engine.emitLocked(job.gen, ev);
+    } else |_| {}
+
+    engine.turn_active = false;
+    // Only a completed turn joins the shared conversation. A failed or
+    // cancelled turn never leaves half a tool-call exchange behind.
+    if (std.mem.eql(u8, status, "ok")) {
+        if (engine.conversation) |old| old.destroy(engine.alloc);
+        engine.conversation = job.conversation;
+        job.conversation = null;
+    }
+
+    const old_map = engine.screen_map;
+    engine.screen_map = job.screen_map;
+    job.screen_map = old_map;
+
+    const st: protocol.State = if (engine.session_open) .listening else .idle;
+    engine.sendStateLocked(job.gen, st);
+}
+
+fn failTurn(job: *TurnJob, code: []const u8, message: []const u8, open: ?[]const u8) void {
+    const engine = job.engine;
+    engine.mutex.lockUncancelable(engine.io);
+    defer engine.mutex.unlock(engine.io);
+    finishLocked(engine, job, "failed", .{ .code = code, .message = message, .open = open });
+}
+
+fn failProviderError(job: *TurnJob, err: providers.Error) void {
+    switch (err) {
+        error.MissingKey => failTurn(job, "missing_key", "Add an API key in Settings › Brains.", "brains"),
+        error.BadConfig => failTurn(job, "bad_config", "Check the provider settings in Settings › Brains.", "brains"),
+        error.Timeout => failTurn(job, "timeout", "The model provider did not respond in time.", null),
+        error.Unreachable => failTurn(job, "unreachable", "Could not reach the model provider.", null),
+        error.Cancelled => {},
+        error.OutOfMemory => failTurn(job, "provider_error", "The engine ran out of memory.", null),
+        error.ProviderError => failTurn(job, "provider_error", "The model provider returned an error.", null),
+    }
+}
+
+fn finishOk(job: *TurnJob, text: []const u8) void {
+    const engine = job.engine;
+    const conv_alloc = job.conversation.?.arena.allocator();
+    const text_copy = conv_alloc.dupe(u8, text) catch {
+        failTurn(job, "provider_error", "The engine ran out of memory.", null);
+        return;
+    };
+    job.conversation.?.messages.append(conv_alloc, .{ .role = .assistant, .text = text_copy }) catch {
+        failTurn(job, "provider_error", "The engine ran out of memory.", null);
+        return;
+    };
+
+    engine.mutex.lockUncancelable(engine.io);
+    defer engine.mutex.unlock(engine.io);
+    if (engine.closed or engine.generation != job.gen) return;
+    engine.sendStateLocked(job.gen, .speaking);
+    const say_ev = protocol.encodeSay(event_alloc, text, true) catch return;
+    if (!engine.emitLocked(job.gen, say_ev)) return;
+    finishLocked(engine, job, "ok", null);
+}
+
+fn appendToolMessage(job: *TurnJob, call_id: []const u8, name: []const u8, ok: bool, content: []const u8, image: ?providers.Image) bool {
+    const a = job.conversation.?.arena.allocator();
+    const id_copy = a.dupe(u8, call_id) catch return false;
+    const name_copy = a.dupe(u8, name) catch return false;
+    const text_copy = a.dupe(u8, content) catch return false;
+    var img_copy: ?providers.Image = null;
+    if (image) |img| {
+        const mime = sanitizeMime(a, img.mime) catch return false;
+        const b64 = a.dupe(u8, img.base64) catch return false;
+        img_copy = .{
+            .mime = mime,
+            .base64 = b64,
+            .width = img.width,
+            .height = img.height,
+            .scale = img.scale,
+        };
+    }
+    job.conversation.?.messages.append(a, .{
+        .role = .tool,
+        .tool_call_id = id_copy,
+        .tool_name = name_copy,
+        .text = text_copy,
+        .is_error = !ok,
+        .image = img_copy,
+    }) catch return false;
+    return true;
+}
+
+const oom_notice = Notice{ .code = "provider_error", .message = "The engine ran out of memory." };
+
+fn runTurn(job: *TurnJob) void {
+    const engine = job.engine;
+    const gen = job.gen;
+
+    if (!job.provider_valid) {
+        failTurn(job, "bad_config", "Check the provider settings in Settings › Brains.", "brains");
+        return;
+    }
+
+    providers.validateConfig(job.providerConfig()) catch |err| {
+        failProviderError(job, err);
+        return;
+    };
+
+    var turn_arena = std.heap.ArenaAllocator.init(engine.alloc);
+    defer turn_arena.deinit();
+    const arena = turn_arena.allocator();
+
+    const conv_alloc = job.conversation.?.arena.allocator();
+    const user_copy = conv_alloc.dupe(u8, job.user_text) catch {
+        failTurn(job, oom_notice.code, oom_notice.message, null);
+        return;
+    };
+    job.conversation.?.messages.append(conv_alloc, .{ .role = .user, .text = user_copy }) catch {
+        failTurn(job, oom_notice.code, oom_notice.message, null);
+        return;
+    };
+
+    const system_prompt = prompt_mod.systemPrompt(arena, job.cfg_language) catch {
+        failTurn(job, oom_notice.code, oom_notice.message, null);
+        return;
+    };
+    const tools_json = switch (job.kind) {
+        .openai => catalog.openaiToolsJson(arena) catch {
+            failTurn(job, oom_notice.code, oom_notice.message, null);
+            return;
+        },
+        .anthropic => catalog.anthropicToolsJson(arena) catch {
+            failTurn(job, oom_notice.code, oom_notice.message, null);
+            return;
+        },
+        .mock => "[]",
+    };
+
+    var budget: task.Budget = .{};
+    var guard = task.RepeatGuard.init(engine.alloc);
+    defer guard.deinit();
+
+    // State is thinking while waiting for each model reply; acting while a
+    // tool runs.
+    while (true) {
+        if (isCancelled(engine, gen)) return;
+        if (!budget.startModelCall()) {
+            failTurn(job, "max_steps", "Stopped after reaching the step limit.", null);
+            return;
+        }
+
+        const provider_cfg = job.providerConfig();
+        const ctx = providers.Context{
+            .alloc = arena,
+            .io = engine.io,
+            .client = &engine.http_client,
+            .config = provider_cfg,
+            .system_prompt = system_prompt,
+            .messages = job.conversation.?.messages.items,
+            .tools_json = tools_json,
+            .on_delta = onProviderDelta,
+            .on_delta_ctx = @ptrCast(job),
+            .should_cancel = providerShouldCancel,
+            .cancel_ctx = @ptrCast(job),
+        };
+        const response = providers.stream(&ctx) catch |err| {
+            if (err == error.Cancelled) return;
+            if (isCancelled(engine, gen)) return;
+            failProviderError(job, err);
+            return;
+        };
+        if (isCancelled(engine, gen)) return;
+
+        if (response.tool_calls.len == 0) {
+            if (response.text.len == 0) {
+                failTurn(job, "provider_error", "The model returned an empty reply.", null);
+                return;
+            }
+            finishOk(job, response.text);
+            return;
+        }
+
+        // Assistant message containing tool calls: run them one at a time in
+        // order, then ask the model again with the results.
+        const text_copy = conv_alloc.dupe(u8, response.text) catch {
+            failTurn(job, oom_notice.code, oom_notice.message, null);
+            return;
+        };
+        const calls_copy = cloneToolCalls(conv_alloc, response.tool_calls) catch {
+            failTurn(job, oom_notice.code, oom_notice.message, null);
+            return;
+        };
+        job.conversation.?.messages.append(conv_alloc, .{
+            .role = .assistant,
+            .text = text_copy,
+            .tool_calls = calls_copy,
+        }) catch {
+            failTurn(job, oom_notice.code, oom_notice.message, null);
+            return;
+        };
+
+        engine.sendState(gen, .acting);
+
+        for (response.tool_calls) |call| {
+            if (isCancelled(engine, gen)) return;
+            if (!budget.startToolCall()) {
+                failTurn(job, "max_steps", "Stopped after reaching the step limit.", null);
+                return;
+            }
+
+            const normalized = normalizeArguments(arena, call.arguments) catch {
+                failTurn(job, oom_notice.code, oom_notice.message, null);
+                return;
+            };
+            if (normalized == null) {
+                if (!appendToolMessage(job, call.id, call.name, false, "Error: bad_arguments: arguments must be a JSON object.", null)) {
+                    failTurn(job, oom_notice.code, oom_notice.message, null);
+                    return;
+                }
+                continue;
+            }
+            const args_json = normalized.?;
+
+            if (catalog.find(call.name) == null) {
+                if (!appendToolMessage(job, call.id, call.name, false, "Error: unknown_tool: no such tool in the catalog.", null)) {
+                    failTurn(job, oom_notice.code, oom_notice.message, null);
+                    return;
+                }
+                continue;
+            }
+
+            const repeat_decision = guard.check(call.name, args_json) catch {
+                failTurn(job, oom_notice.code, oom_notice.message, null);
+                return;
+            };
+            switch (repeat_decision) {
+                .block => {
+                    if (!appendToolMessage(job, call.id, call.name, false, "Error: repeated_call: the same call was just made; try a different approach.", null)) {
+                        failTurn(job, oom_notice.code, oom_notice.message, null);
+                        return;
+                    }
+                    continue;
+                },
+                .fail_turn => {
+                    failTurn(job, "max_steps", "Stopped after repeating the same call.", null);
+                    return;
+                },
+                .allow => {},
+            }
+
+            const decision = gate.evaluate(call.name, args_json, &job.screen_map);
+            switch (decision.action) {
+                .deny => {
+                    const content = std.fmt.allocPrint(arena, "Denied: {s}", .{decision.reason}) catch "Denied.";
+                    if (!appendToolMessage(job, call.id, call.name, false, content, null)) {
+                        failTurn(job, oom_notice.code, oom_notice.message, null);
+                        return;
+                    }
+                    continue;
+                },
+                .ask => {
+                    if (!engine.beginPending(gen, .permission, call.id)) {
+                        if (isCancelled(engine, gen)) return;
+                        failTurn(job, oom_notice.code, oom_notice.message, null);
+                        return;
+                    }
+                    engine.sendConfirm(gen, call.id, call.name, args_json, decision.reason);
+                    const allowed = engine.waitPermission(gen) orelse return;
+                    if (!allowed) {
+                        if (!appendToolMessage(job, call.id, call.name, false, "Declined: the user did not allow this action (declined_by_user).", null)) {
+                            failTurn(job, oom_notice.code, oom_notice.message, null);
+                            return;
+                        }
+                        continue;
+                    }
+                },
+                .allow => {},
+            }
+
+            if (!engine.beginPending(gen, .tool, call.id)) {
+                if (isCancelled(engine, gen)) return;
+                failTurn(job, oom_notice.code, oom_notice.message, null);
+                return;
+            }
+            const label = catalog.labelFor(call.name);
+            engine.sendStep(gen, call.id, label, "running");
+            engine.sendToolCall(gen, call.id, call.name, args_json);
+            const outcome = engine.waitToolResult(gen, arena) orelse return;
+
+            if (!outcome.ok and std.mem.eql(u8, call.name, "screen_read")) {
+                // A failed read invalidates old #N references.
+                job.screen_map.clear();
+            }
+
+            if (outcome.ok) {
+                engine.sendStep(gen, call.id, label, "done");
+                if (std.mem.eql(u8, call.name, "screen_read")) {
+                    _ = job.screen_map.updateFromOutput(outcome.output_json);
+                    const formatted = formatScreenRead(arena, outcome.output_json) catch {
+                        failTurn(job, oom_notice.code, oom_notice.message, null);
+                        return;
+                    };
+                    if (!appendToolMessage(job, call.id, call.name, true, formatted, null)) {
+                        failTurn(job, oom_notice.code, oom_notice.message, null);
+                        return;
+                    }
+                } else if (std.mem.eql(u8, call.name, "screen_shot")) {
+                    const shot = parseScreenShot(arena, outcome.output_json);
+                    if (!appendToolMessage(job, call.id, call.name, true, shot.note, shot.image)) {
+                        failTurn(job, oom_notice.code, oom_notice.message, null);
+                        return;
+                    }
+                } else {
+                    if (!appendToolMessage(job, call.id, call.name, true, outcome.output_json, null)) {
+                        failTurn(job, oom_notice.code, oom_notice.message, null);
+                        return;
+                    }
+                }
+            } else {
+                engine.sendStep(gen, call.id, label, "failed");
+                const err_code = outcome.@"error" orelse "tool_failed";
+                const content = std.fmt.allocPrint(arena, "Error: {s}", .{err_code}) catch "Error: tool_failed";
+                if (!appendToolMessage(job, call.id, call.name, false, content, null)) {
+                    failTurn(job, oom_notice.code, oom_notice.message, null);
+                    return;
+                }
+            }
+        }
+
+        if (isCancelled(engine, gen)) return;
+        engine.sendState(gen, .thinking);
+    }
+}
+
+// --- screen_read / screen_shot result shaping --------------------------------
+
+fn jsonString(v: ?std.json.Value) ?[]const u8 {
+    const value = v orelse return null;
+    return switch (value) {
+        .string => |s| s,
+        else => null,
+    };
+}
+
+fn jsonNumber(v: ?std.json.Value) ?f64 {
+    const value = v orelse return null;
+    return switch (value) {
+        .integer => |i| @floatFromInt(i),
+        .float => |f| f,
+        .number_string => |s| std.fmt.parseFloat(f64, s) catch null,
+        else => null,
+    };
+}
+
+fn jsonInt(v: ?std.json.Value) ?i64 {
+    const value = v orelse return null;
+    return switch (value) {
+        .integer => |i| i,
+        .float => |f| if (f == @trunc(f)) @intFromFloat(f) else null,
+        .number_string => |s| std.fmt.parseInt(i64, s, 10) catch null,
+        else => null,
+    };
+}
+
+/// Normalises a model-provided JSON arguments string. Returns null when it is
+/// not a JSON object. The empty string means an empty object.
+fn normalizeArguments(arena: Allocator, raw: []const u8) Allocator.Error!?[]const u8 {
+    const trimmed = std.mem.trim(u8, raw, " \t\r\n");
+    const input = if (trimmed.len == 0) "{}" else trimmed;
+    const value = std.json.parseFromSliceLeaky(std.json.Value, arena, input, .{}) catch return null;
+    switch (value) {
+        .object => {},
+        else => return null,
+    }
+    const out = try std.json.Stringify.valueAlloc(arena, value, .{});
+    return out;
+}
+
+fn sanitizeMime(arena: Allocator, raw: []const u8) Allocator.Error![]const u8 {
+    if (raw.len == 0 or raw.len > 64) return arena.dupe(u8, "image/jpeg");
+    var ok = true;
+    for (raw) |c| {
+        if (!(std.ascii.isAlphanumeric(c) or c == '/' or c == '.' or c == '+' or c == '-')) {
+            ok = false;
+            break;
+        }
+    }
+    if (!ok) return arena.dupe(u8, "image/jpeg");
+    return arena.dupe(u8, raw);
+}
+
+const ScreenShotData = struct {
+    note: []const u8,
+    image: ?providers.Image,
+};
+
+fn formatNumber(arena: Allocator, value: f64, fallback: []const u8) []const u8 {
+    if (value == @trunc(value) and value >= -9e15 and value <= 9e15) {
+        const n: i64 = @intFromFloat(value);
+        return std.fmt.allocPrint(arena, "{d}", .{n}) catch fallback;
+    }
+    return std.fmt.allocPrint(arena, "{d}", .{value}) catch fallback;
+}
+
+/// Turns a screen_shot result into a text note plus an image attachment. The
+/// raw base64 only lives in the image, never in text context.
+fn parseScreenShot(arena: Allocator, output_json: []const u8) ScreenShotData {
+    const generic = "Screenshot attached.";
+    const value = std.json.parseFromSliceLeaky(std.json.Value, arena, output_json, .{}) catch {
+        return .{ .note = generic, .image = null };
+    };
+    const obj = switch (value) {
+        .object => |o| o,
+        else => return .{ .note = generic, .image = null },
+    };
+    const b64 = jsonString(obj.get("image_base64")) orelse return .{ .note = generic, .image = null };
+    if (b64.len == 0) return .{ .note = generic, .image = null };
+    const mime = sanitizeMime(arena, jsonString(obj.get("mime")) orelse "image/jpeg") catch "image/jpeg";
+    const width = jsonNumber(obj.get("width")) orelse 0;
+    const height = jsonNumber(obj.get("height")) orelse 0;
+    const scale = jsonNumber(obj.get("scale")) orelse 1;
+    const w_str = formatNumber(arena, width, "0");
+    const h_str = formatNumber(arena, height, "0");
+    const s_str = formatNumber(arena, scale, "1");
+    const note = std.fmt.allocPrint(arena, "Screenshot attached ({s} x {s} px, scale {s}; divide pixels by scale for screen points.)", .{ w_str, h_str, s_str }) catch generic;
+    return .{
+        .note = note,
+        .image = .{
+            .mime = mime,
+            .base64 = b64,
+            .width = width,
+            .height = height,
+            .scale = scale,
+        },
+    };
+}
+
+fn appendEscapedText(list: *std.ArrayList(u8), arena: Allocator, text: []const u8, max_len: usize) void {
+    const n = @min(text.len, max_len);
+    for (text[0..n]) |c| {
+        switch (c) {
+            '"' => list.appendSlice(arena, "\\\"") catch return,
+            '\\' => list.appendSlice(arena, "\\\\") catch return,
+            '\n' => list.appendSlice(arena, "\\n") catch return,
+            '\r' => list.append(arena, ' ') catch return,
+            '\t' => list.append(arena, ' ') catch return,
+            else => {
+                if (c < 0x20) {
+                    list.append(arena, ' ') catch return;
+                } else {
+                    list.append(arena, c) catch return;
+                }
+            },
+        }
+    }
+    if (text.len > n) list.appendSlice(arena, "...") catch return;
+}
+
+fn humanizeRole(arena: Allocator, role_raw: []const u8) []const u8 {
+    var role = role_raw;
+    if (role.len > 2 and std.mem.startsWith(u8, role, "AX")) role = role[2..];
+    if (role.len == 0) return "element";
+    var out: std.ArrayList(u8) = .empty;
+    var prev_was_space = true;
+    var prev_lower = false;
+    for (role) |c| {
+        if (c == '_' or c == '-' or c == ' ') {
+            if (!prev_was_space) {
+                out.append(arena, ' ') catch return "element";
+                prev_was_space = true;
+            }
+            prev_lower = false;
+            continue;
+        }
+        if (std.ascii.isUpper(c) and prev_lower and !prev_was_space) {
+            out.append(arena, ' ') catch return "element";
+        }
+        out.append(arena, std.ascii.toLower(c)) catch return "element";
+        prev_was_space = false;
+        prev_lower = std.ascii.isLower(c) or std.ascii.isDigit(c);
+    }
+    if (out.items.len == 0) return "element";
+    return out.items;
+}
+
+/// Renders a screen_read result as the compact text sent to the model:
+/// ```
+/// Screen: App — Title
+/// #1 button "Send" @ 10,20 80x24
+/// #2 text field "Search" value "cats" @ 200,40 300x28
+/// Visible text:
+/// ...
+/// ```
+fn formatScreenRead(arena: Allocator, output_json: []const u8) Allocator.Error![]const u8 {
+    var out: std.ArrayList(u8) = .empty;
+    const value = std.json.parseFromSliceLeaky(std.json.Value, arena, output_json, .{}) catch {
+        return arena.dupe(u8, "Screen: Unknown\n");
+    };
+    const obj = switch (value) {
+        .object => |o| o,
+        else => return arena.dupe(u8, "Screen: Unknown\n"),
+    };
+    const app = jsonString(obj.get("app")) orelse "";
+    const title = jsonString(obj.get("title")) orelse "";
+    const text = jsonString(obj.get("text")) orelse "";
+
+    try out.appendSlice(arena, "Screen: ");
+    try out.appendSlice(arena, app);
+    if (title.len > 0) {
+        try out.appendSlice(arena, " \xe2\x80\x94 ");
+        try out.appendSlice(arena, title);
+    }
+    try out.append(arena, '\n');
+
+    if (obj.get("elements")) |els| {
+        if (els == .array) {
+            for (els.array.items, 0..) |item, idx| {
+                const el = switch (item) {
+                    .object => |o| o,
+                    else => continue,
+                };
+                const id = jsonInt(el.get("id")) orelse @as(i64, @intCast(idx + 1));
+                const role = humanizeRole(arena, jsonString(el.get("role")) orelse "");
+                const etitle = jsonString(el.get("title")) orelse "";
+                const evalue = jsonString(el.get("value")) orelse "";
+                const x = formatNumber(arena, jsonNumber(el.get("x")) orelse 0, "0");
+                const y = formatNumber(arena, jsonNumber(el.get("y")) orelse 0, "0");
+                const w = formatNumber(arena, jsonNumber(el.get("w")) orelse 0, "0");
+                const h = formatNumber(arena, jsonNumber(el.get("h")) orelse 0, "0");
+
+                try out.print(arena, "#{d} {s}", .{ id, role });
+                if (etitle.len > 0) {
+                    try out.appendSlice(arena, " \"");
+                    appendEscapedText(&out, arena, etitle, 160);
+                    try out.append(arena, '"');
+                }
+                if (evalue.len > 0) {
+                    try out.appendSlice(arena, " value \"");
+                    appendEscapedText(&out, arena, evalue, 240);
+                    try out.append(arena, '"');
+                }
+                try out.print(arena, " @ {s},{s} {s}x{s}\n", .{ x, y, w, h });
+            }
+        }
+    }
+
+    try out.appendSlice(arena, "Visible text:\n");
+    appendEscapedText(&out, arena, text, 8000);
+    if (text.len > 0) try out.append(arena, '\n');
+    return out.items;
+}
+
+// --- tests for shaping helpers ----------------------------------------------
+
+test "screen_read formatting and screen map extraction" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const json_in =
+        \\{"app":"Safari","title":"Example","elements":[
+        \\ {"id":1,"role":"AXButton","title":"Send","value":"","x":10,"y":20,"w":80,"h":24},
+        \\ {"id":2,"role":"AXTextField","title":"Search","value":"cats","x":200,"y":40,"w":300,"h":28}
+        \\],"text":"Hello \"world\"\nSecond line"}
+    ;
+    const formatted = try formatScreenRead(a, json_in);
+    try std.testing.expectEqualStrings(
+        "Screen: Safari \xe2\x80\x94 Example\n" ++
+            "#1 button \"Send\" @ 10,20 80x24\n" ++
+            "#2 text field \"Search\" value \"cats\" @ 200,40 300x28\n" ++
+            "Visible text:\n" ++
+            "Hello \\\"world\\\"\\nSecond line\n",
+        formatted,
+    );
+
+    var map = gate.ScreenMap.init(std.testing.allocator);
+    defer map.deinit();
+    try std.testing.expect(map.updateFromOutput(json_in));
+    try std.testing.expectEqualStrings("Send", map.titleForTarget("#1").?);
+    try std.testing.expectEqualStrings("Search", map.titleForTarget("#2").?);
+}
+
+test "screen_shot parsing replaces base64 with a note and keeps image" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const shot = parseScreenShot(a,
+        \\{"width":2560,"height":1600,"scale":2,"mime":"image/jpeg","image_base64":"QUJD"}
+    );
+    try std.testing.expectEqualStrings("Screenshot attached (2560 x 1600 px, scale 2; divide pixels by scale for screen points.)", shot.note);
+    try std.testing.expect(shot.image != null);
+    try std.testing.expectEqualStrings("image/jpeg", shot.image.?.mime);
+    try std.testing.expectEqualStrings("QUJD", shot.image.?.base64);
+    try std.testing.expect(std.mem.indexOf(u8, shot.note, "QUJD") == null);
+
+    const missing = parseScreenShot(a, "{}");
+    try std.testing.expect(missing.image == null);
+    try std.testing.expectEqualStrings("Screenshot attached.", missing.note);
+}
+
+test "argument normalisation accepts objects and rejects other JSON" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    try std.testing.expectEqualStrings("{}", (try normalizeArguments(a, "")).?);
+    try std.testing.expectEqualStrings("{}", (try normalizeArguments(a, "  {}  ")).?);
+    try std.testing.expectEqualStrings("{\"a\":1}", (try normalizeArguments(a, "{ \"a\" : 1 }")).?);
+    try std.testing.expect((try normalizeArguments(a, "[]")) == null);
+    try std.testing.expect((try normalizeArguments(a, "not json")) == null);
+    try std.testing.expect((try normalizeArguments(a, "\"str\"")) == null);
+}
+
+test "engine lifecycle with testing allocator has no leaks across turns" {
+    const gpa = std.testing.allocator;
+    const engine = try Engine.create(gpa);
+    defer engine.destroy();
+
+    try std.testing.expect(engine.enqueueInbox("{\"type\":\"configure\",\"provider\":\"mock\"}"));
+    try std.testing.expect(engine.enqueueInbox("{\"type\":\"session.start\"}"));
+    try std.testing.expect(engine.enqueueInbox("{\"type\":\"user.final\",\"text\":\"hi\"}"));
+
+    var saw_tool_call = false;
+    var saw_say = false;
+    var saw_turn_done = false;
+    var guard: usize = 0;
+    while (guard < 50 and !saw_turn_done) : (guard += 1) {
+        const ev = engine.waitEvent(2000) orelse break;
+        defer event_alloc.free(ev);
+        var arena = std.heap.ArenaAllocator.init(gpa);
+        defer arena.deinit();
+        const value = std.json.parseFromSliceLeaky(std.json.Value, arena.allocator(), ev, .{}) catch continue;
+        const root = value.object;
+        const typ = root.get("type").?.string;
+        if (std.mem.eql(u8, typ, "tool.call")) {
+            saw_tool_call = true;
+            const id = root.get("id").?.string;
+            var buf: [512]u8 = undefined;
+            const msg = try std.fmt.bufPrint(&buf, "{{\"type\":\"tool.result\",\"id\":\"{s}\",\"ok\":true,\"output\":{{\"app\":\"Demo\",\"title\":\"T\",\"elements\":[],\"text\":\"\"}}}}", .{id});
+            try std.testing.expect(engine.enqueueInbox(msg));
+        } else if (std.mem.eql(u8, typ, "say")) {
+            saw_say = true;
+        } else if (std.mem.eql(u8, typ, "turn.done")) {
+            saw_turn_done = true;
+        }
+    }
+    try std.testing.expect(saw_tool_call and saw_say and saw_turn_done);
+
+    try std.testing.expect(engine.enqueueInbox("{\"type\":\"user.final\",\"text\":\"echo hi\"}"));
+    var saw_echo = false;
+    guard = 0;
+    while (guard < 40 and !saw_echo) : (guard += 1) {
+        const ev = engine.waitEvent(2000) orelse break;
+        defer event_alloc.free(ev);
+        var arena = std.heap.ArenaAllocator.init(gpa);
+        defer arena.deinit();
+        const value = std.json.parseFromSliceLeaky(std.json.Value, arena.allocator(), ev, .{}) catch continue;
+        const root = value.object;
+        if (std.mem.eql(u8, root.get("type").?.string, "say")) {
+            try std.testing.expectEqualStrings("hi", root.get("text").?.string);
+            saw_echo = true;
+        }
+    }
+    try std.testing.expect(saw_echo);
+
+    // A follow-up screen_read result after the echo turn still uses the whole
+    // history; the conversation must stay consistent.
+    try std.testing.expect(engine.enqueueInbox("{\"type\":\"user.final\",\"text\":\"third\"}"));
+    var saw_call = false;
+    guard = 0;
+    while (guard < 20 and !saw_call) : (guard += 1) {
+        const ev = engine.waitEvent(2000) orelse break;
+        defer event_alloc.free(ev);
+        if (std.mem.indexOf(u8, ev, "\"tool.call\"") != null) saw_call = true;
+    }
+    try std.testing.expect(saw_call);
+
+    try std.testing.expect(engine.enqueueInbox("{\"type\":\"session.stop\"}"));
+    // Leave the pending tool result unanswered: destroy must cancel and free
+    // everything promptly.
+}

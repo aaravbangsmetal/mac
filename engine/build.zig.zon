@@ -1,0 +1,12 @@
+.{
+    .name = .maccore,
+    .version = "0.1.0",
+    .fingerprint = 0x20fe796a9533c3dc,
+    .minimum_zig_version = "0.17.1",
+    .dependencies = .{},
+    .paths = .{
+        "build.zig",
+        "build.zig.zon",
+        "src",
+    },
+}

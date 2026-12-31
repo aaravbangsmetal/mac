@@ -26,16 +26,17 @@ public enum BrowserBridgeError: Error, Equatable, Sendable, CustomStringConverti
 /// App-side client for the browser bridge.
 ///
 /// A transport closure carries one JSON command object to the native host and
-/// returns one JSON response object. Tests inject an in-memory closure.
-/// This command client has no production browser transport.
+/// returns one JSON response object. The app process configures
+/// `BrowserSocketTransport` at launch; tests inject in-memory closures.
 @MainActor
 public final class BrowserBridgeService {
     public typealias Transport = (Data) async throws -> Data
 
     public static let hostName = BrowserBridgeInstaller.hostName
 
-    /// Shared instance for the app process. Configure its transport with
-    /// `configure(transport:)` before the first command.
+    /// Shared instance for the app process. The app entry point configures
+    /// `BrowserSocketTransport` before the first command; until then calls
+    /// report the transport as unavailable.
     public static let shared = BrowserBridgeService(transport: { _ in
         throw BrowserBridgeError.transportUnavailable
     })

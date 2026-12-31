@@ -166,6 +166,52 @@ fn isWordChar(c: u8) bool {
 
 const deny_reason = "This command could destroy files or the system.";
 
+/// Formatted confirm reason for the most recent `mcp_call` evaluation on this
+/// thread. The engine reads the reason immediately after `evaluate`, so a
+/// thread-local buffer keeps the returned slice valid until the next call.
+threadlocal var mcp_ask_reason_buf: [256]u8 = undefined;
+
+fn sanitizeReasonLabel(out: []u8, raw: []const u8, max: usize) []const u8 {
+    var n: usize = 0;
+    var pending_space = false;
+    const limit = @min(max, out.len);
+    for (raw) |c| {
+        if (n >= limit) break;
+        if (c < 0x20 or c == 0x7F) {
+            if (n > 0) pending_space = true;
+            continue;
+        }
+        if (pending_space) {
+            if (n >= limit) break;
+            out[n] = ' ';
+            n += 1;
+            pending_space = false;
+        }
+        out[n] = c;
+        n += 1;
+    }
+    return out[0..n];
+}
+
+fn mcpAskReason(server_raw: []const u8, tool_raw: []const u8) []const u8 {
+    var server_buf: [64]u8 = undefined;
+    var tool_buf: [64]u8 = undefined;
+    const server = sanitizeReasonLabel(&server_buf, server_raw, 60);
+    const tool = sanitizeReasonLabel(&tool_buf, tool_raw, 60);
+    if (server.len == 0 and tool.len == 0) return "Run an MCP tool?";
+    if (server.len == 0) {
+        return std.fmt.bufPrint(&mcp_ask_reason_buf, "Run MCP tool \"{s}\"?", .{tool}) catch "Run an MCP tool?";
+    }
+    if (tool.len == 0) {
+        return std.fmt.bufPrint(&mcp_ask_reason_buf, "Run an MCP tool on \"{s}\"?", .{server}) catch "Run an MCP tool?";
+    }
+    return std.fmt.bufPrint(
+        &mcp_ask_reason_buf,
+        "Run MCP tool \"{s}\" on \"{s}\"?",
+        .{ tool, server },
+    ) catch "Run an MCP tool?";
+}
+
 pub fn evaluate(name: []const u8, arguments_json: []const u8, screen: *const ScreenMap) Decision {
     var buf: [8192]u8 = undefined;
     var fba = std.heap.FixedBufferAllocator.init(&buf);
@@ -212,6 +258,16 @@ pub fn evaluate(name: []const u8, arguments_json: []const u8, screen: *const Scr
             }
         }
         return allow_decision;
+    }
+
+    if (std.mem.eql(u8, name, "mcp_call")) {
+        var server: []const u8 = "";
+        var tool: []const u8 = "";
+        if (obj) |o| {
+            server = jsonString(o.get("server")) orelse "";
+            tool = jsonString(o.get("tool")) orelse "";
+        }
+        return .{ .action = .ask, .reason = mcpAskReason(server, tool) };
     }
 
     return allow_decision;
@@ -415,6 +471,46 @@ test "gate allows ordinary actions" {
     try std.testing.expectEqual(Action.allow, evaluate("ui_type", "{\"text\":\"hi\"}", &map).action);
     try std.testing.expectEqual(Action.allow, evaluate("ui_set_value", "{\"target\":\"#4\",\"value\":\"cats\"}", &map).action);
     try std.testing.expectEqual(Action.allow, evaluate("clipboard_set", "{\"text\":\"x\"}", &map).action);
+    try std.testing.expectEqual(Action.allow, evaluate("screen_recall", "{\"query\":\"error\"}", &map).action);
+    try std.testing.expectEqual(Action.allow, evaluate("screen_zoom", "{\"x\":0,\"y\":0,\"w\":10,\"h\":10}", &map).action);
+    try std.testing.expectEqual(Action.allow, evaluate("context_digest", "{}", &map).action);
+    try std.testing.expectEqual(Action.allow, evaluate("browser_snapshot", "{}", &map).action);
+    try std.testing.expectEqual(Action.allow, evaluate("browser_click", "{\"ref\":1}", &map).action);
+    try std.testing.expectEqual(Action.allow, evaluate("browser_focus", "{\"ref\":1}", &map).action);
+    try std.testing.expectEqual(Action.allow, evaluate("browser_type", "{\"ref\":1,\"text\":\"hi\"}", &map).action);
+    try std.testing.expectEqual(Action.allow, evaluate("browser_select", "{\"ref\":1,\"option\":\"x\"}", &map).action);
+    try std.testing.expectEqual(Action.allow, evaluate("browser_scroll", "{}", &map).action);
+    try std.testing.expectEqual(Action.allow, evaluate("browser_tabs", "{}", &map).action);
+    try std.testing.expectEqual(Action.allow, evaluate("browser_tab_select", "{\"title\":\"x\"}", &map).action);
+    try std.testing.expectEqual(Action.allow, evaluate("skills_list", "{}", &map).action);
+}
+
+test "gate asks for every mcp_call with a bounded reason" {
+    var map = try testMap();
+    defer map.deinit();
+
+    const decision = evaluate("mcp_call", "{\"server\":\"calendar\",\"tool\":\"create_event\"}", &map);
+    try std.testing.expectEqual(Action.ask, decision.action);
+    try std.testing.expectEqualStrings("Run MCP tool \"create_event\" on \"calendar\"?", decision.reason);
+
+    for ([_][]const u8{ "{}", "not json", "[]", "{\"server\":5}", "{\"tool\":\"ping\"}", "{\"server\":\"cal\"}" }) |args| {
+        const fallback = evaluate("mcp_call", args, &map);
+        try std.testing.expectEqual(Action.ask, fallback.action);
+        try std.testing.expect(fallback.reason.len > 0);
+    }
+    try std.testing.expectEqualStrings("Run an MCP tool?", evaluate("mcp_call", "{}", &map).reason);
+    try std.testing.expectEqualStrings(
+        "Run MCP tool \"ping\"?",
+        evaluate("mcp_call", "{\"tool\":\"ping\"}", &map).reason,
+    );
+    try std.testing.expectEqualStrings(
+        "Run an MCP tool on \"cal\"?",
+        evaluate("mcp_call", "{\"server\":\"cal\"}", &map).reason,
+    );
+
+    const sanitized = evaluate("mcp_call", "{\"server\":\"cal\\nendar\",\"tool\":\"add\"}", &map);
+    try std.testing.expectEqual(Action.ask, sanitized.action);
+    try std.testing.expectEqualStrings("Run MCP tool \"add\" on \"cal endar\"?", sanitized.reason);
 }
 
 test "gate asks for dangerous buttons and protected fields" {

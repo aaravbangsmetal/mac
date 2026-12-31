@@ -146,6 +146,84 @@ pub const tools = [_]Tool{
         .description = "Run a shell command and return its exit code and output. Always asks the user first.",
         .schema = "{\"type\":\"object\",\"properties\":{\"command\":{\"type\":\"string\",\"description\":\"Shell command to run.\"},\"timeout_ms\":{\"type\":\"number\",\"description\":\"Optional timeout in milliseconds.\"}},\"required\":[\"command\"]}",
     },
+    .{
+        .name = "screen_recall",
+        .label = "Recall screen memory",
+        .description = "Search recent local screen memory for text the user saw earlier. Returns bounded matching excerpts.",
+        .schema = "{\"type\":\"object\",\"properties\":{\"query\":{\"type\":\"string\",\"description\":\"Text or phrase to look for in recent screen memory.\"}},\"required\":[\"query\"]}",
+    },
+    .{
+        .name = "screen_zoom",
+        .label = "Zoom screen region",
+        .description = "Capture and enlarge a screen region as a JPEG image. Pixels are screen points times scale times zoom. Use to read small text or verify detail.",
+        .schema = "{\"type\":\"object\",\"properties\":{\"x\":{\"type\":\"number\",\"description\":\"Region left in global screen points.\"},\"y\":{\"type\":\"number\",\"description\":\"Region top in global screen points.\"},\"w\":{\"type\":\"number\",\"description\":\"Region width in screen points.\"},\"h\":{\"type\":\"number\",\"description\":\"Region height in screen points.\"},\"zoom\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":4,\"description\":\"Zoom factor from 1 to 4; defaults to 2.\"}},\"required\":[\"x\",\"y\",\"w\",\"h\"]}",
+    },
+    .{
+        .name = "context_digest",
+        .label = "Context digest",
+        .description = "Get a short structural summary of the frontmost app, window, focused element and open browser tabs.",
+        .schema = "{\"type\":\"object\",\"properties\":{}}",
+    },
+    .{
+        .name = "browser_snapshot",
+        .label = "Read browser page",
+        .description = "Read the active browser tab through the browser bridge extension. Returns formatted text, URL, title and numbered element refs for browser actions.",
+        .schema = "{\"type\":\"object\",\"properties\":{}}",
+    },
+    .{
+        .name = "browser_click",
+        .label = "Click browser element",
+        .description = "Click an element by ref from the most recent browser_snapshot.",
+        .schema = "{\"type\":\"object\",\"properties\":{\"ref\":{\"type\":\"integer\",\"description\":\"Element ref from the latest browser_snapshot.\"}},\"required\":[\"ref\"]}",
+    },
+    .{
+        .name = "browser_focus",
+        .label = "Focus browser element",
+        .description = "Focus an element by ref from the most recent browser_snapshot.",
+        .schema = "{\"type\":\"object\",\"properties\":{\"ref\":{\"type\":\"integer\",\"description\":\"Element ref from the latest browser_snapshot.\"}},\"required\":[\"ref\"]}",
+    },
+    .{
+        .name = "browser_type",
+        .label = "Type in browser",
+        .description = "Type text into the focused editable element or a browser element ref. Secure password fields are refused.",
+        .schema = "{\"type\":\"object\",\"properties\":{\"ref\":{\"type\":\"integer\",\"description\":\"Optional element ref to focus first.\"},\"text\":{\"type\":\"string\",\"description\":\"Text to type.\"},\"replace\":{\"type\":\"boolean\",\"description\":\"Replace existing text instead of inserting at the caret.\"}},\"required\":[\"text\"]}",
+    },
+    .{
+        .name = "browser_select",
+        .label = "Select browser option",
+        .description = "Choose an option in a browser select element by ref from the most recent browser_snapshot.",
+        .schema = "{\"type\":\"object\",\"properties\":{\"ref\":{\"type\":\"integer\",\"description\":\"Element ref from the latest browser_snapshot.\"},\"option\":{\"type\":\"string\",\"description\":\"Option value or label to select.\"}},\"required\":[\"ref\",\"option\"]}",
+    },
+    .{
+        .name = "browser_scroll",
+        .label = "Scroll browser page",
+        .description = "Scroll the active browser page by a pixel delta through the browser bridge extension.",
+        .schema = "{\"type\":\"object\",\"properties\":{\"dx\":{\"type\":\"number\",\"description\":\"Horizontal scroll delta in pixels.\"},\"dy\":{\"type\":\"number\",\"description\":\"Vertical scroll delta in pixels; defaults to 400.\"}}}",
+    },
+    .{
+        .name = "browser_tabs",
+        .label = "List browser tabs",
+        .description = "List browser tabs discovered through Accessibility with their app, window, title and selected state.",
+        .schema = "{\"type\":\"object\",\"properties\":{}}",
+    },
+    .{
+        .name = "browser_tab_select",
+        .label = "Select browser tab",
+        .description = "Select a browser tab by title substring, optionally limited to an app.",
+        .schema = "{\"type\":\"object\",\"properties\":{\"app\":{\"type\":\"string\",\"description\":\"Optional browser app name.\"},\"title\":{\"type\":\"string\",\"description\":\"Tab title substring.\"}},\"required\":[\"title\"]}",
+    },
+    .{
+        .name = "skills_list",
+        .label = "List skills",
+        .description = "List saved skills (recorded routines) with their steps and arguments so you can replay or adapt them.",
+        .schema = "{\"type\":\"object\",\"properties\":{}}",
+    },
+    .{
+        .name = "mcp_call",
+        .label = "Call MCP tool",
+        .description = "Call a tool on a user-configured MCP server. Always asks the user first.",
+        .schema = "{\"type\":\"object\",\"properties\":{\"server\":{\"type\":\"string\",\"description\":\"Configured MCP server name.\"},\"tool\":{\"type\":\"string\",\"description\":\"Tool name advertised by that server.\"},\"arguments\":{\"type\":\"object\",\"description\":\"Arguments object for the MCP tool.\"}},\"required\":[\"server\",\"tool\"]}",
+    },
 };
 
 pub fn find(name: []const u8) ?*const Tool {
@@ -208,7 +286,7 @@ fn countToolsJson(gpa: Allocator, bytes: []const u8) !usize {
 }
 
 test "catalog contains every protocol tool with a valid schema" {
-    try std.testing.expectEqual(@as(usize, 22), tools.len);
+    try std.testing.expectEqual(@as(usize, 35), tools.len);
     for (tools) |tool| {
         const parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, tool.schema, .{});
         defer parsed.deinit();
@@ -221,10 +299,12 @@ test "catalog contains every protocol tool with a valid schema" {
         try std.testing.expect(obj.get("properties") != null);
     }
     for ([_][]const u8{
-        "screen_read",    "screen_shot",   "app_open",      "open_url",  "window_list",  "window_focus",
-        "window_arrange", "ui_click",      "ui_press",      "ui_type",   "ui_keys",      "ui_focus",
-        "ui_set_value",   "ui_scroll",     "ui_move",       "wait",      "cursor_point", "draw_text",
-        "draw_mark",      "clipboard_get", "clipboard_set", "shell_run",
+        "screen_read",    "screen_shot",      "app_open",           "open_url",      "window_list",   "window_focus",
+        "window_arrange", "ui_click",         "ui_press",           "ui_type",       "ui_keys",       "ui_focus",
+        "ui_set_value",   "ui_scroll",        "ui_move",            "wait",          "cursor_point",  "draw_text",
+        "draw_mark",      "clipboard_get",    "clipboard_set",      "shell_run",     "screen_recall", "screen_zoom",
+        "context_digest", "browser_snapshot", "browser_click",      "browser_focus", "browser_type",  "browser_select",
+        "browser_scroll", "browser_tabs",     "browser_tab_select", "skills_list",   "mcp_call",
     }) |name| {
         try std.testing.expect(find(name) != null);
     }

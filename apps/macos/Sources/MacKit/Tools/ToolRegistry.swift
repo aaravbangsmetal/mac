@@ -9,6 +9,7 @@ public final class ToolRegistry: ToolExecuting {
     public let store: ElementStore
     private let reader: ScreenReader
     private let ui: UITools
+    private var hub: PerceptionHub?
 
     public init() {
         let store = ElementStore()
@@ -24,6 +25,32 @@ public final class ToolRegistry: ToolExecuting {
             return await screenRead(args)
         case "screen_shot":
             return await screenShot(args)
+        case "screen_recall":
+            return await ExtraTools.screenRecall(args)
+        case "screen_zoom":
+            return await ExtraTools.screenZoom(args)
+        case "context_digest":
+            return await ExtraTools.contextDigest(hub: perceptionHub())
+        case "browser_snapshot":
+            return await ExtraTools.browserSnapshot()
+        case "browser_click":
+            return await ExtraTools.browserClick(args)
+        case "browser_focus":
+            return await ExtraTools.browserFocus(args)
+        case "browser_type":
+            return await ExtraTools.browserType(args)
+        case "browser_select":
+            return await ExtraTools.browserSelect(args)
+        case "browser_scroll":
+            return await ExtraTools.browserScroll(args)
+        case "browser_tabs":
+            return ExtraTools.browserTabs()
+        case "browser_tab_select":
+            return await ExtraTools.browserTabSelect(args)
+        case "skills_list":
+            return ExtraTools.skillsList()
+        case "mcp_call":
+            return await ExtraTools.mcpCall(args)
         case "app_open":
             return await AppTools.open(args)
         case "open_url":
@@ -135,6 +162,14 @@ public final class ToolRegistry: ToolExecuting {
                 "image_base64": data.base64EncodedString(),
             ])
         }
+    }
+
+    /// Structural summaries use a hub without starting its observers.
+    private func perceptionHub() -> PerceptionHub {
+        if let hub { return hub }
+        let created = PerceptionHub()
+        hub = created
+        return created
     }
 
     // MARK: - shell_run

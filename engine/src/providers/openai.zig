@@ -389,7 +389,7 @@ test "openai request contains system, history, tool results and image attachment
     try std.testing.expect(root.get("stream").?.bool);
     try std.testing.expectEqualStrings("auto", root.get("tool_choice").?.string);
     const tools = root.get("tools").?.array;
-    try std.testing.expectEqual(@as(usize, 22), tools.items.len);
+    try std.testing.expectEqual(catalog.tools.len, tools.items.len);
 
     const msgs = root.get("messages").?.array;
     // system + 5 messages + 1 synthetic user image message

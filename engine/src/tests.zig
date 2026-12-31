@@ -7,6 +7,9 @@ test {
     _ = @import("catalog.zig");
     _ = @import("prompt.zig");
     _ = @import("task.zig");
+    _ = @import("verify.zig");
+    _ = @import("local_router.zig");
+    _ = @import("fixtures.zig");
     _ = @import("providers/http.zig");
     _ = @import("providers/openai.zig");
     _ = @import("providers/anthropic.zig");

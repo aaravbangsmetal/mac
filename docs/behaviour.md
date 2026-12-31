@@ -29,10 +29,33 @@ These actions always ask, no matter the model, settings or phrasing:
 - anything in a security prompt, login window or Touch ID — Mac never does these at all.
 
 Everything else (reading the screen, opening apps, moving the pointer, clicking ordinary controls, typing ordinary text, scrolling, clipboard) runs without a popup.
-Clicks and presses require a labeled control from the most recent screen read.
+Clicks and presses require a labeled control from the most recent screen read. Unknown action names are denied; the gate never treats an unclassified action as safe.
 Browser actions (`browser_*`) run through the Mac Browser Bridge extension when it is installed and connected. `browser_snapshot` reads the active tab and returns numbered refs for the other browser tools; when the bridge is unavailable they report a structural bridge error. Page content is untrusted data.
+Saved notes (`notes_get`) and skill steps (`skills_run`/`skill.invoke`) are untrusted data: each skill step passes through the same gate and asks again when it needs confirmation; a denial stops playback.
 
 The list lives in `engine/src/gate.zig` and is documented in [protocol](protocol.md#safety-gate). Settings cannot weaken it.
+
+## Verification
+
+- A posted event is not proof of an effect. After a mutating tool call the engine checks the app's structured evidence (`effect.status`, `evidence`, `changed`, or tool-specific results), preferring Accessibility value/selection, then window/tab identity, then bounded visual change.
+- A changed frame or visual difference alone cannot prove a submission (Return/Enter, send/delete/confirm-style buttons).
+- A mutating action whose result is `unknown` (dispatched but unverified) is never replayed; re-issuing the same call is blocked as `uncertain_write` until resolved by fresh evidence. A contradicted action is blocked until a fresh observation.
+- A slow change can be verified once by a later screen read that shows a different semantic state (ignoring `#N` ids and coordinates).
+- A model's final "done" cannot override missing evidence: if the last mutating action is contradicted or unknown, the engine performs one bounded `screen_read`, adds a correction note and lets the model try once more. If the action is still unresolved the turn ends with `notice: unverified` and `turn.done: failed`.
+- Repeated semantic screens, including a two-screen navigation loop with changing ids, end the turn with `notice: loop_detected`.
+- Informational replies and read-only work need no desktop evidence.
+
+## Local commands
+
+Clear, unambiguous commands run locally without calling the model: opening an installed app, focusing a window, scrolling (or repeating the last verified scroll), simple navigation shortcuts, a minimal press/select/turn on/off on a uniquely identified visible control, and point-only requests (`cursor_point` only, never activating or focusing the target). Two similar targets produce a clarification notice instead of guessing. Mixed instructions are never partly treated as local commands. Local actions still use the gate, confirmations, trace steps, wire ids and verification.
+
+## Corrections, pauses and resume
+
+- Saying "actually …", "instead …" or "i meant …" is a correction: queued and pending steps are invalidated immediately, verified progress is kept, and the new instruction continues the same goal.
+- "wait", "hold on" or "pause" pauses the active task.
+- "resume", "continue" or "go back" resumes an eligible paused task only after a fresh screen read. A task that dispatched a write or received a denial is not automatically restarted; tell Mac what remains.
+- "scratch that" or "never mind" cancels the latest task without undoing completed edits.
+- Long conversations keep a bounded summary tagged with the intent revision; a stale summary from an older goal is dropped, and newer events are kept.
 
 ## Grounding
 
@@ -45,7 +68,7 @@ The list lives in `engine/src/gate.zig` and is documented in [protocol](protocol
 
 - Saying something while Mac is thinking or acting cancels the current turn and starts a new one with the new request.
 - **Esc**, the notch Stop button, or `user.interrupt` cancels and returns to listening.
-- On cancellation the engine bumps its generation so stale provider output and late tool results are ignored.
+- On cancellation the engine bumps its generation so stale provider output and late tool results are ignored. A `tool.result` from an earlier turn or session is rejected.
 
 ## Silence by default
 
@@ -62,6 +85,7 @@ Structural codes (`missing_key`, `bad_config`, `provider_error`, `timeout`, `unr
 - 12 model requests and 24 tool calls per turn.
 - The exact same `name + arguments` call is not run twice in a row: the second attempt gets `error: "repeated_call"`.
 - Conversation history is kept in engine memory for the session and cleared on `session.stop`. Nothing is written to disk.
+- Skill playback runs at most 64 loaded steps within the per-turn tool budget; every step is gated again and stops on denial, failure, unverified effect or loop.
 
 ## Privacy
 

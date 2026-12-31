@@ -10,6 +10,8 @@ const catalog = @import("catalog.zig");
 const prompt_mod = @import("prompt.zig");
 const gate = @import("gate.zig");
 const task = @import("task.zig");
+const verify = @import("verify.zig");
+const local_router = @import("local_router.zig");
 const session_ext = @import("session_ext");
 const compaction = session_ext.compaction;
 const agenda_mod = session_ext.agenda;
@@ -35,6 +37,7 @@ const PendingKind = enum { tool, permission };
 const Pending = struct {
     kind: PendingKind,
     id: []u8,
+    turn: u64 = 0,
     decided: bool = false,
     ok: bool = false,
     output_json: []u8 = &.{},
@@ -53,6 +56,9 @@ pub const Conversation = struct {
     arena: std.heap.ArenaAllocator,
     messages: std.ArrayList(providers.Message) = .empty,
     has_summary: bool = false,
+    /// Intent revision and covered event range of the rolling summary.
+    summary_intent_revision: u64 = 0,
+    summary_covered_to: u64 = 0,
 
     fn create(alloc: Allocator) Allocator.Error!*Conversation {
         const conv = try alloc.create(Conversation);
@@ -71,6 +77,8 @@ pub const Conversation = struct {
         const conv = try Conversation.create(alloc);
         errdefer conv.destroy(alloc);
         conv.has_summary = self.has_summary;
+        conv.summary_intent_revision = self.summary_intent_revision;
+        conv.summary_covered_to = self.summary_covered_to;
         const a = conv.arena.allocator();
         try conv.messages.ensureTotalCapacity(a, self.messages.items.len);
         for (self.messages.items) |m| {
@@ -80,6 +88,13 @@ pub const Conversation = struct {
     }
 
     fn compact(self: *const Conversation, alloc: Allocator, scratch: Allocator, fixed_tokens: usize) Allocator.Error!?*Conversation {
+        return self.compactForRevision(alloc, scratch, fixed_tokens, self.summary_intent_revision);
+    }
+
+    /// Compacts while keeping only a prior summary that belongs to the current
+    /// intent revision. A summary from an older revision is dropped so it can
+    /// not revive an abandoned goal.
+    fn compactForRevision(self: *const Conversation, alloc: Allocator, scratch: Allocator, fixed_tokens: usize, revision: u64) Allocator.Error!?*Conversation {
         const messages = self.messages.items;
         const first = @intFromBool(self.has_summary);
         if (messages.len - first <= compaction.default_keep_tail) return null;
@@ -100,12 +115,15 @@ pub const Conversation = struct {
 
         const keep = compaction.messageCountToKeep(metas, plan);
         const boundary = messages.len - keep;
-        const prior = if (self.has_summary) messages[0].text[summary_heading.len..] else "";
+        const prior_valid = self.has_summary and self.summary_intent_revision == revision;
+        const prior = if (prior_valid) messages[0].text[summary_heading.len..] else "";
         const summary = try summarize(scratch, prior, messages[first..boundary]);
 
         const replacement = try Conversation.create(alloc);
         errdefer replacement.destroy(alloc);
         replacement.has_summary = true;
+        replacement.summary_intent_revision = revision;
+        replacement.summary_covered_to = if (prior_valid) self.summary_covered_to else 0;
         const a = replacement.arena.allocator();
         try replacement.messages.ensureTotalCapacity(a, keep + 1);
         replacement.messages.appendAssumeCapacity(.{ .role = .user, .text = try a.dupe(u8, summary) });
@@ -209,6 +227,25 @@ fn cloneMessage(a: Allocator, m: providers.Message) Allocator.Error!providers.Me
     return out;
 }
 
+const LocalStep = struct {
+    tool: []u8,
+    args_json: []u8,
+};
+
+const LocalStepInput = struct {
+    tool: []const u8,
+    args_json: []const u8,
+};
+
+const TurnStart = struct {
+    early_opened: []const []const u8 = &.{},
+    require_fresh_read: bool = false,
+    local_steps: ?[]const LocalStepInput = null,
+    local_reply: ?[]const u8 = null,
+    skill_name: ?[]const u8 = null,
+    skill_params: ?[]const u8 = null,
+};
+
 const TurnJob = struct {
     engine: *Engine,
     gen: u64,
@@ -219,8 +256,21 @@ const TurnJob = struct {
     cfg_model: []u8,
     cfg_api_key: []u8,
     cfg_language: []u8,
+    cfg_trusted_state: []u8 = &.{},
+    cfg_session_id: []u8 = &.{},
     conversation: ?*Conversation,
     screen_map: gate.ScreenMap,
+    early_opened: std.ArrayList([]u8) = .empty,
+    local_steps: ?[]LocalStep = null,
+    local_reply: []u8 = &.{},
+    skill_name: ?[]u8 = null,
+    skill_params: ?[]u8 = null,
+    require_fresh_read: bool = false,
+    intent_revision: u64 = 0,
+    observation_id: [64]u8 = undefined,
+    observation_id_len: usize = 0,
+    last_target_token: [200]u8 = undefined,
+    last_target_token_len: usize = 0,
 
     fn providerConfig(self: *const TurnJob) providers.Config {
         return .{
@@ -268,6 +318,9 @@ pub const Engine = struct {
     cfg_api_key: []u8 = &.{},
     cfg_language: []u8 = &.{},
     cfg_speak: bool = false,
+    cfg_apps: std.ArrayList([]u8) = .empty,
+    cfg_trusted_state: []u8 = &.{},
+    cfg_session_id: []u8 = &.{},
 
     conversation: ?*Conversation = null,
     screen_map: gate.ScreenMap = undefined,
@@ -286,6 +339,10 @@ pub const Engine = struct {
     steer_new_words: usize = 0,
     steer_seen_words: usize = 0,
     steer_last_ms: i64 = 0,
+    /// Most recent verified scroll direction/amount for "scroll again".
+    scroll_dir_buf: [16]u8 = undefined,
+    scroll_dir_len: usize = 0,
+    scroll_amount: ?f64 = null,
 
     pub fn create(alloc: Allocator) !*Engine {
         const engine = try alloc.create(Engine);
@@ -355,6 +412,8 @@ pub const Engine = struct {
         if (self.last_partial.len > 0) self.alloc.free(self.last_partial);
         self.clearEarlyLocked();
         self.early_emitted.deinit(self.alloc);
+        for (self.cfg_apps.items) |app| self.alloc.free(app);
+        self.cfg_apps.deinit(self.alloc);
         freeOwned(self.alloc, &self.steer_text);
         freeOwned(self.alloc, &self.steer_last_sent);
         freeOwned(self.alloc, &self.cfg_provider);
@@ -362,6 +421,8 @@ pub const Engine = struct {
         freeOwned(self.alloc, &self.cfg_model);
         freeOwned(self.alloc, &self.cfg_api_key);
         freeOwned(self.alloc, &self.cfg_language);
+        freeOwned(self.alloc, &self.cfg_trusted_state);
+        freeOwned(self.alloc, &self.cfg_session_id);
         self.mutex.unlock(self.io);
 
         self.http_client.deinit();
@@ -475,12 +536,20 @@ pub const Engine = struct {
     }
 
     fn sendConfirm(self: *Engine, gen: ?u64, id: []const u8, name: []const u8, args_json: []const u8, reason: []const u8) void {
-        const ev = protocol.encodeConfirm(event_alloc, id, name, args_json, reason) catch return;
+        self.sendConfirmMeta(gen, id, name, args_json, reason, null);
+    }
+
+    fn sendConfirmMeta(self: *Engine, gen: ?u64, id: []const u8, name: []const u8, args_json: []const u8, reason: []const u8, meta: ?protocol.ConfirmMeta) void {
+        const ev = protocol.encodeConfirmEx(event_alloc, id, name, args_json, reason, meta) catch return;
         _ = self.emit(gen, ev);
     }
 
     fn sendToolCall(self: *Engine, gen: u64, id: []const u8, name: []const u8, args_json: []const u8) Allocator.Error!bool {
-        const ev = try protocol.encodeToolCall(event_alloc, id, name, args_json);
+        return self.sendToolCallMeta(gen, id, name, args_json, null);
+    }
+
+    fn sendToolCallMeta(self: *Engine, gen: u64, id: []const u8, name: []const u8, args_json: []const u8, meta: ?protocol.CallMeta) Allocator.Error!bool {
+        const ev = try protocol.encodeToolCallEx(event_alloc, id, name, args_json, meta);
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
 
@@ -488,6 +557,7 @@ pub const Engine = struct {
         // late or missing even if the app already performed the operation.
         if (!self.emitLocked(gen, ev)) return false;
         self.agenda.blockActiveRestart();
+        self.agenda.noteEvent();
         return true;
     }
 
@@ -510,7 +580,7 @@ pub const Engine = struct {
             self.pending = null;
         }
         const id_copy = self.alloc.dupe(u8, id) catch return false;
-        self.pending = .{ .kind = kind, .id = id_copy };
+        self.pending = .{ .kind = kind, .id = id_copy, .turn = gen };
         return true;
     }
 
@@ -589,6 +659,7 @@ pub const Engine = struct {
             .user_interrupt => self.handleUserInterrupt(),
             .tool_result => |tr| self.handleToolResult(tr),
             .permission_decision => |pd| self.handlePermissionDecision(pd),
+            .skill_invoke => |inv| self.handleSkillInvoke(inv),
         }
     }
 
@@ -606,6 +677,9 @@ pub const Engine = struct {
         if (cfg.api_key) |v| self.replaceOwned(&self.cfg_api_key, v);
         if (cfg.language) |v| self.replaceOwned(&self.cfg_language, v);
         if (cfg.speak) |v| self.cfg_speak = v;
+        if (cfg.trusted_state) |v| self.replaceOwned(&self.cfg_trusted_state, v);
+        if (cfg.session_id) |v| self.replaceOwned(&self.cfg_session_id, v);
+        if (cfg.apps) |apps| self.replaceAppsLocked(apps);
         if (provider_changed) self.cli_cache.invalidate();
         const ev = protocol.encodeConfigured(
             event_alloc,
@@ -757,25 +831,165 @@ pub const Engine = struct {
         }
     }
 
+    fn earlyNamesArena(self: *Engine, a: Allocator) Allocator.Error![]const []const u8 {
+        var list: std.ArrayList([]const u8) = .empty;
+        for (self.early_emitted.items) |name| {
+            try list.append(a, try a.dupe(u8, name));
+        }
+        return try list.toOwnedSlice(a);
+    }
+
+    fn resolveLocalLocked(
+        self: *Engine,
+        arena: Allocator,
+        text: []const u8,
+        early: []const []const u8,
+    ) Allocator.Error!local_router.Result {
+        const controls = try arena.alloc(local_router.Control, self.screen_map.entries.items.len);
+        for (self.screen_map.entries.items, 0..) |entry, i| {
+            controls[i] = .{
+                .id = entry.id,
+                .role = entry.role,
+                .title = entry.title,
+                .value = entry.value,
+                .x = entry.x,
+                .y = entry.y,
+                .w = entry.w,
+                .h = entry.h,
+            };
+        }
+        const apps = try arena.alloc([]const u8, self.cfg_apps.items.len);
+        for (self.cfg_apps.items, 0..) |app, i| apps[i] = app;
+        const recent: ?local_router.ScrollTarget = if (self.scroll_dir_len > 0)
+            .{ .direction = self.scroll_dir_buf[0..self.scroll_dir_len], .amount = self.scroll_amount }
+        else
+            null;
+        return local_router.resolve(arena, .{
+            .text = text,
+            .apps = apps,
+            .controls = controls,
+            .recent_scroll = recent,
+            .early_opened = early,
+        });
+    }
+
     fn handleUserFinal(self: *Engine, text: []const u8) void {
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
         if (self.closed) return;
 
+        var early_arena = std.heap.ArenaAllocator.init(self.alloc);
+        defer early_arena.deinit();
+        const early = self.earlyNamesArena(early_arena.allocator()) catch &.{};
+
         if (agenda_mod.parseIntent(text)) |intent| {
-            self.handleAgendaIntentLocked(intent);
+            self.handleAgendaIntentLocked(intent, early);
             return;
+        }
+        const instruction = agenda_mod.classifyInstruction(text);
+        switch (instruction.kind) {
+            .abandonment => {
+                if (instruction.rest.len > 0) {
+                    _ = self.interruptTurnLocked();
+                    _ = self.agenda.cancelLatest();
+                    _ = self.agenda.pushGoal(instruction.rest) catch {
+                        self.emitTurnStartFailureLocked(oom_notice.message);
+                        return;
+                    };
+                    self.startTurnLocked(instruction.rest, .{ .early_opened = early });
+                    return;
+                }
+                self.handleAgendaIntentLocked(.cancel, early);
+                return;
+            },
+            .correction => {
+                const has_goal = self.agenda.latest() != null;
+                _ = self.interruptTurnLocked();
+                if (has_goal) {
+                    _ = self.agenda.applyCorrection();
+                    self.agenda.activateLatest();
+                } else {
+                    _ = self.agenda.pushGoal(text) catch {
+                        self.emitTurnStartFailureLocked(oom_notice.message);
+                        return;
+                    };
+                }
+                self.startTurnLocked(text, .{ .early_opened = early });
+                return;
+            },
+            .pause => {
+                if (self.agenda.active() != null) {
+                    _ = self.interruptTurnLocked();
+                    self.sendRestingStateLocked(null);
+                    return;
+                }
+            },
+            .resume_task => {
+                if (self.agenda.tasks.items.len > 0) {
+                    self.handleAgendaIntentLocked(.resume_task, early);
+                    return;
+                }
+            },
+            .continuation => {
+                _ = self.interruptTurnLocked();
+                if (self.agenda.latest() == null) {
+                    _ = self.agenda.pushGoal(text) catch {
+                        self.emitTurnStartFailureLocked(oom_notice.message);
+                        return;
+                    };
+                } else {
+                    self.agenda.activateLatest();
+                }
+                self.startTurnLocked(text, .{ .early_opened = early });
+                return;
+            },
+            .independent => {},
         }
 
         _ = self.interruptTurnLocked();
+
+        var local_arena = std.heap.ArenaAllocator.init(self.alloc);
+        defer local_arena.deinit();
+        const resolved = self.resolveLocalLocked(local_arena.allocator(), text, early) catch null;
+        if (resolved) |result| {
+            switch (result) {
+                .clarification => |question| {
+                    self.sendNoticeLocked(null, "clarify", question, null);
+                    self.sendTurnDoneLocked(null, "ok");
+                    self.sendRestingStateLocked(null);
+                    return;
+                },
+                .plan => |plan| {
+                    _ = self.agenda.pushGoal(text) catch {
+                        self.emitTurnStartFailureLocked(oom_notice.message);
+                        return;
+                    };
+                    var steps = local_arena.allocator().alloc(LocalStepInput, plan.actions.len) catch {
+                        self.emitTurnStartFailureLocked(oom_notice.message);
+                        return;
+                    };
+                    for (plan.actions, 0..) |action, i| {
+                        steps[i] = .{ .tool = action.tool, .args_json = action.args_json };
+                    }
+                    self.startTurnLocked(text, .{
+                        .early_opened = early,
+                        .local_steps = steps,
+                        .local_reply = plan.reply,
+                    });
+                    return;
+                },
+                .needs_model, .none => {},
+            }
+        }
+
         _ = self.agenda.pushGoal(text) catch {
             self.emitTurnStartFailureLocked(oom_notice.message);
             return;
         };
-        self.startTurnLocked(text);
+        self.startTurnLocked(text, .{ .early_opened = early });
     }
 
-    fn handleAgendaIntentLocked(self: *Engine, intent: agenda_mod.Intent) void {
+    fn handleAgendaIntentLocked(self: *Engine, intent: agenda_mod.Intent, early: []const []const u8) void {
         switch (intent) {
             .cancel => {
                 const was_active = self.interruptTurnLocked();
@@ -797,12 +1011,28 @@ pub const Engine = struct {
                     }
                     return;
                 };
+                self.agenda.activateLatest();
                 self.generation = self.generation.bump();
-                self.startTurnLocked(resumed.goal);
+                self.startTurnLocked(resumed.goal, .{ .early_opened = early, .require_fresh_read = true });
                 return;
             },
         }
         self.sendRestingStateLocked(null);
+    }
+
+    fn handleSkillInvoke(self: *Engine, inv: protocol.SkillInvoke) void {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        if (self.closed) return;
+        _ = self.interruptTurnLocked();
+        _ = self.agenda.pushGoal("Run a saved skill") catch {
+            self.emitTurnStartFailureLocked(oom_notice.message);
+            return;
+        };
+        self.startTurnLocked(inv.name, .{
+            .skill_name = inv.name,
+            .skill_params = inv.parameters_json,
+        });
     }
 
     fn handleUserInterrupt(self: *Engine) void {
@@ -841,6 +1071,11 @@ pub const Engine = struct {
         const p = if (self.pending) |*pp| pp else return;
         if (p.kind != .tool or p.decided) return;
         if (!std.mem.eql(u8, p.id, tr.id)) return;
+        // A result from an earlier turn or action can never advance the
+        // current one, even if it carries the same text id.
+        if (tr.turn) |t| if (t != p.turn) return;
+        if (tr.action_id) |aid| if (!std.mem.eql(u8, aid, p.id)) return;
+        if (tr.session_id) |sid| if (self.cfg_session_id.len > 0 and !std.mem.eql(u8, sid, self.cfg_session_id)) return;
         const out = self.alloc.dupe(u8, tr.output_json) catch return;
         const err_copy: ?[]u8 = if (tr.@"error") |e| (self.alloc.dupe(u8, e) catch {
             self.alloc.free(out);
@@ -860,6 +1095,8 @@ pub const Engine = struct {
         const p = if (self.pending) |*pp| pp else return;
         if (p.kind != .permission or p.decided) return;
         if (!std.mem.eql(u8, p.id, pd.id)) return;
+        if (pd.turn) |t| if (t != p.turn) return;
+        if (pd.session_id) |sid| if (self.cfg_session_id.len > 0 and !std.mem.eql(u8, sid, self.cfg_session_id)) return;
         p.allow = pd.allow;
         if (!pd.allow) self.agenda.blockActiveRestart();
         p.decided = true;
@@ -872,87 +1109,103 @@ pub const Engine = struct {
         field.* = copy;
     }
 
+    fn replaceAppsLocked(self: *Engine, apps: []const []const u8) void {
+        var fresh: std.ArrayList([]u8) = .empty;
+        errdefer {
+            for (fresh.items) |app| self.alloc.free(app);
+            fresh.deinit(self.alloc);
+        }
+        fresh.ensureTotalCapacity(self.alloc, @min(apps.len, 512)) catch return;
+        for (apps) |name| {
+            if (fresh.items.len >= 512) break;
+            const trimmed = std.mem.trim(u8, name, " \t\r\n");
+            if (trimmed.len == 0 or trimmed.len > 128) continue;
+            const copy = self.alloc.dupe(u8, trimmed) catch break;
+            fresh.appendAssumeCapacity(copy);
+        }
+        for (self.cfg_apps.items) |app| self.alloc.free(app);
+        self.cfg_apps.deinit(self.alloc);
+        self.cfg_apps = fresh;
+    }
+
     // --- controller: starting a turn ---------------------------------------
 
-    fn startTurnLocked(self: *Engine, text: []const u8) void {
-        self.clearSteerLocked();
-        freeOwned(self.alloc, &self.last_partial);
-        self.steer_last_ms = nowMs(self.io);
-        self.steer_seen_words = 0;
-        self.steer_new_words = 0;
+    fn createTurnJob(self: *Engine, text: []const u8, opts: TurnStart) Allocator.Error!*TurnJob {
         const kind_opt = providers.ProviderKind.fromName(self.cfg_provider);
         const kind: providers.ProviderKind = kind_opt orelse .openai;
+        const conv: *Conversation = if (self.conversation) |existing|
+            try existing.clone(self.alloc)
+        else
+            try Conversation.create(self.alloc);
+        errdefer conv.destroy(self.alloc);
+        var map_copy = try self.screen_map.clone(self.alloc);
+        errdefer map_copy.deinit();
 
-        const conv: *Conversation = blk: {
-            if (self.conversation) |existing| {
-                break :blk existing.clone(self.alloc) catch {
-                    self.emitTurnStartFailureLocked("The engine ran out of memory.");
-                    return;
-                };
+        const user_copy = try self.alloc.dupe(u8, text);
+        errdefer self.alloc.free(user_copy);
+        const base_copy = try self.alloc.dupe(u8, self.cfg_base_url);
+        errdefer self.alloc.free(base_copy);
+        const model_copy = try self.alloc.dupe(u8, self.cfg_model);
+        errdefer self.alloc.free(model_copy);
+        const key_copy = try self.alloc.dupe(u8, self.cfg_api_key);
+        errdefer self.alloc.free(key_copy);
+        const lang_copy = try self.alloc.dupe(u8, self.cfg_language);
+        errdefer self.alloc.free(lang_copy);
+        const trusted_copy = try self.alloc.dupe(u8, self.cfg_trusted_state);
+        errdefer self.alloc.free(trusted_copy);
+        const sid_copy = try self.alloc.dupe(u8, self.cfg_session_id);
+        errdefer self.alloc.free(sid_copy);
+
+        var early_list: std.ArrayList([]u8) = .empty;
+        errdefer {
+            for (early_list.items) |name| self.alloc.free(name);
+            early_list.deinit(self.alloc);
+        }
+        for (opts.early_opened) |name| {
+            const copy = try self.alloc.dupe(u8, name);
+            try early_list.append(self.alloc, copy);
+        }
+
+        var local_steps: ?[]LocalStep = null;
+        errdefer if (local_steps) |steps| {
+            for (steps) |step| {
+                self.alloc.free(step.tool);
+                self.alloc.free(step.args_json);
             }
-            break :blk Conversation.create(self.alloc) catch {
-                self.emitTurnStartFailureLocked("The engine ran out of memory.");
-                return;
-            };
+            self.alloc.free(steps);
         };
-        var map_copy = self.screen_map.clone(self.alloc) catch {
-            conv.destroy(self.alloc);
-            self.emitTurnStartFailureLocked("The engine ran out of memory.");
-            return;
-        };
+        if (opts.local_steps) |inputs| {
+            const steps = try self.alloc.alloc(LocalStep, inputs.len);
+            var built: usize = 0;
+            errdefer {
+                for (steps[0..built]) |step| {
+                    self.alloc.free(step.tool);
+                    self.alloc.free(step.args_json);
+                }
+                self.alloc.free(steps);
+            }
+            for (inputs, 0..) |input, i| {
+                const tool = try self.alloc.dupe(u8, input.tool);
+                errdefer self.alloc.free(tool);
+                const args = try self.alloc.dupe(u8, input.args_json);
+                steps[i] = .{ .tool = tool, .args_json = args };
+                built += 1;
+            }
+            local_steps = steps;
+        }
 
-        const job = self.alloc.create(TurnJob) catch {
-            map_copy.deinit();
-            conv.destroy(self.alloc);
-            self.emitTurnStartFailureLocked("The engine ran out of memory.");
-            return;
-        };
-        const user_copy = self.alloc.dupe(u8, text) catch {
-            self.alloc.destroy(job);
-            map_copy.deinit();
-            conv.destroy(self.alloc);
-            self.emitTurnStartFailureLocked("The engine ran out of memory.");
-            return;
-        };
-        const base_copy = self.alloc.dupe(u8, self.cfg_base_url) catch {
-            self.alloc.free(user_copy);
-            self.alloc.destroy(job);
-            map_copy.deinit();
-            conv.destroy(self.alloc);
-            self.emitTurnStartFailureLocked("The engine ran out of memory.");
-            return;
-        };
-        const model_copy = self.alloc.dupe(u8, self.cfg_model) catch {
-            self.alloc.free(base_copy);
-            self.alloc.free(user_copy);
-            self.alloc.destroy(job);
-            map_copy.deinit();
-            conv.destroy(self.alloc);
-            self.emitTurnStartFailureLocked("The engine ran out of memory.");
-            return;
-        };
-        const key_copy = self.alloc.dupe(u8, self.cfg_api_key) catch {
-            self.alloc.free(model_copy);
-            self.alloc.free(base_copy);
-            self.alloc.free(user_copy);
-            self.alloc.destroy(job);
-            map_copy.deinit();
-            conv.destroy(self.alloc);
-            self.emitTurnStartFailureLocked("The engine ran out of memory.");
-            return;
-        };
-        const lang_copy = self.alloc.dupe(u8, self.cfg_language) catch {
-            self.alloc.free(key_copy);
-            self.alloc.free(model_copy);
-            self.alloc.free(base_copy);
-            self.alloc.free(user_copy);
-            self.alloc.destroy(job);
-            map_copy.deinit();
-            conv.destroy(self.alloc);
-            self.emitTurnStartFailureLocked("The engine ran out of memory.");
-            return;
-        };
+        var local_reply: []u8 = &.{};
+        errdefer if (local_reply.len > 0) self.alloc.free(local_reply);
+        if (opts.local_reply) |reply| local_reply = try self.alloc.dupe(u8, reply);
 
+        var skill_name: ?[]u8 = null;
+        errdefer if (skill_name) |name| self.alloc.free(name);
+        if (opts.skill_name) |name| skill_name = try self.alloc.dupe(u8, name);
+        var skill_params: ?[]u8 = null;
+        errdefer if (skill_params) |params| self.alloc.free(params);
+        if (opts.skill_params) |params| skill_params = try self.alloc.dupe(u8, params);
+
+        const job = try self.alloc.create(TurnJob);
         job.* = .{
             .engine = self,
             .gen = self.generation.value,
@@ -963,22 +1216,38 @@ pub const Engine = struct {
             .cfg_model = model_copy,
             .cfg_api_key = key_copy,
             .cfg_language = lang_copy,
+            .cfg_trusted_state = trusted_copy,
+            .cfg_session_id = sid_copy,
             .conversation = conv,
             .screen_map = map_copy,
+            .early_opened = early_list,
+            .local_steps = local_steps,
+            .local_reply = local_reply,
+            .skill_name = skill_name,
+            .skill_params = skill_params,
+            .require_fresh_read = opts.require_fresh_read,
+            .intent_revision = self.agenda.intent_revision,
+        };
+        return job;
+    }
+
+    fn startTurnLocked(self: *Engine, text: []const u8, opts: TurnStart) void {
+        self.clearSteerLocked();
+        freeOwned(self.alloc, &self.last_partial);
+        self.steer_last_ms = nowMs(self.io);
+        self.steer_seen_words = 0;
+        self.steer_new_words = 0;
+
+        const job = self.createTurnJob(text, opts) catch {
+            self.emitTurnStartFailureLocked(oom_notice.message);
+            return;
         };
 
         self.active_turns += 1;
         self.sendStateLocked(self.generation.value, .thinking);
         const thread = std.Thread.spawn(.{}, turnMain, .{job}) catch {
             self.active_turns -= 1;
-            self.alloc.free(lang_copy);
-            self.alloc.free(key_copy);
-            self.alloc.free(model_copy);
-            self.alloc.free(base_copy);
-            self.alloc.free(user_copy);
-            conv.destroy(self.alloc);
-            map_copy.deinit();
-            self.alloc.destroy(job);
+            cleanupTurnJob(job);
             self.finishWithoutJobLocked("provider_error", "The engine could not start the turn.", null);
             return;
         };
@@ -1034,24 +1303,48 @@ fn countWords(text: []const u8) usize {
 
 // --- turn worker ------------------------------------------------------------
 
+fn cleanupTurnJob(job: *TurnJob) void {
+    const alloc = job.engine.alloc;
+    if (job.conversation) |conv| conv.destroy(alloc);
+    job.screen_map.deinit();
+    alloc.free(job.user_text);
+    freeOwned(alloc, &job.cfg_base_url);
+    freeOwned(alloc, &job.cfg_model);
+    freeOwned(alloc, &job.cfg_api_key);
+    freeOwned(alloc, &job.cfg_language);
+    freeOwned(alloc, &job.cfg_trusted_state);
+    freeOwned(alloc, &job.cfg_session_id);
+    for (job.early_opened.items) |name| alloc.free(name);
+    job.early_opened.deinit(alloc);
+    if (job.local_steps) |steps| {
+        for (steps) |step| {
+            alloc.free(step.tool);
+            alloc.free(step.args_json);
+        }
+        alloc.free(steps);
+    }
+    if (job.local_reply.len > 0) alloc.free(job.local_reply);
+    if (job.skill_name) |name| alloc.free(name);
+    if (job.skill_params) |params| alloc.free(params);
+    alloc.destroy(job);
+}
+
 fn turnMain(job: *TurnJob) void {
     const engine = job.engine;
     defer {
-        if (job.conversation) |conv| conv.destroy(engine.alloc);
-        job.screen_map.deinit();
-        engine.alloc.free(job.user_text);
-        freeOwned(engine.alloc, &job.cfg_base_url);
-        freeOwned(engine.alloc, &job.cfg_model);
-        freeOwned(engine.alloc, &job.cfg_api_key);
-        freeOwned(engine.alloc, &job.cfg_language);
-        engine.alloc.destroy(job);
-
+        cleanupTurnJob(job);
         engine.mutex.lockUncancelable(engine.io);
         engine.active_turns -= 1;
         engine.cond.broadcast(engine.io);
         engine.mutex.unlock(engine.io);
     }
-    runTurn(job);
+    if (job.skill_name != null) {
+        runSkillInvokeTurn(job);
+    } else if (job.local_steps != null) {
+        runLocalTurn(job);
+    } else {
+        runTurn(job);
+    }
 }
 
 fn isCancelled(engine: *Engine, gen: u64) bool {
@@ -1146,7 +1439,7 @@ fn failProviderError(job: *TurnJob, err: providers.Error) void {
     }
 }
 
-fn finishOk(job: *TurnJob, text: []const u8) void {
+fn finishReply(job: *TurnJob, text: []const u8, status: []const u8) void {
     const engine = job.engine;
     const conv_alloc = job.conversation.?.arena.allocator();
     const text_copy = conv_alloc.dupe(u8, text) catch {
@@ -1167,7 +1460,15 @@ fn finishOk(job: *TurnJob, text: []const u8) void {
         return;
     };
     if (!engine.emitLocked(job.gen, say_ev)) return;
-    finishLocked(engine, job, "ok", null);
+    finishLocked(engine, job, status, null);
+}
+
+fn finishOk(job: *TurnJob, text: []const u8) void {
+    finishReply(job, text, "ok");
+}
+
+fn finishFailedWithSay(job: *TurnJob, text: []const u8) void {
+    finishReply(job, text, "failed");
 }
 
 fn appendToolMessage(job: *TurnJob, call_id: []const u8, name: []const u8, ok: bool, content: []const u8, image: ?providers.Image) bool {
@@ -1200,6 +1501,668 @@ fn appendToolMessage(job: *TurnJob, call_id: []const u8, name: []const u8, ok: b
 
 const oom_notice = Notice{ .code = "provider_error", .message = "The engine ran out of memory." };
 
+// --- shared tool dispatch, verification and local/skill helpers -------------
+
+const ToolOutcome = struct {
+    ok: bool,
+    output_json: []const u8,
+    @"error": ?[]const u8,
+};
+
+fn targetTitleFor(job: *const TurnJob, arena: Allocator, args_json: []const u8) ?[]const u8 {
+    const trimmed = std.mem.trim(u8, args_json, " \t\r\n");
+    const input = if (trimmed.len == 0) "{}" else trimmed;
+    const value = std.json.parseFromSliceLeaky(std.json.Value, arena, input, .{}) catch return null;
+    const obj = switch (value) {
+        .object => |o| o,
+        else => return null,
+    };
+    const target_val = obj.get("target") orelse return null;
+    const target = switch (target_val) {
+        .string => |t| t,
+        else => return null,
+    };
+    return job.screen_map.titleForTarget(target);
+}
+
+fn buildCallMeta(job: *const TurnJob, name: []const u8, args_json: []const u8, target_title: ?[]const u8) protocol.CallMeta {
+    return .{
+        .session_id = if (job.cfg_session_id.len > 0) job.cfg_session_id else null,
+        .turn = job.gen,
+        .effect_class = verify.effectClassName(verify.classify(name, args_json, target_title)),
+        .target_token = job.screen_map.target_token,
+        .observation_id = if (job.observation_id_len > 0) job.observation_id[0..job.observation_id_len] else null,
+    };
+}
+
+fn buildConfirmMeta(job: *const TurnJob, name: []const u8, args_json: []const u8, target_title: ?[]const u8, wire_id: []const u8) protocol.ConfirmMeta {
+    return .{
+        .session_id = if (job.cfg_session_id.len > 0) job.cfg_session_id else null,
+        .turn = job.gen,
+        .effect_class = verify.effectClassName(verify.classify(name, args_json, target_title)),
+        .target_token = job.screen_map.target_token,
+        .confirmation_id = wire_id,
+    };
+}
+
+fn noteObservationId(job: *TurnJob, wire_id: []const u8) void {
+    const n = @min(wire_id.len, job.observation_id.len);
+    @memcpy(job.observation_id[0..n], wire_id[0..n]);
+    job.observation_id_len = n;
+}
+
+fn markVerifiedStep(engine: *Engine) void {
+    engine.mutex.lockUncancelable(engine.io);
+    defer engine.mutex.unlock(engine.io);
+    if (!engine.closed) engine.agenda.noteVerifiedStep();
+}
+
+fn noteScrollTarget(engine: *Engine, args_json: []const u8) void {
+    var buf: [1024]u8 = undefined;
+    var fba = std.heap.FixedBufferAllocator.init(&buf);
+    const value = std.json.parseFromSliceLeaky(std.json.Value, fba.allocator(), args_json, .{}) catch return;
+    const obj = switch (value) {
+        .object => |o| o,
+        else => return,
+    };
+    const dir_val = obj.get("direction") orelse return;
+    const direction = switch (dir_val) {
+        .string => |d| d,
+        else => return,
+    };
+    if (direction.len == 0 or direction.len > 16) return;
+    var amount: ?f64 = null;
+    if (obj.get("amount")) |raw| {
+        switch (raw) {
+            .integer => |i| amount = @floatFromInt(i),
+            .float => |f| amount = f,
+            else => {},
+        }
+    }
+    engine.mutex.lockUncancelable(engine.io);
+    defer engine.mutex.unlock(engine.io);
+    if (engine.closed) return;
+    @memcpy(engine.scroll_dir_buf[0..direction.len], direction);
+    engine.scroll_dir_len = direction.len;
+    engine.scroll_amount = amount;
+}
+
+fn askPermission(
+    engine: *Engine,
+    gen: u64,
+    wire_id: []const u8,
+    name: []const u8,
+    args_json: []const u8,
+    reason: []const u8,
+    meta: protocol.ConfirmMeta,
+) ?bool {
+    if (!engine.beginPending(gen, .permission, wire_id)) return null;
+    engine.sendConfirmMeta(gen, wire_id, name, args_json, reason, meta);
+    return engine.waitPermission(gen);
+}
+
+fn invokeTool(
+    engine: *Engine,
+    gen: u64,
+    arena: Allocator,
+    wire_id: []const u8,
+    name: []const u8,
+    args_json: []const u8,
+    label: []const u8,
+    meta: protocol.CallMeta,
+) Allocator.Error!?ToolOutcome {
+    if (!engine.beginPending(gen, .tool, wire_id)) return null;
+    engine.sendStep(gen, wire_id, label, "running");
+    const dispatched = engine.sendToolCallMeta(gen, wire_id, name, args_json, meta) catch return error.OutOfMemory;
+    if (!dispatched) return null;
+    const outcome = (engine.waitToolResult(gen, arena) catch return error.OutOfMemory) orelse return null;
+    engine.sendStep(gen, wire_id, label, if (outcome.ok) "done" else "failed");
+    return .{ .ok = outcome.ok, .output_json = outcome.output_json, .@"error" = outcome.@"error" };
+}
+
+fn takeEarlyOpened(job: *TurnJob, name: []const u8) bool {
+    for (job.early_opened.items, 0..) |existing, i| {
+        if (std.ascii.eqlIgnoreCase(existing, name)) {
+            job.engine.alloc.free(existing);
+            _ = job.early_opened.orderedRemove(i);
+            return true;
+        }
+    }
+    return false;
+}
+
+fn appOpenName(arena: Allocator, args_json: []const u8) ?[]const u8 {
+    const value = std.json.parseFromSliceLeaky(std.json.Value, arena, args_json, .{}) catch return null;
+    const obj = switch (value) {
+        .object => |o| o,
+        else => return null,
+    };
+    const raw = obj.get("name") orelse return null;
+    return switch (raw) {
+        .string => |s| s,
+        else => null,
+    };
+}
+
+fn freshScreenRead(
+    engine: *Engine,
+    job: *TurnJob,
+    gen: u64,
+    arena: Allocator,
+    wire_id: []const u8,
+    last_digest: *?u64,
+) Allocator.Error!bool {
+    const meta = buildCallMeta(job, "screen_read", "{}", null);
+    const call_id = try std.fmt.allocPrint(arena, "resume_read_{d}", .{gen});
+    const calls = try arena.alloc(providers.ToolCall, 1);
+    calls[0] = .{ .id = call_id, .name = "screen_read", .arguments = "{}" };
+    const conv_alloc = job.conversation.?.arena.allocator();
+    try job.conversation.?.messages.append(conv_alloc, .{
+        .role = .assistant,
+        .text = "",
+        .tool_calls = try cloneToolCalls(conv_alloc, calls),
+    });
+    const outcome = (try invokeTool(engine, gen, arena, wire_id, "screen_read", "{}", "Read the screen", meta)) orelse return false;
+    if (!outcome.ok) {
+        job.screen_map.clear();
+        if (!appendToolMessage(job, call_id, "screen_read", false, "Error: screen_unavailable", null)) return error.OutOfMemory;
+        return false;
+    }
+    _ = job.screen_map.updateFromOutput(outcome.output_json);
+    noteObservationId(job, wire_id);
+    const formatted = try formatScreenRead(arena, outcome.output_json);
+    if (verify.semanticDigest(arena, outcome.output_json)) |digest| last_digest.* = digest;
+    if (!appendToolMessage(job, call_id, "screen_read", true, formatted, null)) return error.OutOfMemory;
+    return true;
+}
+
+fn forceVerificationRead(
+    engine: *Engine,
+    job: *TurnJob,
+    gen: u64,
+    arena: Allocator,
+    wire_id: []const u8,
+    tracker: *verify.Tracker,
+    loop_detector: *verify.LoopDetector,
+    last_digest: *?u64,
+) Allocator.Error!bool {
+    const meta = buildCallMeta(job, "screen_read", "{}", null);
+    const call_id = try std.fmt.allocPrint(arena, "verify_read_{d}", .{gen});
+    const calls = try arena.alloc(providers.ToolCall, 1);
+    calls[0] = .{ .id = call_id, .name = "screen_read", .arguments = "{}" };
+    const conv_alloc = job.conversation.?.arena.allocator();
+    try job.conversation.?.messages.append(conv_alloc, .{
+        .role = .assistant,
+        .text = "",
+        .tool_calls = try cloneToolCalls(conv_alloc, calls),
+    });
+    const outcome = (try invokeTool(engine, gen, arena, wire_id, "screen_read", "{}", "Verify the result", meta)) orelse return false;
+    if (!outcome.ok) {
+        job.screen_map.clear();
+        if (!appendToolMessage(job, call_id, "screen_read", false, "Error: screen_unavailable", null)) return error.OutOfMemory;
+        return false;
+    }
+    _ = job.screen_map.updateFromOutput(outcome.output_json);
+    noteObservationId(job, wire_id);
+    const formatted = try formatScreenRead(arena, outcome.output_json);
+    if (verify.semanticDigest(arena, outcome.output_json)) |digest| {
+        last_digest.* = digest;
+        const looped = loop_detector.observe(digest);
+        _ = tracker.observe(digest);
+        if (looped) {
+            if (!appendToolMessage(job, call_id, "screen_read", true, formatted, null)) return error.OutOfMemory;
+            return false;
+        }
+    }
+    if (!appendToolMessage(job, call_id, "screen_read", true, formatted, null)) return error.OutOfMemory;
+    return true;
+}
+
+const SkillStep = struct {
+    op: []const u8,
+    label: []const u8,
+    args_json: []const u8,
+};
+
+const SkillOutcome = struct {
+    ok: bool = false,
+    code: []const u8 = "ok",
+    message: []const u8 = "",
+    steps_run: usize = 0,
+    steps_total: usize = 0,
+};
+
+const SkillCallArgs = struct {
+    name: []const u8,
+    params_json: []const u8,
+};
+
+fn parseSkillCallArgs(arena: Allocator, args_json: []const u8) Allocator.Error!?SkillCallArgs {
+    const value = std.json.parseFromSliceLeaky(std.json.Value, arena, args_json, .{}) catch return null;
+    const obj = switch (value) {
+        .object => |o| o,
+        else => return null,
+    };
+    const name_val = obj.get("name") orelse return null;
+    const name = switch (name_val) {
+        .string => |s| s,
+        else => return null,
+    };
+    if (name.len == 0 or name.len > 128) return null;
+    var params_json: []const u8 = "{}";
+    if (obj.get("parameters")) |raw| {
+        if (raw != .null) {
+            if (raw != .object) return null;
+            params_json = try std.json.Stringify.valueAlloc(arena, raw, .{});
+        }
+    }
+    return .{ .name = name, .params_json = params_json };
+}
+
+fn loadSkillSteps(arena: Allocator, output_json: []const u8) Allocator.Error!?[]SkillStep {
+    const value = std.json.parseFromSliceLeaky(std.json.Value, arena, output_json, .{}) catch return null;
+    const obj = switch (value) {
+        .object => |o| o,
+        else => return null,
+    };
+    const steps_val = obj.get("steps") orelse return null;
+    const array = switch (steps_val) {
+        .array => |a| a,
+        else => return null,
+    };
+    const max_steps: usize = 64;
+    const count = @min(array.items.len, max_steps);
+    var steps: std.ArrayList(SkillStep) = .empty;
+    for (array.items[0..count]) |item| {
+        const el = switch (item) {
+            .object => |o| o,
+            else => return null,
+        };
+        const op_val = el.get("op") orelse return null;
+        const op = switch (op_val) {
+            .string => |s| s,
+            else => return null,
+        };
+        if (op.len == 0 or catalog.find(op) == null) return null;
+        if (std.mem.eql(u8, op, "skills_run") or std.mem.eql(u8, op, "skills_get")) return null;
+        var label: []const u8 = catalog.labelFor(op);
+        if (el.get("label")) |raw_label| {
+            if (raw_label == .string and raw_label.string.len > 0) label = raw_label.string;
+        }
+        var args_json: []const u8 = "{}";
+        if (el.get("arguments")) |raw_args| {
+            if (raw_args != .null) {
+                if (raw_args != .object) return null;
+                args_json = try std.json.Stringify.valueAlloc(arena, raw_args, .{});
+            }
+        }
+        try steps.append(arena, .{
+            .op = try arena.dupe(u8, op),
+            .label = try arena.dupe(u8, label),
+            .args_json = args_json,
+        });
+    }
+    return try steps.toOwnedSlice(arena);
+}
+
+fn appendJsonEscapedContent(arena: Allocator, list: *std.ArrayList(u8), s: []const u8) Allocator.Error!void {
+    const quoted = try std.json.Stringify.valueAlloc(arena, s, .{});
+    if (quoted.len >= 2) try list.appendSlice(arena, quoted[1 .. quoted.len - 1]);
+}
+
+fn addMissingParam(arena: Allocator, list: *std.ArrayList([]const u8), name: []const u8) Allocator.Error!void {
+    for (list.items) |existing| {
+        if (std.mem.eql(u8, existing, name)) return;
+    }
+    if (list.items.len >= 16) return;
+    try list.append(arena, try arena.dupe(u8, name));
+}
+
+fn substituteArgs(
+    arena: Allocator,
+    template: []const u8,
+    params: std.json.ObjectMap,
+    missing: *std.ArrayList([]const u8),
+) Allocator.Error!?[]const u8 {
+    var out: std.ArrayList(u8) = .empty;
+    var i: usize = 0;
+    while (i < template.len) {
+        if (i + 1 < template.len and template[i] == '{' and template[i + 1] == '{') {
+            const close = std.mem.indexOfPos(u8, template, i + 2, "}}") orelse return null;
+            const raw_name = std.mem.trim(u8, template[i + 2 .. close], " \t");
+            if (raw_name.len == 0 or raw_name.len > 64) return null;
+            for (raw_name) |c| {
+                if (!(std.ascii.isAlphanumeric(c) or c == '_' or c == '-' or c == '.')) return null;
+            }
+            const val = params.get(raw_name) orelse {
+                try addMissingParam(arena, missing, raw_name);
+                try out.appendSlice(arena, template[i .. close + 2]);
+                i = close + 2;
+                continue;
+            };
+            switch (val) {
+                .string => |s| try appendJsonEscapedContent(arena, &out, s),
+                .integer => |n| try out.appendSlice(arena, try std.fmt.allocPrint(arena, "{d}", .{n})),
+                .float => |f| try out.appendSlice(arena, try std.fmt.allocPrint(arena, "{d}", .{f})),
+                .bool => |b| try out.appendSlice(arena, if (b) "true" else "false"),
+                else => {
+                    try addMissingParam(arena, missing, raw_name);
+                    try out.appendSlice(arena, template[i .. close + 2]);
+                },
+            }
+            i = close + 2;
+            continue;
+        }
+        try out.append(arena, template[i]);
+        i += 1;
+    }
+    return try out.toOwnedSlice(arena);
+}
+
+fn executeSkill(
+    engine: *Engine,
+    job: *TurnJob,
+    gen: u64,
+    arena: Allocator,
+    name: []const u8,
+    params_json: []const u8,
+    budget: *task.Budget,
+    tracker: *verify.Tracker,
+    loop_detector: *verify.LoopDetector,
+    last_digest: *?u64,
+) Allocator.Error!?SkillOutcome {
+    if (isCancelled(engine, gen)) return null;
+    if (!budget.startToolCall()) {
+        return .{ .ok = false, .code = "max_steps", .message = "Stopped after reaching the step limit." };
+    }
+    var get_id_buf: [64]u8 = undefined;
+    const get_wire = std.fmt.bufPrint(&get_id_buf, "call_{d}_{d}", .{ gen, budget.tool_calls }) catch return error.OutOfMemory;
+    const GetArgs = struct { name: []const u8 };
+    const get_args = try std.json.Stringify.valueAlloc(arena, GetArgs{ .name = name }, .{});
+    const get_meta = buildCallMeta(job, "skills_get", get_args, null);
+    const get_out = (try invokeTool(engine, gen, arena, get_wire, "skills_get", get_args, "Load skill", get_meta)) orelse return null;
+    if (!get_out.ok) {
+        return .{ .ok = false, .code = "skills_get_failed", .message = "The skill could not be loaded." };
+    }
+    const steps = (try loadSkillSteps(arena, get_out.output_json)) orelse {
+        return .{ .ok = false, .code = "bad_skill", .message = "The skill definition is invalid." };
+    };
+    const params_val = std.json.parseFromSliceLeaky(std.json.Value, arena, params_json, .{}) catch {
+        return .{ .ok = false, .code = "invalid_parameters", .message = "The skill parameters are invalid." };
+    };
+    const params_obj = switch (params_val) {
+        .object => |o| o,
+        else => return .{ .ok = false, .code = "invalid_parameters", .message = "The skill parameters are invalid." },
+    };
+
+    // Validate every placeholder and argument object before ANY step runs.
+    const prepared = try arena.alloc(SkillStep, steps.len);
+    var missing: std.ArrayList([]const u8) = .empty;
+    for (steps, 0..) |step, i| {
+        const substituted = (try substituteArgs(arena, step.args_json, params_obj, &missing)) orelse {
+            return .{ .ok = false, .code = "bad_skill", .message = "The skill definition is invalid.", .steps_total = steps.len };
+        };
+        prepared[i] = .{ .op = step.op, .label = step.label, .args_json = substituted };
+    }
+    if (missing.items.len > 0) {
+        var msg: std.ArrayList(u8) = .empty;
+        try msg.appendSlice(arena, "Missing skill parameters: ");
+        for (missing.items, 0..) |param_name, i| {
+            if (i > 0) try msg.appendSlice(arena, ", ");
+            try msg.appendSlice(arena, param_name);
+        }
+        try msg.append(arena, '.');
+        return .{
+            .ok = false,
+            .code = "invalid_parameters",
+            .message = try msg.toOwnedSlice(arena),
+            .steps_run = 0,
+            .steps_total = steps.len,
+        };
+    }
+    for (prepared) |step| {
+        const parsed_args = std.json.parseFromSliceLeaky(std.json.Value, arena, step.args_json, .{}) catch {
+            return .{ .ok = false, .code = "bad_skill", .message = "The skill definition is invalid.", .steps_total = steps.len };
+        };
+        if (parsed_args != .object) {
+            return .{ .ok = false, .code = "bad_skill", .message = "The skill definition is invalid.", .steps_total = steps.len };
+        }
+    }
+
+    var completed: usize = 0;
+    for (prepared, 0..) |step, i| {
+        if (isCancelled(engine, gen)) return null;
+        if (!budget.startToolCall()) {
+            return .{ .ok = false, .code = "max_steps", .message = "Stopped after reaching the step limit.", .steps_run = completed, .steps_total = prepared.len };
+        }
+        var wire_buf: [64]u8 = undefined;
+        const wire = std.fmt.bufPrint(&wire_buf, "call_{d}_{d}", .{ gen, budget.tool_calls }) catch return error.OutOfMemory;
+        const target_title = targetTitleFor(job, arena, step.args_json);
+        const exp = verify.expectation(step.op, step.args_json, target_title);
+        if (exp.mutating and tracker.blocksReplay(step.op, step.args_json)) {
+            return .{ .ok = false, .code = "uncertain_write", .message = "A previous write is unverified; stopped before repeating it.", .steps_run = completed, .steps_total = prepared.len };
+        }
+        const decision = gate.evaluate(step.op, step.args_json, &job.screen_map);
+        switch (decision.action) {
+            .deny => {
+                return .{ .ok = false, .code = "denied", .message = "The skill step was not allowed.", .steps_run = completed, .steps_total = prepared.len };
+            },
+            .ask => {
+                const cmeta = buildConfirmMeta(job, step.op, step.args_json, target_title, wire);
+                const allowed = askPermission(engine, gen, wire, step.op, step.args_json, decision.reason, cmeta) orelse return null;
+                if (!allowed) {
+                    return .{ .ok = false, .code = "declined_by_user", .message = "The skill step was declined.", .steps_run = completed, .steps_total = prepared.len };
+                }
+            },
+            .allow => {},
+        }
+        _ = i;
+        const meta = buildCallMeta(job, step.op, step.args_json, target_title);
+        var action_idx: ?usize = null;
+        if (exp.mutating) action_idx = try tracker.begin(step.op, step.args_json, exp, last_digest.*);
+        const outcome = (try invokeTool(engine, gen, arena, wire, step.op, step.args_json, step.label, meta)) orelse return null;
+        if (!outcome.ok) {
+            if (exp.mutating) {
+                const eff = try verify.evaluate(arena, step.op, step.args_json, false, outcome.output_json, target_title);
+                if (action_idx) |idx| tracker.resolve(idx, eff);
+            }
+            if (std.mem.eql(u8, step.op, "screen_read")) job.screen_map.clear();
+            return .{ .ok = false, .code = "tool_failed", .message = "A skill step failed.", .steps_run = completed, .steps_total = prepared.len };
+        }
+        if (exp.mutating) {
+            const eff = try verify.evaluate(arena, step.op, step.args_json, true, outcome.output_json, target_title);
+            if (action_idx) |idx| tracker.resolve(idx, eff);
+            if (eff.status != .verified) {
+                return .{
+                    .ok = false,
+                    .code = if (eff.status == .contradicted) "contradicted" else "unverified",
+                    .message = "A skill step could not be verified.",
+                    .steps_run = completed,
+                    .steps_total = prepared.len,
+                };
+            }
+            markVerifiedStep(engine);
+            if (std.mem.eql(u8, step.op, "ui_scroll")) noteScrollTarget(engine, step.args_json);
+        }
+        if (std.mem.eql(u8, step.op, "screen_read")) {
+            _ = job.screen_map.updateFromOutput(outcome.output_json);
+            noteObservationId(job, wire);
+            if (verify.semanticDigest(arena, outcome.output_json)) |digest| {
+                last_digest.* = digest;
+                if (loop_detector.observe(digest)) {
+                    return .{ .ok = false, .code = "loop_detected", .message = "Stopped because the screen kept returning to the same state.", .steps_run = completed, .steps_total = prepared.len };
+                }
+                _ = tracker.observe(digest);
+            }
+        } else if (std.mem.eql(u8, step.op, "browser_snapshot")) {
+            if (verify.semanticDigest(arena, outcome.output_json)) |digest| {
+                last_digest.* = digest;
+                if (loop_detector.observe(digest)) {
+                    return .{ .ok = false, .code = "loop_detected", .message = "Stopped because the screen kept returning to the same state.", .steps_run = completed, .steps_total = prepared.len };
+                }
+                _ = tracker.observe(digest);
+            }
+        }
+        completed += 1;
+    }
+    return .{ .ok = true, .code = "ok", .message = "Finished.", .steps_run = completed, .steps_total = prepared.len };
+}
+
+fn runLocalTurn(job: *TurnJob) void {
+    const engine = job.engine;
+    const gen = job.gen;
+    var turn_arena = std.heap.ArenaAllocator.init(engine.alloc);
+    defer turn_arena.deinit();
+    const setup = turn_arena.allocator();
+
+    const initial_alloc = job.conversation.?.arena.allocator();
+    const user_copy = initial_alloc.dupe(u8, job.user_text) catch {
+        failTurn(job, oom_notice.code, oom_notice.message, null);
+        return;
+    };
+    job.conversation.?.messages.append(initial_alloc, .{ .role = .user, .text = user_copy }) catch {
+        failTurn(job, oom_notice.code, oom_notice.message, null);
+        return;
+    };
+
+    var budget: task.Budget = .{};
+    var tracker = verify.Tracker.init(engine.alloc);
+    defer tracker.deinit();
+    var last_digest: ?u64 = null;
+
+    if (job.local_steps) |steps| {
+        for (steps) |step| {
+            if (isCancelled(engine, gen)) return;
+            if (!budget.startToolCall()) {
+                failTurn(job, "max_steps", "Stopped after reaching the step limit.", null);
+                return;
+            }
+            var wire_buf: [64]u8 = undefined;
+            const wire = std.fmt.bufPrint(&wire_buf, "call_{d}_{d}", .{ gen, budget.tool_calls }) catch {
+                failTurn(job, oom_notice.code, oom_notice.message, null);
+                return;
+            };
+            const target_title = targetTitleFor(job, setup, step.args_json);
+            const exp = verify.expectation(step.tool, step.args_json, target_title);
+            if (exp.mutating and tracker.blocksReplay(step.tool, step.args_json)) {
+                failTurn(job, "unverified", "The action could not be verified.", null);
+                return;
+            }
+            const decision = gate.evaluate(step.tool, step.args_json, &job.screen_map);
+            switch (decision.action) {
+                .deny => {
+                    failTurn(job, "cancelled", "That action is not allowed.", null);
+                    return;
+                },
+                .ask => {
+                    const cmeta = buildConfirmMeta(job, step.tool, step.args_json, target_title, wire);
+                    const allowed = askPermission(engine, gen, wire, step.tool, step.args_json, decision.reason, cmeta) orelse return;
+                    if (!allowed) {
+                        failTurn(job, "cancelled", "That action was not allowed.", null);
+                        return;
+                    }
+                },
+                .allow => {},
+            }
+            const meta = buildCallMeta(job, step.tool, step.args_json, target_title);
+            var action_idx: ?usize = null;
+            if (exp.mutating) action_idx = tracker.begin(step.tool, step.args_json, exp, last_digest) catch {
+                failTurn(job, oom_notice.code, oom_notice.message, null);
+                return;
+            };
+            const outcome = (invokeTool(engine, gen, setup, wire, step.tool, step.args_json, catalog.labelFor(step.tool), meta) catch {
+                failTurn(job, oom_notice.code, oom_notice.message, null);
+                return;
+            }) orelse return;
+            if (!outcome.ok) {
+                if (exp.mutating) {
+                    const eff = verify.evaluate(setup, step.tool, step.args_json, false, outcome.output_json, target_title) catch {
+                        failTurn(job, oom_notice.code, oom_notice.message, null);
+                        return;
+                    };
+                    if (action_idx) |idx| tracker.resolve(idx, eff);
+                }
+                failTurn(job, "tool_failed", "The action failed.", null);
+                return;
+            }
+            if (exp.mutating) {
+                const eff = verify.evaluate(setup, step.tool, step.args_json, true, outcome.output_json, target_title) catch {
+                    failTurn(job, oom_notice.code, oom_notice.message, null);
+                    return;
+                };
+                if (action_idx) |idx| tracker.resolve(idx, eff);
+                if (eff.status != .verified) {
+                    failTurn(job, "unverified", "The action could not be verified.", null);
+                    return;
+                }
+                markVerifiedStep(engine);
+                if (std.mem.eql(u8, step.tool, "ui_scroll")) noteScrollTarget(engine, step.args_json);
+            }
+            if (std.mem.eql(u8, step.tool, "screen_read")) {
+                _ = job.screen_map.updateFromOutput(outcome.output_json);
+                noteObservationId(job, wire);
+                if (verify.semanticDigest(setup, outcome.output_json)) |digest| last_digest = digest;
+            }
+        }
+    }
+    const reply = if (job.local_reply.len > 0) job.local_reply else "Done.";
+    finishOk(job, reply);
+}
+
+fn runSkillInvokeTurn(job: *TurnJob) void {
+    const engine = job.engine;
+    const gen = job.gen;
+    var turn_arena = std.heap.ArenaAllocator.init(engine.alloc);
+    defer turn_arena.deinit();
+    const setup = turn_arena.allocator();
+    var budget: task.Budget = .{};
+    var tracker = verify.Tracker.init(engine.alloc);
+    defer tracker.deinit();
+    var loop_detector = verify.LoopDetector.init();
+    var last_digest: ?u64 = null;
+
+    const name = job.skill_name orelse "skill";
+    const params = job.skill_params orelse "{}";
+    const outcome_opt = executeSkill(engine, job, gen, setup, name, params, &budget, &tracker, &loop_detector, &last_digest) catch {
+        failTurn(job, oom_notice.code, oom_notice.message, null);
+        return;
+    };
+    const outcome = outcome_opt orelse return;
+    if (outcome.ok) {
+        const reply = std.fmt.allocPrint(setup, "Finished the skill ({d} step(s)).", .{outcome.steps_run}) catch "Finished the skill.";
+        finishOk(job, reply);
+        return;
+    }
+    if (std.mem.eql(u8, outcome.code, "invalid_parameters")) {
+        failTurn(job, "invalid_parameters", outcome.message, null);
+        return;
+    }
+    const reason: []const u8 = if (std.mem.eql(u8, outcome.code, "denied"))
+        "the step was not allowed"
+    else if (std.mem.eql(u8, outcome.code, "declined_by_user"))
+        "permission was declined"
+    else if (std.mem.eql(u8, outcome.code, "unverified"))
+        "the action could not be verified"
+    else if (std.mem.eql(u8, outcome.code, "contradicted"))
+        "the action did not take effect"
+    else if (std.mem.eql(u8, outcome.code, "tool_failed"))
+        "a step failed"
+    else if (std.mem.eql(u8, outcome.code, "skills_get_failed"))
+        "the skill could not be loaded"
+    else if (std.mem.eql(u8, outcome.code, "bad_skill"))
+        "the skill definition is invalid"
+    else if (std.mem.eql(u8, outcome.code, "max_steps"))
+        "the step limit was reached"
+    else if (std.mem.eql(u8, outcome.code, "loop_detected"))
+        "navigation kept returning to the same screen"
+    else if (std.mem.eql(u8, outcome.code, "uncertain_write"))
+        "a previous write was unverified"
+    else
+        "the run stopped";
+    const reply = std.fmt.allocPrint(setup, "Stopped the skill after {d} of {d} steps: {s}.", .{ outcome.steps_run, outcome.steps_total, reason }) catch "Stopped the skill.";
+    finishFailedWithSay(job, reply);
+}
+
 fn runTurn(job: *TurnJob) void {
     const engine = job.engine;
     const gen = job.gen;
@@ -1228,7 +2191,11 @@ fn runTurn(job: *TurnJob) void {
         return;
     };
 
-    const system_prompt = prompt_mod.systemPrompt(setup, job.cfg_language) catch {
+    const system_prompt = prompt_mod.systemPromptWithState(
+        setup,
+        job.cfg_language,
+        if (job.cfg_trusted_state.len > 0) job.cfg_trusted_state else null,
+    ) catch {
         failTurn(job, oom_notice.code, oom_notice.message, null);
         return;
     };
@@ -1248,6 +2215,32 @@ fn runTurn(job: *TurnJob) void {
     var budget: task.Budget = .{};
     var guard = task.RepeatGuard.init(engine.alloc);
     defer guard.deinit();
+    var tracker = verify.Tracker.init(engine.alloc);
+    defer tracker.deinit();
+    var loop_detector = verify.LoopDetector.init();
+    var last_digest: ?u64 = null;
+
+    // Resuming a paused goal starts from fresh desktop evidence.
+    if (job.require_fresh_read) {
+        if (!budget.startToolCall()) {
+            failTurn(job, "max_steps", "Stopped after reaching the step limit.", null);
+            return;
+        }
+        var rbuf: [64]u8 = undefined;
+        const rwire = std.fmt.bufPrint(&rbuf, "call_{d}_{d}", .{ gen, budget.tool_calls }) catch {
+            failTurn(job, oom_notice.code, oom_notice.message, null);
+            return;
+        };
+        const read_ok = freshScreenRead(engine, job, gen, setup, rwire, &last_digest) catch {
+            failTurn(job, oom_notice.code, oom_notice.message, null);
+            return;
+        };
+        if (!read_ok) {
+            if (isCancelled(engine, gen)) return;
+            failTurn(job, "unverified", "Could not read the screen before resuming.", null);
+            return;
+        }
+    }
 
     // State is thinking while waiting for each model reply; acting while a
     // tool runs.
@@ -1265,9 +2258,18 @@ fn runTurn(job: *TurnJob) void {
         // This point is reached only after every call in the previous batch
         // has a result. On allocation failure the original history is intact.
         const previous = job.conversation.?;
-        if (previous.compact(engine.alloc, arena, fixed_tokens) catch null) |replacement| {
-            job.conversation = replacement;
-            previous.destroy(engine.alloc);
+        if (previous.compactForRevision(engine.alloc, arena, fixed_tokens, job.intent_revision) catch null) |replacement| {
+            engine.mutex.lockUncancelable(engine.io);
+            const accepted = !engine.closed and engine.agenda.acceptSummary(job.intent_revision, 0, engine.agenda.event_seq);
+            const covered_to = engine.agenda.event_seq;
+            engine.mutex.unlock(engine.io);
+            if (accepted) {
+                replacement.summary_covered_to = covered_to;
+                job.conversation = replacement;
+                previous.destroy(engine.alloc);
+            } else {
+                replacement.destroy(engine.alloc);
+            }
         }
         if (isCancelled(engine, gen)) return;
 
@@ -1318,6 +2320,54 @@ fn runTurn(job: *TurnJob) void {
         if (response.tool_calls.len == 0) {
             if (response.text.len == 0) {
                 failTurn(job, "provider_error", "The model returned an empty reply.", null);
+                return;
+            }
+            // A final claim cannot override missing evidence from the last
+            // mutating action. Allow one bounded verification read.
+            if (tracker.lastUnresolved()) |unresolved| {
+                const was_contradicted = unresolved.state == .contradicted;
+                if (tracker.takeReobserve()) {
+                    if (budget.modelCallsLeft() == 0 or budget.toolCallsLeft() == 0) {
+                        const msg = if (was_contradicted) "The last action did not take effect and could not be verified." else "The last action could not be verified.";
+                        failTurn(job, "unverified", msg, null);
+                        return;
+                    }
+                    if (!budget.startToolCall()) {
+                        failTurn(job, "max_steps", "Stopped after reaching the step limit.", null);
+                        return;
+                    }
+                    var vbuf: [64]u8 = undefined;
+                    const vwire = std.fmt.bufPrint(&vbuf, "call_{d}_{d}", .{ gen, budget.tool_calls }) catch {
+                        failTurn(job, oom_notice.code, oom_notice.message, null);
+                        return;
+                    };
+                    const observed = forceVerificationRead(engine, job, gen, setup, vwire, &tracker, &loop_detector, &last_digest) catch {
+                        failTurn(job, oom_notice.code, oom_notice.message, null);
+                        return;
+                    };
+                    if (!observed) {
+                        if (isCancelled(engine, gen)) return;
+                        failTurn(job, "unverified", "The last action could not be verified.", null);
+                        return;
+                    }
+                    const note_text = if (was_contradicted)
+                        "Effect check: the previous action was contradicted by its result. The screen was re-read; correct the action or say it failed. Do not claim success without evidence."
+                    else
+                        "Effect check: the previous action could not be verified. The screen was re-read; confirm the state or say it failed. Do not claim success without evidence.";
+                    const conv_alloc = job.conversation.?.arena.allocator();
+                    const note_copy = conv_alloc.dupe(u8, note_text) catch {
+                        failTurn(job, oom_notice.code, oom_notice.message, null);
+                        return;
+                    };
+                    job.conversation.?.messages.append(conv_alloc, .{ .role = .user, .text = note_copy }) catch {
+                        failTurn(job, oom_notice.code, oom_notice.message, null);
+                        return;
+                    };
+                    engine.sendState(gen, .thinking);
+                    continue;
+                }
+                const msg = if (was_contradicted) "The last action did not take effect and could not be verified." else "The last action could not be verified.";
+                failTurn(job, "unverified", msg, null);
                 return;
             }
             finishOk(job, response.text);
@@ -1374,6 +2424,21 @@ fn runTurn(job: *TurnJob) void {
                 continue;
             }
 
+            // Never replay a write whose dispatch was sent but effect is
+            // unknown (check before the generic repeated-call guard so the
+            // model gets the specific code).
+            if (catalog.find(call.name) != null) {
+                const early_title = targetTitleFor(job, arena, args_json);
+                const early_exp = verify.expectation(call.name, args_json, early_title);
+                if (early_exp.mutating and tracker.blocksReplay(call.name, args_json)) {
+                    if (!appendToolMessage(job, call.id, call.name, false, "Error: uncertain_write: a previous write may have taken effect and is not verified yet. Re-read the screen before trying again.", null)) {
+                        failTurn(job, oom_notice.code, oom_notice.message, null);
+                        return;
+                    }
+                    continue;
+                }
+            }
+
             const repeat_decision = guard.check(call.name, args_json) catch {
                 failTurn(job, oom_notice.code, oom_notice.message, null);
                 return;
@@ -1393,6 +2458,66 @@ fn runTurn(job: *TurnJob) void {
                 .allow => {},
             }
 
+            // Deterministic skill playback requested by the model.
+            if (std.mem.eql(u8, call.name, "skills_run")) {
+                const skill_args = (parseSkillCallArgs(arena, args_json) catch {
+                    failTurn(job, oom_notice.code, oom_notice.message, null);
+                    return;
+                }) orelse {
+                    if (!appendToolMessage(job, call.id, call.name, false, "Error: invalid_parameters: skills_run requires a name and an object of parameters.", null)) {
+                        failTurn(job, oom_notice.code, oom_notice.message, null);
+                        return;
+                    }
+                    continue;
+                };
+                const skill_out = (executeSkill(engine, job, gen, arena, skill_args.name, skill_args.params_json, &budget, &tracker, &loop_detector, &last_digest) catch {
+                    failTurn(job, oom_notice.code, oom_notice.message, null);
+                    return;
+                }) orelse return;
+                if (skill_out.ok) {
+                    const content = std.fmt.allocPrint(arena, "Skill finished: {d} step(s) verified.", .{skill_out.steps_run}) catch "Skill finished.";
+                    if (!appendToolMessage(job, call.id, call.name, true, content, null)) {
+                        failTurn(job, oom_notice.code, oom_notice.message, null);
+                        return;
+                    }
+                } else if (std.mem.eql(u8, skill_out.code, "invalid_parameters")) {
+                    const content = std.fmt.allocPrint(arena, "Error: invalid_parameters: {s}", .{skill_out.message}) catch "Error: invalid_parameters";
+                    if (!appendToolMessage(job, call.id, call.name, false, content, null)) {
+                        failTurn(job, oom_notice.code, oom_notice.message, null);
+                        return;
+                    }
+                } else {
+                    const content = std.fmt.allocPrint(arena, "Error: skill_stopped: {s} after {d} of {d} step(s).", .{ skill_out.code, skill_out.steps_run, skill_out.steps_total }) catch "Error: skill_stopped";
+                    if (!appendToolMessage(job, call.id, call.name, false, content, null)) {
+                        failTurn(job, oom_notice.code, oom_notice.message, null);
+                        return;
+                    }
+                }
+                continue;
+            }
+
+            // An app opened from a partial utterance is not opened a second
+            // time when the final request also asks for it.
+            if (std.mem.eql(u8, call.name, "app_open")) {
+                if (appOpenName(arena, args_json)) |app_name| {
+                    if (takeEarlyOpened(job, app_name)) {
+                        const Dedup = struct { app: []const u8, frontmost: bool, deduplicated: bool };
+                        const out = std.json.Stringify.valueAlloc(arena, Dedup{ .app = app_name, .frontmost = true, .deduplicated = true }, .{}) catch {
+                            failTurn(job, oom_notice.code, oom_notice.message, null);
+                            return;
+                        };
+                        if (!appendToolMessage(job, call.id, call.name, true, out, null)) {
+                            failTurn(job, oom_notice.code, oom_notice.message, null);
+                            return;
+                        }
+                        continue;
+                    }
+                }
+            }
+
+            const target_title = targetTitleFor(job, arena, args_json);
+            const expectation = verify.expectation(call.name, args_json, target_title);
+
             // The provider's call ID is for conversation history only. An
             // app response must match this turn and this particular call.
             var id_buffer: [48]u8 = undefined;
@@ -1408,13 +2533,8 @@ fn runTurn(job: *TurnJob) void {
                     continue;
                 },
                 .ask => {
-                    if (!engine.beginPending(gen, .permission, wire_id)) {
-                        if (isCancelled(engine, gen)) return;
-                        failTurn(job, oom_notice.code, oom_notice.message, null);
-                        return;
-                    }
-                    engine.sendConfirm(gen, wire_id, call.name, args_json, decision.reason);
-                    const allowed = engine.waitPermission(gen) orelse return;
+                    const cmeta = buildConfirmMeta(job, call.name, args_json, target_title, wire_id);
+                    const allowed = askPermission(engine, gen, wire_id, call.name, args_json, decision.reason, cmeta) orelse return;
                     if (!allowed) {
                         if (!appendToolMessage(job, call.id, call.name, false, "Declined: the user did not allow this action (declined_by_user).", null)) {
                             failTurn(job, oom_notice.code, oom_notice.message, null);
@@ -1426,19 +2546,14 @@ fn runTurn(job: *TurnJob) void {
                 .allow => {},
             }
 
-            if (!engine.beginPending(gen, .tool, wire_id)) {
-                if (isCancelled(engine, gen)) return;
-                failTurn(job, oom_notice.code, oom_notice.message, null);
-                return;
-            }
             const label = catalog.labelFor(call.name);
-            engine.sendStep(gen, wire_id, label, "running");
-            const dispatched = engine.sendToolCall(gen, wire_id, call.name, args_json) catch {
+            const meta = buildCallMeta(job, call.name, args_json, target_title);
+            var action_idx: ?usize = null;
+            if (expectation.mutating) action_idx = tracker.begin(call.name, args_json, expectation, last_digest) catch {
                 failTurn(job, oom_notice.code, oom_notice.message, null);
                 return;
             };
-            if (!dispatched) return;
-            const outcome = (engine.waitToolResult(gen, arena) catch {
+            const outcome = (invokeTool(engine, gen, arena, wire_id, call.name, args_json, label, meta) catch {
                 failTurn(job, oom_notice.code, oom_notice.message, null);
                 return;
             }) orelse return;
@@ -1449,9 +2564,31 @@ fn runTurn(job: *TurnJob) void {
             }
 
             if (outcome.ok) {
-                engine.sendStep(gen, wire_id, label, "done");
+                var note_buf: [96]u8 = undefined;
+                var effect_note: []const u8 = "";
+                if (expectation.mutating) {
+                    const eff = verify.evaluate(arena, call.name, args_json, true, outcome.output_json, target_title) catch {
+                        failTurn(job, oom_notice.code, oom_notice.message, null);
+                        return;
+                    };
+                    if (action_idx) |idx| tracker.resolve(idx, eff);
+                    effect_note = verify.formatNote(eff, &note_buf);
+                    if (eff.status == .verified) {
+                        markVerifiedStep(engine);
+                        if (std.mem.eql(u8, call.name, "ui_scroll")) noteScrollTarget(engine, args_json);
+                    }
+                }
                 if (std.mem.eql(u8, call.name, "screen_read")) {
                     _ = job.screen_map.updateFromOutput(outcome.output_json);
+                    noteObservationId(job, wire_id);
+                    if (verify.semanticDigest(arena, outcome.output_json)) |digest| {
+                        last_digest = digest;
+                        if (loop_detector.observe(digest)) {
+                            failTurn(job, "loop_detected", "Stopped because the screen kept returning to the same state.", null);
+                            return;
+                        }
+                        _ = tracker.observe(digest);
+                    }
                     const formatted = formatScreenRead(arena, outcome.output_json) catch {
                         failTurn(job, oom_notice.code, oom_notice.message, null);
                         return;
@@ -1473,13 +2610,33 @@ fn runTurn(job: *TurnJob) void {
                         return;
                     }
                 } else {
-                    if (!appendToolMessage(job, call.id, call.name, true, outcome.output_json, null)) {
+                    if (std.mem.eql(u8, call.name, "browser_snapshot")) {
+                        if (verify.semanticDigest(arena, outcome.output_json)) |digest| {
+                            last_digest = digest;
+                            if (loop_detector.observe(digest)) {
+                                failTurn(job, "loop_detected", "Stopped because the screen kept returning to the same state.", null);
+                                return;
+                            }
+                            _ = tracker.observe(digest);
+                        }
+                    }
+                    const content = if (effect_note.len > 0)
+                        (std.fmt.allocPrint(arena, "{s}\n{s}", .{ outcome.output_json, effect_note }) catch outcome.output_json)
+                    else
+                        outcome.output_json;
+                    if (!appendToolMessage(job, call.id, call.name, true, content, null)) {
                         failTurn(job, oom_notice.code, oom_notice.message, null);
                         return;
                     }
                 }
             } else {
-                engine.sendStep(gen, wire_id, label, "failed");
+                if (expectation.mutating) {
+                    const eff = verify.evaluate(arena, call.name, args_json, false, outcome.output_json, target_title) catch {
+                        failTurn(job, oom_notice.code, oom_notice.message, null);
+                        return;
+                    };
+                    if (action_idx) |idx| tracker.resolve(idx, eff);
+                }
                 const err_code = outcome.@"error" orelse "tool_failed";
                 const content = std.fmt.allocPrint(arena, "Error: {s}", .{err_code}) catch "Error: tool_failed";
                 if (!appendToolMessage(job, call.id, call.name, false, content, null)) {
@@ -2502,4 +3659,1193 @@ test "cli provider spawn failure reports provider_error notice" {
         }
     }
     try testing.expect(saw_notice and saw_failed);
+}
+
+// --- feature tests: contract, verification, intent, local, skills, notes ----
+
+const PumpHooks = struct {
+    ctx: ?*anyopaque = null,
+    /// Return true and write a full tool.result JSON message into msg_buf.
+    tool: ?*const fn (ctx: ?*anyopaque, id: []const u8, name: []const u8, args: []const u8, msg_buf: []u8) bool = null,
+    /// Return whether to allow the confirmation.
+    confirm: ?*const fn (ctx: ?*anyopaque, id: []const u8, name: []const u8, args: []const u8) bool = null,
+};
+
+const PumpResult = struct {
+    tool_calls: usize = 0,
+    app_open_calls: usize = 0,
+    screen_read_calls: usize = 0,
+    cursor_point_calls: usize = 0,
+    ui_press_calls: usize = 0,
+    confirms: usize = 0,
+    says: usize = 0,
+    notices: usize = 0,
+    done: bool = false,
+    saw_unverified: bool = false,
+    saw_loop: bool = false,
+    tool_names: [2048]u8 = undefined,
+    tool_names_len: usize = 0,
+    say_text: [512]u8 = undefined,
+    say_len: usize = 0,
+    notice_code: [64]u8 = undefined,
+    notice_code_len: usize = 0,
+    notice_message: [512]u8 = undefined,
+    notice_message_len: usize = 0,
+    turn_status: [32]u8 = undefined,
+    turn_status_len: usize = 0,
+    confirm_ids: [512]u8 = undefined,
+    confirm_ids_len: usize = 0,
+    tool_ids: [512]u8 = undefined,
+    tool_ids_len: usize = 0,
+
+    fn append(buf: []u8, len: *usize, text: []const u8, sep: []const u8) void {
+        if (len.* >= buf.len) return;
+        if (len.* > 0) {
+            const sn = @min(sep.len, buf.len - len.*);
+            @memcpy(buf[len.* .. len.* + sn], sep[0..sn]);
+            len.* += sn;
+        }
+        const n = @min(text.len, buf.len - len.*);
+        @memcpy(buf[len.* .. len.* + n], text[0..n]);
+        len.* += n;
+    }
+};
+
+fn defaultToolOutput(name: []const u8) []const u8 {
+    if (std.mem.eql(u8, name, "screen_read")) return "{\"app\":\"Demo\",\"title\":\"Main\",\"elements\":[],\"text\":\"\"}";
+    if (std.mem.eql(u8, name, "skills_get")) return "{\"name\":\"skill\",\"steps\":[]}";
+    if (std.mem.eql(u8, name, "app_open") or std.mem.eql(u8, name, "window_focus")) return "{\"frontmost\":true}";
+    if (std.mem.eql(u8, name, "window_arrange")) return "{\"x\":0,\"y\":0,\"w\":100,\"h\":100}";
+    if (std.mem.eql(u8, name, "open_url")) return "{\"opened\":true}";
+    if (std.mem.eql(u8, name, "cursor_point")) return "{\"pointed\":true}";
+    if (std.mem.eql(u8, name, "ui_focus")) return "{\"focused\":true}";
+    if (std.mem.eql(u8, name, "ui_move")) return "{\"moved\":true}";
+    if (std.mem.eql(u8, name, "clipboard_set")) return "{\"set\":true}";
+    if (std.mem.eql(u8, name, "shell_run")) return "{\"exit_code\":0,\"output\":\"ok\",\"timed_out\":false}";
+    if (std.mem.eql(u8, name, "mcp_call")) return "{\"ok\":true,\"text\":\"ok\"}";
+    if (std.mem.startsWith(u8, name, "browser_")) return "{\"ok\":true,\"selected\":true}";
+    if (std.mem.eql(u8, name, "notes_get")) return "{\"text\":\"note\"}";
+    return "{\"changed\":true}";
+}
+
+fn enqueueDefaultToolResult(engine: *Engine, arena: Allocator, id: []const u8, name: []const u8) void {
+    const msg = std.fmt.allocPrint(
+        arena,
+        "{{\"type\":\"tool.result\",\"id\":\"{s}\",\"ok\":true,\"output\":{s}}}",
+        .{ id, defaultToolOutput(name) },
+    ) catch return;
+    _ = engine.enqueueInbox(msg);
+}
+
+fn pumpEvents(engine: *Engine, hooks: PumpHooks) PumpResult {
+    var res: PumpResult = .{};
+    for (0..400) |_| {
+        const ev = engine.waitEvent(2000) orelse break;
+        defer event_alloc.free(ev);
+        var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        const value = std.json.parseFromSliceLeaky(std.json.Value, a, ev, .{}) catch continue;
+        const root = switch (value) {
+            .object => |o| o,
+            else => continue,
+        };
+        const typ = switch (root.get("type") orelse continue) {
+            .string => |s| s,
+            else => continue,
+        };
+        if (std.mem.eql(u8, typ, "tool.call")) {
+            const id = switch (root.get("id") orelse continue) {
+                .string => |s| s,
+                else => continue,
+            };
+            const name = switch (root.get("name") orelse continue) {
+                .string => |s| s,
+                else => continue,
+            };
+            const args = root.get("arguments") orelse continue;
+            const args_json = std.json.Stringify.valueAlloc(a, args, .{}) catch "{}";
+            res.tool_calls += 1;
+            PumpResult.append(&res.tool_names, &res.tool_names_len, name, ",");
+            PumpResult.append(&res.tool_ids, &res.tool_ids_len, id, ",");
+            if (std.mem.eql(u8, name, "app_open")) res.app_open_calls += 1;
+            if (std.mem.eql(u8, name, "screen_read")) res.screen_read_calls += 1;
+            if (std.mem.eql(u8, name, "cursor_point")) res.cursor_point_calls += 1;
+            if (std.mem.eql(u8, name, "ui_press")) res.ui_press_calls += 1;
+            var handled = false;
+            if (hooks.tool) |cb| {
+                var msg_buf: [8192]u8 = undefined;
+                if (cb(hooks.ctx, id, name, args_json, &msg_buf)) {
+                    _ = engine.enqueueInbox(msg_buf[0..(std.mem.indexOfScalar(u8, msg_buf[0..], 0) orelse msg_buf.len)]);
+                    handled = true;
+                }
+            }
+            if (!handled) enqueueDefaultToolResult(engine, a, id, name);
+        } else if (std.mem.eql(u8, typ, "confirm")) {
+            const id = switch (root.get("id") orelse continue) {
+                .string => |s| s,
+                else => continue,
+            };
+            const name = switch (root.get("name") orelse continue) {
+                .string => |s| s,
+                else => continue,
+            };
+            const args = root.get("arguments") orelse continue;
+            const args_json = std.json.Stringify.valueAlloc(a, args, .{}) catch "{}";
+            res.confirms += 1;
+            PumpResult.append(&res.confirm_ids, &res.confirm_ids_len, id, ",");
+            const allow = if (hooks.confirm) |cb| cb(hooks.ctx, id, name, args_json) else true;
+            const msg = std.fmt.allocPrint(a, "{{\"type\":\"permission.decision\",\"id\":\"{s}\",\"allow\":{s}}}", .{ id, if (allow) "true" else "false" }) catch continue;
+            _ = engine.enqueueInbox(msg);
+        } else if (std.mem.eql(u8, typ, "say")) {
+            const text = switch (root.get("text") orelse continue) {
+                .string => |s| s,
+                else => continue,
+            };
+            res.says += 1;
+            const n = @min(text.len, res.say_text.len);
+            @memcpy(res.say_text[0..n], text[0..n]);
+            res.say_len = n;
+        } else if (std.mem.eql(u8, typ, "notice")) {
+            res.notices += 1;
+            if (root.get("code")) |code_val| {
+                if (code_val == .string) {
+                    const code = code_val.string;
+                    const n = @min(code.len, res.notice_code.len);
+                    @memcpy(res.notice_code[0..n], code[0..n]);
+                    res.notice_code_len = n;
+                    if (std.mem.eql(u8, code, "unverified")) res.saw_unverified = true;
+                    if (std.mem.eql(u8, code, "loop_detected")) res.saw_loop = true;
+                }
+            }
+            if (root.get("message")) |msg_val| {
+                if (msg_val == .string) {
+                    const m = @min(msg_val.string.len, res.notice_message.len);
+                    @memcpy(res.notice_message[0..m], msg_val.string[0..m]);
+                    res.notice_message_len = m;
+                }
+            }
+        } else if (std.mem.eql(u8, typ, "turn.done")) {
+            if (root.get("status")) |st| {
+                if (st == .string) {
+                    const n = @min(st.string.len, res.turn_status.len);
+                    @memcpy(res.turn_status[0..n], st.string[0..n]);
+                    res.turn_status_len = n;
+                }
+            }
+            res.done = true;
+            break;
+        }
+    }
+    return res;
+}
+
+fn pumpToolNames(res: *const PumpResult) []const u8 {
+    return res.tool_names[0..res.tool_names_len];
+}
+
+fn pumpToolIds(res: *const PumpResult) []const u8 {
+    return res.tool_ids[0..res.tool_ids_len];
+}
+
+fn pumpTurnStatus(res: *const PumpResult) []const u8 {
+    return res.turn_status[0..res.turn_status_len];
+}
+
+fn pumpNoticeCode(res: *const PumpResult) []const u8 {
+    return res.notice_code[0..res.notice_code_len];
+}
+
+fn pumpSay(res: *const PumpResult) []const u8 {
+    return res.say_text[0..res.say_len];
+}
+
+fn countOccurrences(haystack: []const u8, needle: []const u8) usize {
+    var count: usize = 0;
+    var pos: usize = 0;
+    while (std.mem.indexOfPos(u8, haystack, pos, needle)) |idx| {
+        count += 1;
+        pos = idx + needle.len;
+    }
+    return count;
+}
+
+const VerifyHookCtx = struct {
+    engine: *Engine,
+    screen_first: []const u8,
+    screen_after: []const u8,
+    mutate_output: []const u8,
+    reads: usize = 0,
+};
+
+fn verifyHook(ctx: ?*anyopaque, id: []const u8, name: []const u8, args: []const u8, msg_buf: []u8) bool {
+    _ = args;
+    const c: *VerifyHookCtx = @ptrCast(@alignCast(ctx.?));
+    var out: []const u8 = undefined;
+    if (std.mem.eql(u8, name, "screen_read")) {
+        out = if (c.reads == 0) c.screen_first else c.screen_after;
+        c.reads += 1;
+    } else {
+        out = c.mutate_output;
+    }
+    const msg = std.fmt.allocPrint(std.heap.page_allocator, "{{\"type\":\"tool.result\",\"id\":\"{s}\",\"ok\":true,\"output\":{s}}}", .{ id, out }) catch return false;
+    defer std.heap.page_allocator.free(msg);
+    if (msg.len + 1 > msg_buf.len) return false;
+    @memcpy(msg_buf[0..msg.len], msg);
+    msg_buf[msg.len] = 0;
+    return true;
+}
+
+test "verification: unchanged field fails and final claim cannot override evidence" {
+    const testing = std.testing;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const screen = try @import("fixtures.zig").editorScreen(a, .{ .draft_a = "old", .draft_b = "other" });
+    var script = @import("fixtures.zig").Script{};
+    const replies = [_]@import("fixtures.zig").ScriptReply{
+        .{ .calls = &.{.{ .id = "c1", .name = "screen_read", .args = "{}" }} },
+        .{ .calls = &.{.{ .id = "c2", .name = "ui_set_value", .args = "{\"target\":\"#1\",\"value\":\"new\"}" }} },
+        .{ .text = "Done." },
+        .{ .text = "Done." },
+    };
+    script.reset(&replies);
+    @import("fixtures.zig").install(&script);
+    defer @import("fixtures.zig").uninstall();
+
+    const engine = try Engine.create(testing.allocator);
+    defer engine.destroy();
+    try testing.expect(engine.enqueueInbox("{\"type\":\"configure\",\"provider\":\"mock\"}"));
+    try testing.expect(engine.enqueueInbox("{\"type\":\"session.start\"}"));
+    try testing.expect(engine.enqueueInbox("{\"type\":\"user.final\",\"text\":\"update the field\"}"));
+    var vctx = VerifyHookCtx{ .engine = engine, .screen_first = screen, .screen_after = screen, .mutate_output = "{\"changed\":false}" };
+    const res = pumpEvents(engine, .{ .ctx = @ptrCast(&vctx), .tool = verifyHook });
+
+    try testing.expect(res.done);
+    try testing.expectEqualStrings("failed", pumpTurnStatus(&res));
+    try testing.expect(res.saw_unverified);
+    try testing.expectEqual(@as(usize, 0), res.says); // no successful say
+    // Initial read + forced verification read; the write was dispatched once.
+    try testing.expectEqual(@as(usize, 2), res.screen_read_calls);
+    try testing.expectEqual(@as(usize, 1), countOccurrences(pumpToolNames(&res), "ui_set_value"));
+    try testing.expectEqual(@as(usize, 4), script.calls);
+}
+
+test "verification: slow change recognized once and turn succeeds" {
+    const testing = std.testing;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const screen_before = try @import("fixtures.zig").editorScreen(a, .{ .draft_a = "old", .draft_b = "other" });
+    const screen_after = try @import("fixtures.zig").editorScreen(a, .{ .draft_a = "new", .draft_b = "other", .id_base = 20 });
+    var script = @import("fixtures.zig").Script{};
+    const replies = [_]@import("fixtures.zig").ScriptReply{
+        .{ .calls = &.{.{ .id = "c1", .name = "screen_read", .args = "{}" }} },
+        .{ .calls = &.{.{ .id = "c2", .name = "ui_set_value", .args = "{\"target\":\"#1\",\"value\":\"new\"}" }} },
+        .{ .text = "Done." },
+        .{ .text = "Done." },
+    };
+    script.reset(&replies);
+    @import("fixtures.zig").install(&script);
+    defer @import("fixtures.zig").uninstall();
+
+    const engine = try Engine.create(testing.allocator);
+    defer engine.destroy();
+    try testing.expect(engine.enqueueInbox("{\"type\":\"configure\",\"provider\":\"mock\"}"));
+    try testing.expect(engine.enqueueInbox("{\"type\":\"session.start\"}"));
+    try testing.expect(engine.enqueueInbox("{\"type\":\"user.final\",\"text\":\"update the field\"}"));
+    var vctx = VerifyHookCtx{ .engine = engine, .screen_first = screen_before, .screen_after = screen_after, .mutate_output = "{\"effect\":{\"dispatch\":\"sent\",\"status\":\"unknown\"}}" };
+    const res = pumpEvents(engine, .{ .ctx = @ptrCast(&vctx), .tool = verifyHook });
+
+    try testing.expect(res.done);
+    try testing.expectEqualStrings("ok", pumpTurnStatus(&res));
+    try testing.expect(res.says > 0);
+    try testing.expectEqualStrings("Done.", pumpSay(&res));
+    // One initial read plus exactly one bounded verification read.
+    try testing.expectEqual(@as(usize, 2), res.screen_read_calls);
+    try testing.expectEqual(@as(usize, 1), countOccurrences(pumpToolNames(&res), "ui_set_value"));
+}
+
+const LoopHookCtx = struct { engine: *Engine, screens: [2][]const u8, reads: usize = 0 };
+
+fn loopHook(ctx: ?*anyopaque, id: []const u8, name: []const u8, args: []const u8, msg_buf: []u8) bool {
+    _ = args;
+    const c: *LoopHookCtx = @ptrCast(@alignCast(ctx.?));
+    if (!std.mem.eql(u8, name, "screen_read")) return false;
+    const out = c.screens[c.reads % 2];
+    c.reads += 1;
+    const msg = std.fmt.allocPrint(std.heap.page_allocator, "{{\"type\":\"tool.result\",\"id\":\"{s}\",\"ok\":true,\"output\":{s}}}", .{ id, out }) catch return false;
+    defer std.heap.page_allocator.free(msg);
+    if (msg.len + 1 > msg_buf.len) return false;
+    @memcpy(msg_buf[0..msg.len], msg);
+    msg_buf[msg.len] = 0;
+    return true;
+}
+
+test "verification: two-screen navigation loop with changing ids is stopped" {
+    const testing = std.testing;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const screen_a = try @import("fixtures.zig").editorScreen(a, .{ .window_title = "Draft A", .draft_a = "a", .id_base = 1 });
+    const screen_b = try @import("fixtures.zig").editorScreen(a, .{ .window_title = "Draft B", .draft_b = "b", .id_base = 50 });
+    var script = @import("fixtures.zig").Script{};
+    const read_call = @import("fixtures.zig").ScriptReply{ .calls = &.{.{ .id = "loop", .name = "screen_read", .args = "{}" }} };
+    const nav_call = @import("fixtures.zig").ScriptReply{ .calls = &.{.{ .id = "nav", .name = "ui_keys", .args = "{\"keys\":\"down\"}" }} };
+    const replies = [_]@import("fixtures.zig").ScriptReply{ read_call, nav_call, read_call, nav_call, read_call, nav_call, read_call, nav_call };
+    script.reset(&replies);
+    @import("fixtures.zig").install(&script);
+    defer @import("fixtures.zig").uninstall();
+
+    const engine = try Engine.create(testing.allocator);
+    defer engine.destroy();
+    try testing.expect(engine.enqueueInbox("{\"type\":\"configure\",\"provider\":\"mock\"}"));
+    try testing.expect(engine.enqueueInbox("{\"type\":\"session.start\"}"));
+    try testing.expect(engine.enqueueInbox("{\"type\":\"user.final\",\"text\":\"navigate between the drafts\"}"));
+    var lctx = LoopHookCtx{ .engine = engine, .screens = .{ screen_a, screen_b } };
+    const res = pumpEvents(engine, .{ .ctx = @ptrCast(&lctx), .tool = loopHook });
+
+    try testing.expect(res.done);
+    try testing.expect(res.saw_loop);
+    try testing.expectEqualStrings("failed", pumpTurnStatus(&res));
+    try testing.expectEqual(@as(usize, 4), res.screen_read_calls);
+}
+
+fn unknownHook(ctx: ?*anyopaque, id: []const u8, name: []const u8, args: []const u8, msg_buf: []u8) bool {
+    _ = args;
+    const c: *VerifyHookCtx = @ptrCast(@alignCast(ctx.?));
+    if (!std.mem.eql(u8, name, "screen_read")) return false;
+    const out = if (c.reads == 0) c.screen_first else c.screen_after;
+    c.reads += 1;
+    const msg = std.fmt.allocPrint(std.heap.page_allocator, "{{\"type\":\"tool.result\",\"id\":\"{s}\",\"ok\":true,\"output\":{s}}}", .{ id, out }) catch return false;
+    defer std.heap.page_allocator.free(msg);
+    if (msg.len + 1 > msg_buf.len) return false;
+    @memcpy(msg_buf[0..msg.len], msg);
+    msg_buf[msg.len] = 0;
+    return true;
+}
+
+fn uncertainHook(ctx: ?*anyopaque, id: []const u8, name: []const u8, args: []const u8, msg_buf: []u8) bool {
+    _ = args;
+    const c: *VerifyHookCtx = @ptrCast(@alignCast(ctx.?));
+    var out: []const u8 = undefined;
+    if (std.mem.eql(u8, name, "screen_read")) {
+        out = c.screen_first;
+    } else {
+        out = "{\"effect\":{\"dispatch\":\"sent\",\"status\":\"unknown\"}}";
+    }
+    const msg = std.fmt.allocPrint(std.heap.page_allocator, "{{\"type\":\"tool.result\",\"id\":\"{s}\",\"ok\":true,\"output\":{s}}}", .{ id, out }) catch return false;
+    defer std.heap.page_allocator.free(msg);
+    if (msg.len + 1 > msg_buf.len) return false;
+    @memcpy(msg_buf[0..msg.len], msg);
+    msg_buf[msg.len] = 0;
+    return true;
+}
+
+test "verification: uncertain write is never replayed" {
+    const testing = std.testing;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const screen = try @import("fixtures.zig").editorScreen(a, .{ .draft_a = "old" });
+    var script = @import("fixtures.zig").Script{};
+    const write_reply = @import("fixtures.zig").ScriptReply{ .calls = &.{.{ .id = "w", .name = "ui_set_value", .args = "{\"target\":\"#1\",\"value\":\"new\"}" }} };
+    const replies = [_]@import("fixtures.zig").ScriptReply{
+        .{ .calls = &.{.{ .id = "c1", .name = "screen_read", .args = "{}" }} },
+        write_reply,
+        write_reply,
+        .{ .text = "Done." },
+        .{ .text = "Done." },
+    };
+    script.reset(&replies);
+    @import("fixtures.zig").install(&script);
+    defer @import("fixtures.zig").uninstall();
+
+    const engine = try Engine.create(testing.allocator);
+    defer engine.destroy();
+    try testing.expect(engine.enqueueInbox("{\"type\":\"configure\",\"provider\":\"mock\"}"));
+    try testing.expect(engine.enqueueInbox("{\"type\":\"session.start\"}"));
+    try testing.expect(engine.enqueueInbox("{\"type\":\"user.final\",\"text\":\"write the value\"}"));
+    var vctx = VerifyHookCtx{ .engine = engine, .screen_first = screen, .screen_after = screen, .mutate_output = "{}" };
+    const res = pumpEvents(engine, .{ .ctx = @ptrCast(&vctx), .tool = uncertainHook });
+
+    try testing.expect(res.done);
+    // The second identical write was blocked before dispatch.
+    try testing.expectEqual(@as(usize, 1), countOccurrences(pumpToolNames(&res), "ui_set_value"));
+    try testing.expect(std.mem.indexOf(u8, script.lastTool(), "uncertain_write") != null);
+    // Final claim still cannot override the unknown effect.
+    try testing.expect(res.saw_unverified);
+    try testing.expectEqualStrings("failed", pumpTurnStatus(&res));
+}
+
+test "contract: stale tool.result from an earlier turn cannot advance the current turn" {
+    const testing = std.testing;
+    var script = @import("fixtures.zig").Script{};
+    const replies = [_]@import("fixtures.zig").ScriptReply{
+        .{ .calls = &.{.{ .id = "c1", .name = "ui_set_value", .args = "{\"target\":\"#1\",\"value\":\"x\"}" }} },
+        .{ .text = "Done." },
+    };
+    script.reset(&replies);
+    @import("fixtures.zig").install(&script);
+    defer @import("fixtures.zig").uninstall();
+
+    const engine = try Engine.create(testing.allocator);
+    defer engine.destroy();
+    try testing.expect(engine.enqueueInbox("{\"type\":\"configure\",\"provider\":\"mock\"}"));
+    try testing.expect(engine.enqueueInbox("{\"type\":\"session.start\"}"));
+    try testing.expect(engine.enqueueInbox("{\"type\":\"user.final\",\"text\":\"write x\"}"));
+
+    var wire_id: []u8 = &.{};
+    defer if (wire_id.len > 0) testing.allocator.free(wire_id);
+    var found = false;
+    for (0..20) |_| {
+        const ev = engine.waitEvent(2000) orelse break;
+        defer event_alloc.free(ev);
+        const parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, ev, .{});
+        defer parsed.deinit();
+        const root = parsed.value.object;
+        if (!std.mem.eql(u8, root.get("type").?.string, "tool.call")) continue;
+        try testing.expect(root.get("turn") != null);
+        try testing.expect(root.get("effect_class") != null);
+        try testing.expectEqualStrings("reversible_change", root.get("effect_class").?.string);
+        wire_id = try testing.allocator.dupe(u8, root.get("id").?.string);
+        found = true;
+        break;
+    }
+    try testing.expect(found);
+
+    // Stale turn number is ignored: no say or tool result accepted.
+    const stale = try std.fmt.allocPrint(testing.allocator, "{{\"type\":\"tool.result\",\"id\":\"{s}\",\"ok\":true,\"output\":{{\"changed\":true}},\"turn\":999}}", .{wire_id});
+    defer testing.allocator.free(stale);
+    try testing.expect(engine.enqueueInbox(stale));
+    const maybe = engine.waitEvent(200);
+    try testing.expect(maybe == null);
+    try testing.expectEqual(@as(usize, 1), script.calls);
+
+    // Matching result advances the turn.
+    const fresh = try std.fmt.allocPrint(testing.allocator, "{{\"type\":\"tool.result\",\"id\":\"{s}\",\"ok\":true,\"output\":{{\"changed\":true}}}}", .{wire_id});
+    defer testing.allocator.free(fresh);
+    try testing.expect(engine.enqueueInbox(fresh));
+    var advanced = false;
+    for (0..20) |_| {
+        const ev = engine.waitEvent(2000) orelse break;
+        defer event_alloc.free(ev);
+        if (std.mem.indexOf(u8, ev, "\"type\":\"say\"") != null or std.mem.indexOf(u8, ev, "\"type\":\"turn.done\"") != null) {
+            advanced = true;
+            break;
+        }
+    }
+    try testing.expect(advanced);
+}
+
+test "contract: unknown tool action is refused without a tool.call" {
+    const testing = std.testing;
+    var script = @import("fixtures.zig").Script{};
+    const replies = [_]@import("fixtures.zig").ScriptReply{
+        .{ .calls = &.{.{ .id = "u1", .name = "consequential_unknown", .args = "{}" }} },
+        .{ .text = "Okay." },
+    };
+    script.reset(&replies);
+    @import("fixtures.zig").install(&script);
+    defer @import("fixtures.zig").uninstall();
+
+    const engine = try Engine.create(testing.allocator);
+    defer engine.destroy();
+    try testing.expect(engine.enqueueInbox("{\"type\":\"configure\",\"provider\":\"mock\"}"));
+    try testing.expect(engine.enqueueInbox("{\"type\":\"session.start\"}"));
+    try testing.expect(engine.enqueueInbox("{\"type\":\"user.final\",\"text\":\"do the unknown thing\"}"));
+    const res = pumpEvents(engine, .{});
+    try testing.expect(res.done);
+    try testing.expectEqual(@as(usize, 0), res.tool_calls);
+    try testing.expect(std.mem.indexOf(u8, script.lastTool(), "unknown_tool") != null);
+}
+
+const CorrectionHookCtx = struct {
+    engine: *Engine,
+    correction_sent: bool = false,
+};
+
+fn correctionHook(ctx: ?*anyopaque, id: []const u8, name: []const u8, args: []const u8, msg_buf: []u8) bool {
+    _ = args;
+    const c: *CorrectionHookCtx = @ptrCast(@alignCast(ctx.?));
+    if (std.mem.eql(u8, name, "ui_type") and !c.correction_sent) {
+        c.correction_sent = true;
+        _ = c.engine.enqueueInbox("{\"type\":\"user.final\",\"text\":\"actually the other window\"}");
+        return false;
+    }
+    const msg = std.fmt.allocPrint(std.heap.page_allocator, "{{\"type\":\"tool.result\",\"id\":\"{s}\",\"ok\":true,\"output\":{{\"changed\":true}}}}", .{id}) catch return false;
+    defer std.heap.page_allocator.free(msg);
+    if (msg.len + 1 > msg_buf.len) return false;
+    @memcpy(msg_buf[0..msg.len], msg);
+    msg_buf[msg.len] = 0;
+    return true;
+}
+
+test "intent: correction supersedes pending actions and keeps verified progress" {
+    const testing = std.testing;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const screen = try @import("fixtures.zig").editorScreen(a, .{ .draft_a = "one", .draft_b = "two" });
+    var script = @import("fixtures.zig").Script{};
+    const replies = [_]@import("fixtures.zig").ScriptReply{
+        .{ .calls = &.{.{ .id = "c1", .name = "screen_read", .args = "{}" }} },
+        .{ .calls = &.{.{ .id = "c2", .name = "ui_set_value", .args = "{\"target\":\"#1\",\"value\":\"hello\"}" }} },
+        .{ .calls = &.{
+            .{ .id = "c3a", .name = "ui_type", .args = "{\"text\":\"A\",\"target\":\"#1\"}" },
+            .{ .id = "c3b", .name = "ui_type", .args = "{\"text\":\"B\",\"target\":\"#2\"}" },
+        } },
+        .{ .text = "Switched." },
+    };
+    script.reset(&replies);
+    @import("fixtures.zig").install(&script);
+    defer @import("fixtures.zig").uninstall();
+
+    const engine = try Engine.create(testing.allocator);
+    defer engine.destroy();
+    try testing.expect(engine.enqueueInbox("{\"type\":\"configure\",\"provider\":\"mock\"}"));
+    try testing.expect(engine.enqueueInbox("{\"type\":\"session.start\"}"));
+    try testing.expect(engine.enqueueInbox("{\"type\":\"user.final\",\"text\":\"write hello in the draft\"}"));
+    var cctx = CorrectionHookCtx{ .engine = engine };
+    // Screen read + verified write happen before the batch; the first ui_type
+    // triggers the correction, so the second pending tool call never runs.
+    var screen_reads: usize = 0;
+    var ui_type_seen: usize = 0;
+    for (0..120) |_| {
+        const ev = engine.waitEvent(2000) orelse break;
+        defer event_alloc.free(ev);
+        var ev_arena = std.heap.ArenaAllocator.init(testing.allocator);
+        defer ev_arena.deinit();
+        const parsed = try std.json.parseFromSliceLeaky(std.json.Value, ev_arena.allocator(), ev, .{});
+        const root = parsed.object;
+        const typ = root.get("type").?.string;
+        if (std.mem.eql(u8, typ, "tool.call")) {
+            const id = root.get("id").?.string;
+            const name = root.get("name").?.string;
+            const args_val = root.get("arguments").?;
+            const args_json = try std.json.Stringify.valueAlloc(ev_arena.allocator(), args_val, .{});
+            if (std.mem.eql(u8, name, "screen_read")) {
+                screen_reads += 1;
+                const msg = try std.fmt.allocPrint(ev_arena.allocator(), "{{\"type\":\"tool.result\",\"id\":\"{s}\",\"ok\":true,\"output\":{s}}}", .{ id, screen });
+                _ = engine.enqueueInbox(msg);
+            } else if (std.mem.eql(u8, name, "ui_set_value")) {
+                const msg = try std.fmt.allocPrint(ev_arena.allocator(), "{{\"type\":\"tool.result\",\"id\":\"{s}\",\"ok\":true,\"output\":{{\"changed\":true}}}}", .{id});
+                _ = engine.enqueueInbox(msg);
+            } else if (std.mem.eql(u8, name, "ui_type")) {
+                ui_type_seen += 1;
+                var buf: [1024]u8 = undefined;
+                if (correctionHook(@ptrCast(&cctx), id, name, args_json, &buf)) {
+                    _ = engine.enqueueInbox(buf[0..std.mem.indexOfScalar(u8, &buf, 0).?]);
+                }
+            }
+        } else if (std.mem.eql(u8, typ, "turn.done")) {
+            if (std.mem.indexOf(u8, ev, "\"cancelled\"") != null) {
+                // The old turn was cancelled; the correction turn starts next.
+                break;
+            }
+        }
+    }
+    try testing.expect(cctx.correction_sent);
+    const res = pumpEvents(engine, .{});
+    try testing.expect(res.done);
+    try testing.expectEqualStrings("ok", pumpTurnStatus(&res));
+    // Only one of the two batched edits ran; the pending one was cancelled.
+    try testing.expectEqual(@as(usize, 1), ui_type_seen);
+    try testing.expect(std.mem.indexOf(u8, script.lastUser(), "actually the other window") != null);
+    // No undo tool calls were emitted.
+    try testing.expect(countOccurrences(pumpToolNames(&res), "revert") == 0);
+}
+
+test "intent: scratch that does not undo a completed edit" {
+    const testing = std.testing;
+    var script = @import("fixtures.zig").Script{};
+    const replies = [_]@import("fixtures.zig").ScriptReply{
+        .{ .calls = &.{.{ .id = "c1", .name = "ui_set_value", .args = "{\"target\":\"#1\",\"value\":\"x\"}" }} },
+        .{ .text = "Done." },
+    };
+    script.reset(&replies);
+    @import("fixtures.zig").install(&script);
+    defer @import("fixtures.zig").uninstall();
+
+    const engine = try Engine.create(testing.allocator);
+    defer engine.destroy();
+    try testing.expect(engine.enqueueInbox("{\"type\":\"configure\",\"provider\":\"mock\"}"));
+    try testing.expect(engine.enqueueInbox("{\"type\":\"session.start\"}"));
+    try testing.expect(engine.enqueueInbox("{\"type\":\"user.final\",\"text\":\"edit the field\"}"));
+    const first = pumpEvents(engine, .{});
+    try testing.expectEqual(@as(usize, 1), countOccurrences(pumpToolNames(&first), "ui_set_value"));
+    const calls_after_edit = script.calls;
+    try testing.expect(engine.enqueueInbox("{\"type\":\"user.final\",\"text\":\"scratch that\"}"));
+    const second = pumpEvents(engine, .{});
+    try testing.expect(second.done);
+    try testing.expectEqual(@as(usize, 0), second.tool_calls);
+    try testing.expectEqual(calls_after_edit, script.calls);
+    try testing.expect(std.mem.indexOf(u8, pumpToolNames(&first), "ui_set_value") != null);
+}
+
+test "intent: an interrupted write is not repeated on resume" {
+    const testing = std.testing;
+    var script = @import("fixtures.zig").Script{};
+    const hook = struct {
+        fn f(ctx: ?*anyopaque, id: []const u8, name: []const u8, args: []const u8, msg_buf: []u8) bool {
+            _ = args;
+            const engine: *Engine = @ptrCast(@alignCast(ctx.?));
+            if (std.mem.eql(u8, name, "ui_set_value")) {
+                _ = engine.enqueueInbox("{\"type\":\"user.interrupt\"}");
+                return false;
+            }
+            const msg = std.fmt.allocPrint(std.heap.page_allocator, "{{\"type\":\"tool.result\",\"id\":\"{s}\",\"ok\":true,\"output\":{{\"changed\":true}}}}", .{id}) catch return false;
+            defer std.heap.page_allocator.free(msg);
+            if (msg.len + 1 > msg_buf.len) return false;
+            @memcpy(msg_buf[0..msg.len], msg);
+            msg_buf[msg.len] = 0;
+            return true;
+        }
+    }.f;
+    const replies = [_]@import("fixtures.zig").ScriptReply{
+        .{ .calls = &.{.{ .id = "c1", .name = "ui_set_value", .args = "{\"target\":\"#1\",\"value\":\"x\"}" }} },
+        .{ .text = "never" },
+    };
+    script.reset(&replies);
+    @import("fixtures.zig").install(&script);
+    defer @import("fixtures.zig").uninstall();
+    const engine = try Engine.create(testing.allocator);
+    defer engine.destroy();
+    try testing.expect(engine.enqueueInbox("{\"type\":\"configure\",\"provider\":\"mock\"}"));
+    try testing.expect(engine.enqueueInbox("{\"type\":\"session.start\"}"));
+    try testing.expect(engine.enqueueInbox("{\"type\":\"user.final\",\"text\":\"write x\"}"));
+    const interrupted = pumpEvents(engine, .{ .ctx = @ptrCast(engine), .tool = hook });
+    try testing.expect(interrupted.done);
+    try testing.expectEqualStrings("cancelled", pumpTurnStatus(&interrupted));
+    const calls_before = script.calls;
+    try testing.expect(engine.enqueueInbox("{\"type\":\"user.final\",\"text\":\"resume\"}"));
+    const resumed = pumpEvents(engine, .{});
+    try testing.expect(resumed.done);
+    try testing.expectEqual(calls_before, script.calls); // no model call, no repeated write
+    try testing.expectEqual(@as(usize, 0), resumed.tool_calls);
+    try testing.expect(resumed.notices > 0);
+    try testing.expect(std.mem.indexOf(u8, resumed.notice_message[0..resumed.notice_message_len], "may have made changes") != null or
+        std.mem.indexOf(u8, resumed.notice_message[0..resumed.notice_message_len], "may have made changes") != null);
+}
+
+const PauseProviderState = struct {
+    entered: std.atomic.Value(bool) = .init(false),
+    calls: std.atomic.Value(usize) = .init(0),
+    second_saw_read: std.atomic.Value(bool) = .init(false),
+};
+
+var pause_provider_state: PauseProviderState = .{};
+
+fn pauseProviderHook(ctx: *const providers.Context) providers.Error!providers.Response {
+    const n = pause_provider_state.calls.fetchAdd(1, .monotonic);
+    if (n == 0) {
+        // Stick on the first model call until the turn is cancelled.
+        pause_provider_state.entered.store(true, .release);
+        for (0..500) |_| {
+            if (ctx.should_cancel(ctx.cancel_ctx)) return error.Cancelled;
+            std.Io.sleep(ctx.io, .{ .nanoseconds = 5 * std.time.ns_per_ms }, .awake) catch {};
+        }
+        return error.Timeout;
+    }
+    for (ctx.messages) |m| {
+        if (m.role == .tool and std.mem.eql(u8, m.tool_name, "screen_read") and std.mem.indexOf(u8, m.text, "Screen:") != null) {
+            pause_provider_state.second_saw_read.store(true, .release);
+        }
+    }
+    pause_provider_state.second_saw_read.store(pause_provider_state.second_saw_read.load(.acquire), .release);
+    return .{ .text = try ctx.alloc.dupe(u8, "Resumed."), .tool_calls = &.{} };
+}
+
+test "intent: resume requires a fresh screen read before acting" {
+    const testing = std.testing;
+    pause_provider_state = .{};
+    providers.test_hook = pauseProviderHook;
+    defer providers.test_hook = null;
+    const engine = try Engine.create(testing.allocator);
+    defer engine.destroy();
+    try testing.expect(engine.enqueueInbox("{\"type\":\"configure\",\"provider\":\"mock\"}"));
+    try testing.expect(engine.enqueueInbox("{\"type\":\"session.start\"}"));
+    try testing.expect(engine.enqueueInbox("{\"type\":\"user.final\",\"text\":\"long task\"}"));
+    for (0..200) |_| {
+        if (pause_provider_state.entered.load(.acquire)) break;
+        std.Io.sleep(engine.io, .{ .nanoseconds = 5 * std.time.ns_per_ms }, .awake) catch {};
+    }
+    try testing.expect(pause_provider_state.entered.load(.acquire));
+    try testing.expect(engine.enqueueInbox("{\"type\":\"user.final\",\"text\":\"wait\"}"));
+    // Drain until the pause turn.done cancelled.
+    var cancelled = false;
+    for (0..50) |_| {
+        const ev = engine.waitEvent(2000) orelse break;
+        defer event_alloc.free(ev);
+        if (std.mem.indexOf(u8, ev, "\"turn.done\"") != null and std.mem.indexOf(u8, ev, "cancelled") != null) {
+            cancelled = true;
+            break;
+        }
+    }
+    try testing.expect(cancelled);
+    try testing.expect(engine.enqueueInbox("{\"type\":\"user.final\",\"text\":\"resume\"}"));
+    const res = pumpEvents(engine, .{});
+    try testing.expect(res.done);
+    try testing.expectEqualStrings("ok", pumpTurnStatus(&res));
+    try testing.expectEqualStrings("Resumed.", pumpSay(&res));
+    // The resumed turn emitted a fresh screen_read tool call before the model finish.
+    try testing.expectEqual(@as(usize, 1), res.screen_read_calls);
+    try testing.expect(pause_provider_state.second_saw_read.load(.acquire));
+    try testing.expectEqual(@as(usize, 2), pause_provider_state.calls.load(.monotonic));
+}
+
+const CountingCtx = struct { calls: usize = 0 };
+
+fn countingHook(ctx: *const providers.Context) providers.Error!providers.Response {
+    count_hook_state.calls += 1;
+    return .{ .text = ctx.alloc.dupe(u8, "Should not be called.") catch return error.OutOfMemory, .tool_calls = &.{} };
+}
+
+var count_hook_state: CountingCtx = .{};
+
+fn installCounting() void {
+    count_hook_state = .{};
+    providers.test_hook = countingHook;
+}
+
+fn uninstallCounting() void {
+    providers.test_hook = null;
+}
+
+test "local router: clear commands need no provider call and open once" {
+    const testing = std.testing;
+    installCounting();
+    defer uninstallCounting();
+    const engine = try Engine.create(testing.allocator);
+    defer engine.destroy();
+    try testing.expect(engine.enqueueInbox("{\"type\":\"configure\",\"provider\":\"mock\",\"apps\":[\"Notes\",\"Safari\"]}"));
+    try testing.expect(engine.enqueueInbox("{\"type\":\"session.start\"}"));
+
+    try testing.expect(engine.enqueueInbox("{\"type\":\"user.final\",\"text\":\"open Notes\"}"));
+    const res = pumpEvents(engine, .{});
+    try testing.expect(res.done);
+    try testing.expectEqualStrings("ok", pumpTurnStatus(&res));
+    try testing.expectEqualStrings("Opened Notes.", pumpSay(&res));
+    try testing.expectEqual(@as(usize, 1), res.app_open_calls);
+    try testing.expectEqual(@as(usize, 0), count_hook_state.calls);
+}
+
+test "local router: early open plus final matching app opens once" {
+    const testing = std.testing;
+    installCounting();
+    defer uninstallCounting();
+    const engine = try Engine.create(testing.allocator);
+    defer engine.destroy();
+    try testing.expect(engine.enqueueInbox("{\"type\":\"configure\",\"provider\":\"mock\",\"apps\":[\"Notes\",\"Safari\"]}"));
+    try testing.expect(engine.enqueueInbox("{\"type\":\"session.start\"}"));
+    try testing.expect(engine.enqueueInbox("{\"type\":\"user.partial\",\"text\":\"open Notes\"}"));
+    var early_id: []u8 = &.{};
+    defer if (early_id.len > 0) testing.allocator.free(early_id);
+    var saw_early = false;
+    for (0..20) |_| {
+        const ev = engine.waitEvent(2000) orelse break;
+        defer event_alloc.free(ev);
+        const parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, ev, .{});
+        defer parsed.deinit();
+        const root = parsed.value.object;
+        if (!std.mem.eql(u8, root.get("type").?.string, "tool.call")) continue;
+        if (!std.mem.eql(u8, root.get("name").?.string, "app_open")) continue;
+        early_id = try testing.allocator.dupe(u8, root.get("id").?.string);
+        saw_early = true;
+        break;
+    }
+    try testing.expect(saw_early);
+    const early_result = try std.fmt.allocPrint(testing.allocator, "{{\"type\":\"tool.result\",\"id\":\"{s}\",\"ok\":true,\"output\":{{\"frontmost\":true}}}}", .{early_id});
+    defer testing.allocator.free(early_result);
+    try testing.expect(engine.enqueueInbox(early_result));
+    try testing.expect(engine.enqueueInbox("{\"type\":\"user.final\",\"text\":\"open Notes\"}"));
+    const res = pumpEvents(engine, .{});
+    try testing.expect(res.done);
+    try testing.expectEqualStrings("ok", pumpTurnStatus(&res));
+    try testing.expectEqual(@as(usize, 0), res.app_open_calls);
+    try testing.expectEqual(@as(usize, 0), count_hook_state.calls);
+}
+
+test "local router: model path dedupes an early opened app" {
+    const testing = std.testing;
+    var script = @import("fixtures.zig").Script{};
+    const replies = [_]@import("fixtures.zig").ScriptReply{
+        .{ .calls = &.{.{ .id = "c1", .name = "app_open", .args = "{\"name\":\"Notes\"}" }} },
+        .{ .text = "Done." },
+    };
+    script.reset(&replies);
+    @import("fixtures.zig").install(&script);
+    defer @import("fixtures.zig").uninstall();
+    const engine = try Engine.create(testing.allocator);
+    defer engine.destroy();
+    try testing.expect(engine.enqueueInbox("{\"type\":\"configure\",\"provider\":\"mock\",\"apps\":[\"Notes\"]}"));
+    try testing.expect(engine.enqueueInbox("{\"type\":\"session.start\"}"));
+    try testing.expect(engine.enqueueInbox("{\"type\":\"user.partial\",\"text\":\"open Notes\"}"));
+    var early_id: []u8 = &.{};
+    defer if (early_id.len > 0) testing.allocator.free(early_id);
+    var saw_early = false;
+    for (0..20) |_| {
+        const ev = engine.waitEvent(2000) orelse break;
+        defer event_alloc.free(ev);
+        const parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, ev, .{});
+        defer parsed.deinit();
+        const root = parsed.value.object;
+        if (!std.mem.eql(u8, root.get("type").?.string, "tool.call")) continue;
+        early_id = try testing.allocator.dupe(u8, root.get("id").?.string);
+        saw_early = true;
+        break;
+    }
+    try testing.expect(saw_early);
+    const early_result = try std.fmt.allocPrint(testing.allocator, "{{\"type\":\"tool.result\",\"id\":\"{s}\",\"ok\":true,\"output\":{{\"frontmost\":true}}}}", .{early_id});
+    defer testing.allocator.free(early_result);
+    try testing.expect(engine.enqueueInbox(early_result));
+    try testing.expect(engine.enqueueInbox("{\"type\":\"user.final\",\"text\":\"open Notes and write hello\"}"));
+    const res = pumpEvents(engine, .{});
+    try testing.expect(res.done);
+    try testing.expectEqualStrings("ok", pumpTurnStatus(&res));
+    try testing.expectEqual(@as(usize, 0), res.app_open_calls);
+    try testing.expect(std.mem.indexOf(u8, script.lastTool(), "deduplicated") != null);
+}
+
+test "local router: ambiguous command asks for clarification" {
+    const testing = std.testing;
+    installCounting();
+    defer uninstallCounting();
+    const engine = try Engine.create(testing.allocator);
+    defer engine.destroy();
+    try testing.expect(engine.enqueueInbox("{\"type\":\"configure\",\"provider\":\"mock\",\"apps\":[\"Calendar\",\"Calendar Beta\"]}"));
+    try testing.expect(engine.enqueueInbox("{\"type\":\"session.start\"}"));
+    try testing.expect(engine.enqueueInbox("{\"type\":\"user.final\",\"text\":\"open Calend\"}"));
+    const res = pumpEvents(engine, .{});
+    try testing.expect(res.done);
+    try testing.expectEqualStrings("clarify", pumpNoticeCode(&res));
+    try testing.expectEqual(@as(usize, 0), res.tool_calls);
+    try testing.expectEqual(@as(usize, 0), count_hook_state.calls);
+}
+
+const PointHookCtx = struct { engine: *Engine, screen: []const u8 };
+
+fn pointHook(ctx: ?*anyopaque, id: []const u8, name: []const u8, args: []const u8, msg_buf: []u8) bool {
+    _ = args;
+    const c: *PointHookCtx = @ptrCast(@alignCast(ctx.?));
+    const out: []const u8 = if (std.mem.eql(u8, name, "screen_read")) c.screen else "{\"pointed\":true}";
+    const msg = std.fmt.allocPrint(std.heap.page_allocator, "{{\"type\":\"tool.result\",\"id\":\"{s}\",\"ok\":true,\"output\":{s}}}", .{ id, out }) catch return false;
+    defer std.heap.page_allocator.free(msg);
+    if (msg.len + 1 > msg_buf.len) return false;
+    @memcpy(msg_buf[0..msg.len], msg);
+    msg_buf[msg.len] = 0;
+    return true;
+}
+
+test "local router: point-only never activates or focuses the target" {
+    const testing = std.testing;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const screen = try @import("fixtures.zig").editorScreen(a, .{ .id_base = 1 });
+    var script = @import("fixtures.zig").Script{};
+    const replies = [_]@import("fixtures.zig").ScriptReply{
+        .{ .calls = &.{.{ .id = "c1", .name = "screen_read", .args = "{}" }} },
+        .{ .text = "Done." },
+    };
+    script.reset(&replies);
+    @import("fixtures.zig").install(&script);
+    defer @import("fixtures.zig").uninstall();
+    const engine = try Engine.create(testing.allocator);
+    defer engine.destroy();
+    try testing.expect(engine.enqueueInbox("{\"type\":\"configure\",\"provider\":\"mock\",\"apps\":[\"Editor\",\"Notes\"]}"));
+    try testing.expect(engine.enqueueInbox("{\"type\":\"session.start\"}"));
+    // Seed the screen map with a visible Export button.
+    try testing.expect(engine.enqueueInbox("{\"type\":\"user.final\",\"text\":\"what is on screen\"}"));
+    var pctx = PointHookCtx{ .engine = engine, .screen = screen };
+    const seed = pumpEvents(engine, .{ .ctx = @ptrCast(&pctx), .tool = pointHook });
+    try testing.expectEqualStrings("ok", pumpTurnStatus(&seed));
+    const provider_calls = script.calls;
+    try testing.expect(engine.enqueueInbox("{\"type\":\"user.final\",\"text\":\"point out the export button\"}"));
+    const res = pumpEvents(engine, .{ .ctx = @ptrCast(&pctx), .tool = pointHook });
+    try testing.expect(res.done);
+    try testing.expectEqualStrings("ok", pumpTurnStatus(&res));
+    try testing.expectEqual(@as(usize, 1), res.cursor_point_calls);
+    try testing.expectEqual(@as(usize, 0), res.app_open_calls);
+    try testing.expect(std.mem.indexOf(u8, pumpToolNames(&res), "window_focus") == null);
+    try testing.expectEqual(provider_calls, script.calls);
+}
+
+test "local router: mixed instructions go to the model" {
+    const testing = std.testing;
+    installCounting();
+    defer uninstallCounting();
+    const engine = try Engine.create(testing.allocator);
+    defer engine.destroy();
+    try testing.expect(engine.enqueueInbox("{\"type\":\"configure\",\"provider\":\"mock\",\"apps\":[\"Notes\"]}"));
+    try testing.expect(engine.enqueueInbox("{\"type\":\"session.start\"}"));
+    try testing.expect(engine.enqueueInbox("{\"type\":\"user.final\",\"text\":\"open Notes and type hello\"}"));
+    const res = pumpEvents(engine, .{});
+    try testing.expect(res.done);
+    try testing.expectEqual(@as(usize, 1), count_hook_state.calls);
+    try testing.expectEqual(@as(usize, 0), res.app_open_calls);
+}
+
+const SkillHookCtx = struct {
+    engine: *Engine,
+    screen: []const u8,
+    steps_json: []const u8,
+    skill_reads: usize = 0,
+    last_step_args_buf: [512]u8 = undefined,
+    last_step_args_len: usize = 0,
+};
+
+fn skillHook(ctx: ?*anyopaque, id: []const u8, name: []const u8, args: []const u8, msg_buf: []u8) bool {
+    const c: *SkillHookCtx = @ptrCast(@alignCast(ctx.?));
+    if (std.mem.eql(u8, name, "ui_set_value")) {
+        const n = @min(args.len, c.last_step_args_buf.len);
+        @memcpy(c.last_step_args_buf[0..n], args[0..n]);
+        c.last_step_args_len = n;
+    }
+    var out: []const u8 = "{\"changed\":true}";
+    if (std.mem.eql(u8, name, "skills_get")) {
+        c.skill_reads += 1;
+        out = c.steps_json;
+    } else if (std.mem.eql(u8, name, "screen_read")) {
+        out = c.screen;
+    } else if (std.mem.eql(u8, name, "cursor_point")) {
+        out = "{\"pointed\":true}";
+    }
+    const msg = std.fmt.allocPrint(std.heap.page_allocator, "{{\"type\":\"tool.result\",\"id\":\"{s}\",\"ok\":true,\"output\":{s}}}", .{ id, out }) catch return false;
+    defer std.heap.page_allocator.free(msg);
+    if (msg.len + 1 > msg_buf.len) return false;
+    @memcpy(msg_buf[0..msg.len], msg);
+    msg_buf[msg.len] = 0;
+    return true;
+}
+
+test "skills: model skills_run validates parameters and plays steps through the gate" {
+    const testing = std.testing;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const screen = try @import("fixtures.zig").editorScreen(a, .{ .id_base = 1 });
+    const steps =
+        \\{"name":"daily","steps":[
+        \\ {"op":"screen_read","label":"Read","arguments":{}},
+        \\ {"op":"ui_set_value","label":"Fill","arguments":{"target":"#1","value":"{{who}}"}},
+        \\ {"op":"ui_press","label":"Save","arguments":{"target":"#3"}}
+        \\]}
+    ;
+    var script = @import("fixtures.zig").Script{};
+    const replies = [_]@import("fixtures.zig").ScriptReply{
+        .{ .calls = &.{.{ .id = "c1", .name = "skills_run", .args = "{\"name\":\"daily\",\"parameters\":{\"who\":\"team\"}}" }} },
+        .{ .text = "Done." },
+    };
+    script.reset(&replies);
+    @import("fixtures.zig").install(&script);
+    defer @import("fixtures.zig").uninstall();
+    const engine = try Engine.create(testing.allocator);
+    defer engine.destroy();
+    try testing.expect(engine.enqueueInbox("{\"type\":\"configure\",\"provider\":\"mock\"}"));
+    try testing.expect(engine.enqueueInbox("{\"type\":\"session.start\"}"));
+    try testing.expect(engine.enqueueInbox("{\"type\":\"user.final\",\"text\":\"run my daily skill for the team\"}"));
+    var sctx = SkillHookCtx{ .engine = engine, .screen = screen, .steps_json = steps };
+    const res = pumpEvents(engine, .{ .ctx = @ptrCast(&sctx), .tool = skillHook });
+    try testing.expect(res.done);
+    try testing.expectEqualStrings("ok", pumpTurnStatus(&res));
+    try testing.expectEqual(@as(usize, 1), sctx.skill_reads);
+    try testing.expect(countOccurrences(pumpToolNames(&res), "skills_get") == 1);
+    try testing.expect(countOccurrences(pumpToolNames(&res), "ui_set_value") == 1);
+    try testing.expect(countOccurrences(pumpToolNames(&res), "ui_press") == 1);
+    try testing.expectEqual(@as(usize, 0), res.confirms);
+    try testing.expectEqual(@as(usize, 2), script.calls);
+    // Parameter substitution reached the step arguments.
+    try testing.expect(std.mem.indexOf(u8, sctx.last_step_args_buf[0..sctx.last_step_args_len], "team") != null);
+}
+
+test "skills: missing parameters cause zero actions" {
+    const testing = std.testing;
+    const steps =
+        \\{"name":"daily","steps":[{"op":"ui_set_value","label":"Fill","arguments":{"target":"#1","value":"{{who}}"}}]}
+    ;
+    var script = @import("fixtures.zig").Script{};
+    const replies = [_]@import("fixtures.zig").ScriptReply{
+        .{ .calls = &.{.{ .id = "c1", .name = "skills_run", .args = "{\"name\":\"daily\",\"parameters\":{}}" }} },
+        .{ .text = "Done." },
+    };
+    script.reset(&replies);
+    @import("fixtures.zig").install(&script);
+    defer @import("fixtures.zig").uninstall();
+    const engine = try Engine.create(testing.allocator);
+    defer engine.destroy();
+    try testing.expect(engine.enqueueInbox("{\"type\":\"configure\",\"provider\":\"mock\"}"));
+    try testing.expect(engine.enqueueInbox("{\"type\":\"session.start\"}"));
+    try testing.expect(engine.enqueueInbox("{\"type\":\"user.final\",\"text\":\"run the daily skill\"}"));
+    var sctx = SkillHookCtx{ .engine = engine, .screen = "{}", .steps_json = steps };
+    const res = pumpEvents(engine, .{ .ctx = @ptrCast(&sctx), .tool = skillHook });
+    try testing.expect(res.done);
+    try testing.expectEqualStrings("ok", pumpTurnStatus(&res));
+    try testing.expectEqual(@as(usize, 1), sctx.skill_reads);
+    try testing.expectEqual(@as(usize, 0), countOccurrences(pumpToolNames(&res), "ui_set_value"));
+    try testing.expect(std.mem.indexOf(u8, script.lastTool(), "invalid_parameters") != null);
+}
+
+const SkillInvokeCtx = struct {
+    engine: *Engine,
+    screen: []const u8,
+    steps_json: []const u8,
+    confirm_index: usize = 0,
+    confirm_ids: [4][64]u8 = undefined,
+};
+
+fn skillInvokeTool(ctx: ?*anyopaque, id: []const u8, name: []const u8, args: []const u8, msg_buf: []u8) bool {
+    _ = args;
+    const c: *SkillInvokeCtx = @ptrCast(@alignCast(ctx.?));
+    var out: []const u8 = "{\"changed\":true}";
+    if (std.mem.eql(u8, name, "skills_get")) {
+        out = c.steps_json;
+    } else if (std.mem.eql(u8, name, "screen_read")) {
+        out = c.screen;
+    } else if (std.mem.eql(u8, name, "ui_press")) {
+        out = "{\"changed\":true,\"effect\":{\"dispatch\":\"sent\",\"status\":\"verified\",\"evidence\":\"ax_value\",\"changed\":true}}";
+    }
+    const msg = std.fmt.allocPrint(std.heap.page_allocator, "{{\"type\":\"tool.result\",\"id\":\"{s}\",\"ok\":true,\"output\":{s}}}", .{ id, out }) catch return false;
+    defer std.heap.page_allocator.free(msg);
+    if (msg.len + 1 > msg_buf.len) return false;
+    @memcpy(msg_buf[0..msg.len], msg);
+    msg_buf[msg.len] = 0;
+    return true;
+}
+
+fn skillInvokeConfirm(ctx: ?*anyopaque, id: []const u8, name: []const u8, args: []const u8) bool {
+    _ = name;
+    _ = args;
+    const c: *SkillInvokeCtx = @ptrCast(@alignCast(ctx.?));
+    const n = @min(id.len, 63);
+    @memcpy(c.confirm_ids[c.confirm_index][0..n], id[0..n]);
+    c.confirm_index += 1;
+    // Allow the first confirmation, decline the second.
+    return c.confirm_index == 1;
+}
+
+test "skills: skill.invoke asks again per step and a denial stops dependent steps" {
+    const testing = std.testing;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const screen = try @import("fixtures.zig").editorScreen(a, .{ .id_base = 1 });
+    const steps =
+        \\{"name":"sendies","steps":[
+        \\ {"op":"screen_read","label":"Read","arguments":{}},
+        \\ {"op":"ui_press","label":"Send","arguments":{"target":"#1"}},
+        \\ {"op":"ui_press","label":"Delete","arguments":{"target":"#2"}}
+        \\]}
+    ;
+    // ui_press on element #3 (Save Draft) is allowed; use Send/Delete labels
+    // by providing a screen with those controls through the hook.
+    const confirm_screen = "{\"app\":\"Editor\",\"title\":\"Draft A\",\"elements\":[{\"id\":1,\"role\":\"AXButton\",\"title\":\"Send\",\"x\":10,\"y\":10,\"w\":80,\"h\":24},{\"id\":2,\"role\":\"AXButton\",\"title\":\"Delete\",\"x\":10,\"y\":40,\"w\":80,\"h\":24}],\"text\":\"\"}";
+    _ = screen;
+    installCounting();
+    defer uninstallCounting();
+    const engine = try Engine.create(testing.allocator);
+    defer engine.destroy();
+    try testing.expect(engine.enqueueInbox("{\"type\":\"configure\",\"provider\":\"mock\"}"));
+    try testing.expect(engine.enqueueInbox("{\"type\":\"session.start\"}"));
+    var sctx = SkillInvokeCtx{ .engine = engine, .screen = confirm_screen, .steps_json = steps };
+    try testing.expect(engine.enqueueInbox("{\"type\":\"skill.invoke\",\"name\":\"sendies\",\"parameters\":{}}"));
+    const res = pumpEvents(engine, .{ .ctx = @ptrCast(&sctx), .tool = skillInvokeTool, .confirm = skillInvokeConfirm });
+    try testing.expect(res.done);
+    try testing.expectEqualStrings("failed", pumpTurnStatus(&res));
+    // Step 2 (send) asked and ran after Allow; step 3 (delete) asked again and
+    // stopped on Deny, so only one ui_press was dispatched.
+    try testing.expectEqual(@as(usize, 2), res.confirms);
+    try testing.expectEqual(@as(usize, 1), res.ui_press_calls);
+    try testing.expect(std.mem.startsWith(u8, pumpSay(&res), "Stopped the skill"));
+    try testing.expect(std.mem.indexOf(u8, pumpSay(&res), "permission was declined") != null);
+    try testing.expectEqual(@as(usize, 0), count_hook_state.calls);
+    // Confirmations used distinct fresh ids.
+    try testing.expect(!std.mem.eql(u8, sctx.confirm_ids[0][0..63], sctx.confirm_ids[1][0..63]));
+}
+
+test "skills: skill.invoke with missing parameters reports invalid_parameters and runs no actions" {
+    const testing = std.testing;
+    const steps =
+        \\{"name":"daily","steps":[{"op":"ui_set_value","label":"Fill","arguments":{"target":"#1","value":"{{who}}"}}]}
+    ;
+    installCounting();
+    defer uninstallCounting();
+    const engine = try Engine.create(testing.allocator);
+    defer engine.destroy();
+    try testing.expect(engine.enqueueInbox("{\"type\":\"configure\",\"provider\":\"mock\"}"));
+    try testing.expect(engine.enqueueInbox("{\"type\":\"session.start\"}"));
+    var sctx = SkillInvokeCtx{ .engine = engine, .screen = "{}", .steps_json = steps };
+    try testing.expect(engine.enqueueInbox("{\"type\":\"skill.invoke\",\"name\":\"daily\"}"));
+    const res = pumpEvents(engine, .{ .ctx = @ptrCast(&sctx), .tool = skillInvokeTool });
+    try testing.expect(res.done);
+    try testing.expectEqualStrings("failed", pumpTurnStatus(&res));
+    try testing.expectEqualStrings("invalid_parameters", pumpNoticeCode(&res));
+    try testing.expectEqual(@as(usize, 1), countOccurrences(pumpToolNames(&res), "skills_get"));
+    try testing.expectEqual(@as(usize, 0), countOccurrences(pumpToolNames(&res), "ui_set_value"));
+    try testing.expectEqual(@as(usize, 0), count_hook_state.calls);
+}
+
+const SkillFailCtx = struct { engine: *Engine, steps_json: []const u8 };
+
+fn skillFailTool(ctx: ?*anyopaque, id: []const u8, name: []const u8, args: []const u8, msg_buf: []u8) bool {
+    _ = args;
+    const c: *SkillFailCtx = @ptrCast(@alignCast(ctx.?));
+    const out: []const u8 = if (std.mem.eql(u8, name, "skills_get")) c.steps_json else "{\"changed\":false}";
+    const msg = std.fmt.allocPrint(std.heap.page_allocator, "{{\"type\":\"tool.result\",\"id\":\"{s}\",\"ok\":true,\"output\":{s}}}", .{ id, out }) catch return false;
+    defer std.heap.page_allocator.free(msg);
+    if (msg.len + 1 > msg_buf.len) return false;
+    @memcpy(msg_buf[0..msg.len], msg);
+    msg_buf[msg.len] = 0;
+    return true;
+}
+
+test "skills: a contradicted step stops playback with a truthful result" {
+    const testing = std.testing;
+    const steps =
+        \\{"name":"fill","steps":[
+        \\ {"op":"ui_set_value","label":"Fill","arguments":{"target":"#1","value":"x"}},
+        \\ {"op":"ui_press","label":"Save","arguments":{"target":"#2"}}
+        \\]}
+    ;
+    installCounting();
+    defer uninstallCounting();
+    const engine = try Engine.create(testing.allocator);
+    defer engine.destroy();
+    try testing.expect(engine.enqueueInbox("{\"type\":\"configure\",\"provider\":\"mock\"}"));
+    try testing.expect(engine.enqueueInbox("{\"type\":\"session.start\"}"));
+    var sctx = SkillFailCtx{ .engine = engine, .steps_json = steps };
+    try testing.expect(engine.enqueueInbox("{\"type\":\"skill.invoke\",\"name\":\"fill\",\"parameters\":{}}"));
+    // The first step is not on the screen map; seed one through a skill step
+    // is not needed for ui_set_value (field writes do not require #N by gate).
+    const res = pumpEvents(engine, .{ .ctx = @ptrCast(&sctx), .tool = skillFailTool });
+    try testing.expect(res.done);
+    try testing.expectEqualStrings("failed", pumpTurnStatus(&res));
+    try testing.expectEqual(@as(usize, 1), countOccurrences(pumpToolNames(&res), "ui_set_value"));
+    try testing.expectEqual(@as(usize, 0), countOccurrences(pumpToolNames(&res), "ui_press"));
+    try testing.expect(std.mem.startsWith(u8, pumpSay(&res), "Stopped the skill after 0 of 2 steps"));
+    try testing.expect(std.mem.indexOf(u8, pumpSay(&res), "did not take effect") != null);
+    try testing.expectEqual(@as(usize, 0), count_hook_state.calls);
+}
+
+test "notes_get is allowed without confirmation and untrusted note text reaches the model" {
+    const testing = std.testing;
+    var script = @import("fixtures.zig").Script{};
+    const replies = [_]@import("fixtures.zig").ScriptReply{
+        .{ .calls = &.{.{ .id = "c1", .name = "notes_get", .args = "{}" }} },
+        .{ .text = "Done." },
+    };
+    script.reset(&replies);
+    @import("fixtures.zig").install(&script);
+    defer @import("fixtures.zig").uninstall();
+    const engine = try Engine.create(testing.allocator);
+    defer engine.destroy();
+    try testing.expect(engine.enqueueInbox("{\"type\":\"configure\",\"provider\":\"mock\"}"));
+    try testing.expect(engine.enqueueInbox("{\"type\":\"session.start\"}"));
+    try testing.expect(engine.enqueueInbox("{\"type\":\"user.final\",\"text\":\"what do my notes say\"}"));
+    const res = pumpEvents(engine, .{});
+    try testing.expect(res.done);
+    try testing.expectEqualStrings("ok", pumpTurnStatus(&res));
+    try testing.expectEqual(@as(usize, 1), countOccurrences(pumpToolNames(&res), "notes_get"));
+    try testing.expectEqual(@as(usize, 0), res.confirms);
+    try testing.expect(std.mem.indexOf(u8, script.lastTool(), "note") != null);
 }

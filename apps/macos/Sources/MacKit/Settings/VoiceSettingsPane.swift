@@ -346,7 +346,7 @@ struct VoiceSettingsPane: View {
             TextField(
                 l10n.t(.voiceManifestURL),
                 text: $manifestURLText,
-                prompt: Text("https://example.com/speech-packs.json")
+                prompt: Text(l10n.t(.speechManifestPlaceholder))
             )
             HStack(spacing: DesignTokens.Spacing.sm) {
                 Button(l10n.t(.voiceLoadManifest)) {

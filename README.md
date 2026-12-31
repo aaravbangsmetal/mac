@@ -1,5 +1,8 @@
 # Mac
 
+[![check](https://github.com/aaravbangsmetal/mac/actions/workflows/check.yml/badge.svg?branch=main)](https://github.com/aaravbangsmetal/mac/actions/workflows/check.yml)
+[![license](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+
 **The open-source Jarvis for macOS.** A native computer-use agent that lives in your notch, listens while you speak, and gets things done on your Mac.
 
 Mac is a two-part engine:
@@ -53,7 +56,20 @@ Mac never speaks unless you turn on **Speak answers**. The notch shows state, th
 
 ## Contributing
 
-Read [AGENTS.md](AGENTS.md) first, then [CONTRIBUTING.md](CONTRIBUTING.md). All participation is covered by [SECURITY.md](SECURITY.md) and the [Code of Conduct](CODE_OF_CONDUCT.md).
+New contributors are very welcome.
+
+1. Read [AGENTS.md](AGENTS.md) — the rules that keep the engine and app clean.
+2. Read [CONTRIBUTING.md](CONTRIBUTING.md) — setup, repo tour, tests, how to pick a task and open a PR.
+3. Look at [docs/phases.md](docs/phases.md) or issues labelled **good first issue** / **help wanted**.
+4. Run `scripts/check`, then open a PR using the template.
+
+Security issues go through [SECURITY.md](SECURITY.md), not public issues. Everyone participating follows the [Code of Conduct](CODE_OF_CONDUCT.md).
+
+## Project links
+
+- [Architecture](docs/architecture.md) · [Protocol](docs/protocol.md) · [Behaviour](docs/behaviour.md)
+- [Design](docs/design.md) · [Native macOS guide](docs/native-macos.md) · [Brains](docs/brains.md)
+- [Phases](docs/phases.md) · [Decisions](docs/decisions.md) · [Release](docs/release.md)
 
 ## License
 

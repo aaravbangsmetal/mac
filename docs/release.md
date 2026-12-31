@@ -13,7 +13,7 @@ That creates `dist/Mac.app`, `dist/Mac-0.1.0.zip` and its SHA-256. By default th
 
 ## Tag and publish
 
-1. Update `CHANGELOG.md` and the version in `scripts/dev` and `scripts/package` if needed.
+1. Update `CHANGELOG.md` and the dev version in `scripts/dev` if needed. Supply a three-part version such as `0.1.0` and an integer build number when packaging.
 2. Tag and push:
    ```sh
    git tag -a v0.1.0 -m "Mac 0.1.0"

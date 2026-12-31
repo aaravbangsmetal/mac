@@ -10,6 +10,16 @@ set -eu
 
 version="$1"
 build="$2"
+case "$version" in
+  ""|*[!0-9.]*) echo "package: version must be three numbers separated by dots" >&2; exit 2 ;;
+esac
+if ! printf '%s\n' "$version" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$'; then
+  echo "package: version must be three numbers separated by dots" >&2
+  exit 2
+fi
+case "$build" in
+  ""|*[!0-9]*) echo "package: build must be an integer" >&2; exit 2 ;;
+esac
 cd "$(dirname "$0")/.."
 
 scripts/build-engine -Doptimize=ReleaseSafe

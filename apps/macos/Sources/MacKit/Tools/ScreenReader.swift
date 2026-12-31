@@ -13,6 +13,15 @@ public struct AXCandidate {
     public let isSecure: Bool
     public let order: Int
     public let interactive: Bool
+    public let state: String
+    /// Exact action names from AXUIElementCopyActionNames.
+    public let actions: [String]
+    /// AXSelected when reported; nil when the element has no such attribute.
+    public let selected: Bool?
+    /// AXExpanded (disclosure level fallback for disclosure triangles).
+    public let expanded: Bool?
+    /// Checked state from AXMenuItemMarkChar or checkbox/radio AXValue.
+    public let checked: Bool?
 
     public init(
         element: AXUIElement,
@@ -23,7 +32,12 @@ public struct AXCandidate {
         frame: CGRect,
         isSecure: Bool,
         order: Int,
-        interactive: Bool
+        interactive: Bool,
+        state: String = "",
+        actions: [String] = [],
+        selected: Bool? = nil,
+        expanded: Bool? = nil,
+        checked: Bool? = nil
     ) {
         self.element = element
         self.axRole = axRole
@@ -34,6 +48,11 @@ public struct AXCandidate {
         self.isSecure = isSecure
         self.order = order
         self.interactive = interactive
+        self.state = state
+        self.actions = actions
+        self.selected = selected
+        self.expanded = expanded
+        self.checked = checked
     }
 }
 
@@ -57,14 +76,42 @@ public struct AXSnapshot {
 @MainActor
 public enum AXSnapshotReader {
     public static func snapshot(for target: AXTarget) -> AXSnapshot {
-        snapshot(
+        let extras = transientRoots(for: target)
+        return snapshot(
             appElement: target.appElement,
             window: target.window,
             pid: target.pid,
             appName: target.appName,
             windowTitle: target.windowTitle,
-            windowFrame: target.windowFrame
+            windowFrame: target.windowFrame,
+            extraRoots: extras
         )
+    }
+
+    /// Roots outside the main window that legitimately belong to the same
+    /// app observation: its menu bar (so open menus and their check marks are
+    /// discovered) and attached popovers/sheets. Nothing is hardcoded per app;
+    /// roles and AX window structure decide.
+    public static func transientRoots(for target: AXTarget) -> [AXUIElement] {
+        var roots: [AXUIElement] = []
+        func add(_ element: AXUIElement?) {
+            guard let element else { return }
+            if roots.contains(where: { CFEqual($0, element) }) { return }
+            roots.append(element)
+        }
+        add(AX.elementAttribute(target.appElement, AX.menuBarAttr))
+        for window in target.windows where !CFEqual(window, target.window) {
+            let subrole = AX.subrole(of: window) ?? ""
+            if subrole == "AXPopover" || subrole == "AXSheet" || subrole == "AXSystemDialog"
+                || subrole == "AXFloatingWindow" {
+                add(window)
+            }
+        }
+        for child in AX.children(of: target.appElement).prefix(24) {
+            let role = AX.stringAttribute(child, AX.roleAttr) ?? ""
+            if role == "AXMenu" || role == "AXPopover" { add(child) }
+        }
+        return roots
     }
 
     public static func snapshot(
@@ -77,7 +124,8 @@ public enum AXSnapshotReader {
         maxElements: Int = AX.maxElements,
         maxDepth: Int = AX.maxDepth,
         maxNodes: Int = AX.maxNodes,
-        budgetMilliseconds: Int = AX.traversalBudgetMilliseconds
+        budgetMilliseconds: Int = AX.traversalBudgetMilliseconds,
+        extraRoots: [AXUIElement] = []
     ) -> AXSnapshot {
         _ = appElement
         let start = DispatchTime.now().uptimeNanoseconds
@@ -89,6 +137,10 @@ public enum AXSnapshotReader {
         let nodeLimit = max(1, min(maxNodes, AX.maxNodes))
 
         var queue: [(element: AXUIElement, depth: Int)] = [(window, 0)]
+        for root in extraRoots where !CFEqual(root, window) {
+            AXUIElementSetMessagingTimeout(root, AX.messagingTimeout)
+            queue.append((root, 0))
+        }
         var head = 0
         var visited = 0
         var truncated = false
@@ -158,7 +210,17 @@ public enum AXSnapshotReader {
             if isInteractive {
                 let title = clip(inlineTitle, 200)
                 let value = clip(inlineValue, 400)
-                if !title.isEmpty || !value.isEmpty {
+                let state = stateTokens(element: element, role: role, secure: secure, value: rawValue)
+                let actions = AX.actions(of: element)
+                let selected = AX.boolAttribute(element, AX.selectedAttr)
+                let expanded = AX.boolAttribute(element, AX.expandedAttr)
+                    ?? (role == "AXDisclosureTriangle"
+                        ? AX.intAttribute(element, AX.disclosureLevelAttr).map { $0 > 0 }
+                        : nil)
+                let checked = checkedState(element: element, role: role, secure: secure, value: rawValue)
+                if !title.isEmpty || !value.isEmpty || !actions.isEmpty
+                    || selected != nil || expanded != nil || checked != nil
+                    || (role == "AXMenuItem" && !state.isEmpty) {
                     interactive.append(
                         AXCandidate(
                             element: element,
@@ -169,7 +231,12 @@ public enum AXSnapshotReader {
                             frame: frame,
                             isSecure: secure,
                             order: order,
-                            interactive: true
+                            interactive: true,
+                            state: state,
+                            actions: actions,
+                            selected: selected,
+                            expanded: expanded,
+                            checked: checked
                         )
                     )
                     order += 1
@@ -229,6 +296,65 @@ public enum AXSnapshotReader {
         default:
             return false
         }
+    }
+
+    /// Checked state when Accessibility exposes it: AXMenuItemMarkChar for
+    /// menu items (an empty mark means unchecked), or the live AXValue for
+    /// checkboxes and radio buttons. Other roles and secure fields return nil.
+    public static func checkedState(
+        element: AXUIElement,
+        role: String,
+        secure: Bool,
+        value: Any?
+    ) -> Bool? {
+        guard !secure else { return nil }
+        if let mark = AX.stringAttribute(element, AX.markCharAttr) {
+            return !mark.isEmpty
+        }
+        guard role == "AXCheckBox" || role == "AXRadioButton" else { return nil }
+        if let number = value as? NSNumber { return number.boolValue }
+        if let flag = value as? Bool { return flag }
+        if let text = value as? String {
+            let lowered = text.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            if lowered == "1" || lowered == "true" || lowered == "on" || lowered == "yes" { return true }
+            if lowered == "0" || lowered == "false" || lowered == "off" || lowered == "no" { return false }
+        }
+        return nil
+    }
+
+    /// Compact structural state from the live element. Used for choice and
+    /// toggle evidence and shown beside menu items/checkboxes in a read.
+    public static func stateTokens(
+        element: AXUIElement,
+        role: String,
+        secure: Bool,
+        value: Any?
+    ) -> String {
+        guard !secure else { return "" }
+        var tokens: [String] = []
+        if !AX.isEnabled(element) { tokens.append("disabled") }
+        if let mark = AX.stringAttribute(element, AX.markCharAttr), !mark.isEmpty {
+            tokens.append("checked")
+        }
+        if AX.boolAttribute(element, AX.selectedAttr) == true { tokens.append("selected") }
+        if AX.boolAttribute(element, AX.expandedAttr) == true { tokens.append("expanded") }
+        if AX.intAttribute(element, AX.disclosureLevelAttr).map({ $0 > 0 }) == true,
+           !tokens.contains("expanded") {
+            tokens.append("expanded")
+        }
+        if role == "AXCheckBox" || role == "AXRadioButton" {
+            let on: Bool?
+            if let number = value as? NSNumber { on = number.boolValue }
+            else if let flag = value as? Bool { on = flag }
+            else if let text = value as? String {
+                let lowered = text.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                if lowered == "1" || lowered == "true" || lowered == "on" { on = true }
+                else if lowered == "0" || lowered == "false" || lowered == "off" { on = false }
+                else { on = nil }
+            } else { on = nil }
+            if let on { tokens.append(on ? "on" : "off") }
+        }
+        return tokens.joined(separator: ",")
     }
 
     public static func isTextRole(_ role: String) -> Bool {
@@ -298,6 +424,8 @@ public enum AXSnapshotReader {
 public final class ScreenReader {
     private let store: ElementStore
     private let exclusions: PrivacyExclusions
+    private var readSerial: UInt64 = 0
+    private let tokenNonce: UInt64 = UInt64.random(in: 1...UInt64.max)
 
     public init(store: ElementStore, exclusions: PrivacyExclusions = PrivacyExclusions()) {
         self.store = store
@@ -383,29 +511,52 @@ public final class ScreenReader {
                 frame: candidate.frame,
                 isSecure: candidate.isSecure,
                 window: snapshot.window,
-                pid: snapshot.pid
+                pid: snapshot.pid,
+                state: candidate.state,
+                actions: candidate.actions,
+                selected: candidate.selected,
+                expanded: candidate.expanded,
+                checked: candidate.checked
             )
         }
         let elements: [[String: Any]] = snapshot.candidates.enumerated().map { index, candidate in
-            [
+            var element: [String: Any] = [
                 "id": index + 1,
                 "role": candidate.role,
                 "title": candidate.title,
                 "value": candidate.value,
+                "current_value": candidate.value,
+                "actions": candidate.actions,
                 "x": Int(candidate.frame.origin.x.rounded()),
                 "y": Int(candidate.frame.origin.y.rounded()),
                 "w": Int(candidate.frame.width.rounded()),
                 "h": Int(candidate.frame.height.rounded()),
+                "state": candidate.state,
             ]
+            if let selected = candidate.selected { element["selected"] = selected }
+            if let expanded = candidate.expanded { element["expanded"] = expanded }
+            if let checked = candidate.checked { element["checked"] = checked }
+            return element
         }
 
+        let windowIdentity = WindowIdentity.make(pid: snapshot.pid, window: snapshot.window)
+        readSerial &+= 1
+        if readSerial == 0 { readSerial = 1 }
+        let issued = TargetTokenPolicy.issue(
+            nonce: tokenNonce,
+            readSerial: readSerial,
+            processID: snapshot.pid,
+            windowIdentity: windowIdentity,
+            observationGeneration: generation
+        )
         store.replace(
             entries: entries,
             pid: snapshot.pid,
             appName: snapshot.appName,
             windowTitle: snapshot.windowTitle,
             window: snapshot.window,
-            generation: generation
+            generation: generation,
+            issuedTargetToken: issued
         )
         let focusedID = focused.flatMap { element in
             entries.first { !$0.isSecure && CFEqual($0.element, element) }?.id
@@ -413,12 +564,16 @@ public final class ScreenReader {
         let text = Self.perceivedText(
             ax: snapshot.text, focusedID: focusedID, ocrLines: snapshot.hasSecureField ? [] : ocrLines
         )
-        return ToolResults.success([
+        var output: [String: Any] = [
             "app": snapshot.appName,
             "title": snapshot.windowTitle,
+            "window_identity": windowIdentity,
+            "target_token": issued.token,
             "elements": elements,
             "text": text,
-        ])
+        ]
+        if let focusedID { output["focused"] = focusedID }
+        return ToolResults.success(output)
     }
 
     package static func perceivedText(ax: String, focusedID: Int?, ocrLines: [PerceptionOCRLine]) -> String {

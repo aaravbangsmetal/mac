@@ -742,7 +742,7 @@ enum BrowserBridgeChecks {
 
         check("browser.identity.validation") {
             let current = BrowserIdentity(tabId: 7, documentId: "doc-1", snapshotId: 3)
-            func validate(_ expected: BrowserExpected, requiresRef: Bool = true) -> BrowserIdentityCheck {
+            func validate(_ expected: BrowserExpected, requiresRef: Bool = true) -> MacKit.BrowserIdentityCheck {
                 BrowserIdentityValidator.validate(expected: expected, current: current, requiresRef: requiresRef)
             }
             try expectEqual(
@@ -1056,6 +1056,219 @@ enum BrowserBridgeChecks {
             try relayInput.fileHandleForWriting.close()
             await serveTask.value
             try expect(!fm.fileExists(atPath: temp.socket.path), "socket removed after timeout cleanup")
+        }
+
+        check("browser.tab.references") {
+            let main = TabSummary(
+                appName: "Browser", windowTitle: "Main", tabTitle: "Cats",
+                isSelected: true, pid: 20, windowIndex: 0, tabIndex: 0
+            )
+            let docs = TabSummary(
+                appName: "Browser", windowTitle: "Docs", tabTitle: "Cats",
+                isSelected: false, pid: 20, windowIndex: 1, tabIndex: 0
+            )
+            let notes = TabSummary(
+                appName: "Notes", windowTitle: "Home", tabTitle: "Todo",
+                isSelected: false, pid: 10, windowIndex: 0, tabIndex: 0
+            )
+            var index = TabReferenceIndex()
+            var next = 1
+            let first = index.issue(for: [main, docs], next: &next)
+            try expectEqual(first.map(\.reference), ["tab-1", "tab-2"], "references issued in listing order")
+            try expectEqual(index.tab(for: "tab-2"), docs, "reference resolves the exact cross-window tab")
+            try expect(index.tab(for: "tab-9") == nil, "unknown reference resolves to nil")
+            let second = index.issue(for: [notes], next: &next)
+            try expectEqual(second.map(\.reference), ["tab-3"], "references are never reused")
+            try expect(index.tab(for: "tab-1") == nil, "old reference expires after a newer listing")
+            try expectEqual(index.tab(for: "tab-3"), notes, "latest listing resolves")
+            try expectEqual(
+                TabLogic.referenceDigest(first),
+                "[tab-1] Browser — Main: Cats (selected)\n[tab-2] Browser — Docs: Cats",
+                "reference digest includes refs in listing order"
+            )
+            try expectEqual(TabLogic.referenceDigest(first, limit: 1), "[tab-1] Browser — Main: Cats (selected)", "reference digest respects limit")
+            try expectEqual(TabLogic.referenceDigest([], limit: 3), "", "empty reference digest")
+
+            let mainMoved = TabSummary(
+                appName: "Browser", windowTitle: "Main", tabTitle: "Cats",
+                isSelected: true, pid: 20, windowIndex: 1, tabIndex: 0
+            )
+            let docsMoved = TabSummary(
+                appName: "Browser", windowTitle: "Docs", tabTitle: "Cats",
+                isSelected: false, pid: 20, windowIndex: 0, tabIndex: 0
+            )
+            try expectEqual(
+                TabLogic.locate(docs, in: [mainMoved, docsMoved]),
+                docsMoved,
+                "window title grounds a tab after window order changes"
+            )
+            try expectEqual(
+                TabLogic.locate(main, in: [mainMoved, docsMoved]),
+                mainMoved,
+                "selected window grounds after reorder"
+            )
+            let sameA = TabSummary(
+                appName: "Browser", windowTitle: "Same", tabTitle: "Inbox",
+                isSelected: false, pid: 30, windowIndex: 0, tabIndex: 0
+            )
+            let sameB = TabSummary(
+                appName: "Browser", windowTitle: "Same", tabTitle: "Inbox",
+                isSelected: false, pid: 30, windowIndex: 1, tabIndex: 0
+            )
+            let renamedTarget = TabSummary(
+                appName: "Browser", windowTitle: "Old", tabTitle: "Inbox",
+                isSelected: false, pid: 30, windowIndex: 5, tabIndex: 0
+            )
+            try expect(TabLogic.locate(renamedTarget, in: [sameA, sameB]) == nil, "duplicate titles without unique position refuse to guess")
+            let otherProcess = TabSummary(
+                appName: "Browser", windowTitle: "Main", tabTitle: "Cats",
+                isSelected: false, pid: 99, windowIndex: 0, tabIndex: 0
+            )
+            try expect(TabLogic.locate(main, in: [otherProcess]) == nil, "different process never grounds")
+            try expectEqual(
+                TabLogic.bestMatch(in: [main, docs], appName: "Browser", tabTitleContains: "Cats", windowTitleContains: "Docs"),
+                docs,
+                "window filter disambiguates duplicate titles"
+            )
+        }
+
+        check("browser.tab.focus.verification") {
+            let target = TabSummary(
+                appName: "Browser", windowTitle: "Main", tabTitle: "Cats",
+                isSelected: true, pid: 20, windowIndex: 0, tabIndex: 0
+            )
+            let sibling = TabSummary(
+                appName: "Browser", windowTitle: "Main", tabTitle: "Dogs",
+                isSelected: true, pid: 20, windowIndex: 0, tabIndex: 1
+            )
+            func observation(
+                pid: pid_t? = 20,
+                focused: Bool = true
+            ) -> TabFocusObservation {
+                TabFocusObservation(
+                    frontmostPid: pid,
+                    focusedWindowMatchesTarget: focused,
+                    selectedTab: target
+                )
+            }
+            func observation(
+                selected: TabSummary?,
+                pid: pid_t? = 20,
+                focused: Bool = true
+            ) -> TabFocusObservation {
+                TabFocusObservation(
+                    frontmostPid: pid,
+                    focusedWindowMatchesTarget: focused,
+                    selectedTab: selected
+                )
+            }
+            try expectEqual(TabGrounding.evaluate(target: target, observation: observation()), .focused, "selected, frontmost and focused")
+            try expectEqual(TabGrounding.evaluate(target: target, observation: observation(selected: nil)), .tabMissing, "missing selected tab")
+            try expectEqual(TabGrounding.evaluate(target: target, observation: observation(selected: sibling)), .tabNotSelected, "sibling tab is not the target")
+            try expectEqual(TabGrounding.evaluate(target: target, observation: observation(pid: 99)), .appNotFrontmost, "other app frontmost")
+            try expectEqual(TabGrounding.evaluate(target: target, observation: observation(focused: false)), .wrongWindow, "another window focused")
+
+            let policy = TabRecoveryPolicy(maxAttempts: 3)
+            try expect(!policy.shouldRetry(after: .focused, attempt: 1), "focused does not retry")
+            try expect(policy.shouldRetry(after: .tabNotSelected, attempt: 1), "not selected retries")
+            try expect(policy.shouldRetry(after: .appNotFrontmost, attempt: 2), "not frontmost retries")
+            try expect(!policy.shouldRetry(after: .wrongWindow, attempt: 3), "retry budget is bounded")
+            try expectEqual(TabRecoveryPolicy(maxAttempts: 0).maxAttempts, 1, "attempt count clamps to one")
+            let recovered = TabSelectionResult(
+                selected: true, focused: true, state: .focused, failure: nil, tab: target, attempts: 2
+            )
+            try expect(recovered.verified && recovered.recovered, "second attempt marks recovered")
+            let failed = TabSelectionResult(
+                selected: true, focused: false, state: .wrongWindow, failure: .notFocused, tab: target, attempts: 3
+            )
+            try expect(!failed.verified, "unfocused selection is not verified")
+        }
+
+        check("browser.tab.identity.verification") {
+            let snapshot = DOMSnapshot(
+                url: "https://example.com/search",
+                title: "Example Search",
+                tabId: 7,
+                documentId: "doc-1",
+                snapshotId: 3
+            )
+            try expectEqual(
+                TabLogic.verifySnapshotIdentity(snapshot: snapshot, expectedTabTitle: "Example Search"),
+                .verified,
+                "matching title and identity verify"
+            )
+            try expectEqual(
+                TabLogic.verifySnapshotIdentity(snapshot: snapshot, expectedTabTitle: "Other Page"),
+                .titleMismatch,
+                "different tab title is a mismatch"
+            )
+            let noTab = DOMSnapshot(url: "https://example.com", title: "Example Search", snapshotId: 1)
+            try expectEqual(
+                TabLogic.verifySnapshotIdentity(snapshot: noTab, expectedTabTitle: "Example Search"),
+                .missingIdentity,
+                "missing tab identity is refused"
+            )
+            let noDocument = DOMSnapshot(url: "https://example.com", title: "Example Search", tabId: 7, snapshotId: 1)
+            try expectEqual(
+                TabLogic.verifySnapshotIdentity(snapshot: noDocument, expectedTabTitle: "Example Search"),
+                .missingIdentity,
+                "missing document identity is refused"
+            )
+            try expectEqual(
+                TabLogic.verifySnapshotIdentity(snapshot: snapshot, expectedTabTitle: ""),
+                .verified,
+                "empty Accessibility title does not contradict identity"
+            )
+            try expect(TabLogic.titlesMatch("Example Sea…", "Example Search"), "truncated title matches")
+            try expect(TabLogic.titlesMatch("Inbox", "Inbox - Mail"), "word-boundary prefix matches")
+            try expect(TabLogic.titlesMatch("Café", "cafe"), "case and diacritics fold")
+            try expect(!TabLogic.titlesMatch("Cats", "Catsup"), "mid-word prefix does not match")
+            try expect(TabLogic.shouldRetryIdentityVerification(.titleMismatch, attempt: 1, maxAttempts: 2), "mismatch retries once")
+            try expect(!TabLogic.shouldRetryIdentityVerification(.titleMismatch, attempt: 2, maxAttempts: 2), "identity retry is bounded")
+            try expect(!TabLogic.shouldRetryIdentityVerification(.missingIdentity, attempt: 1, maxAttempts: 2), "missing identity is not retried")
+            try expect(TabLogic.shouldRetryIdentityVerification(.windowUnfocused, attempt: 1, maxAttempts: 2), "unfocused window retries")
+            try expect(TabLogic.shouldRetryIdentityVerification(.tabChanged, attempt: 1, maxAttempts: 2), "changed active tab retries")
+        }
+
+        check("browser.tab.status.window") {
+            let json = #"{"id":1,"ok":true,"result":{"connected":true,"host":"h","version":"0.2.0","hasActiveTab":true,"activePage":true,"windowFocused":true,"activeTab":{"tabId":7,"windowId":3,"url":"https://example.com","title":"Example"}}}"#
+            let service = BrowserBridgeService(transport: { _ in Data(json.utf8) })
+            let probe = await service.probeActiveTab(timeoutMilliseconds: 500)
+            try expectEqual(
+                probe,
+                BrowserActiveTabProbe(tabId: 7, title: "Example", windowId: 3, windowFocused: true),
+                "probe decodes tab and window focus"
+            )
+            let unfocusedJSON = json.replacingOccurrences(of: "\"windowFocused\":true", with: "\"windowFocused\":false")
+            let unfocused = await BrowserBridgeService(transport: { _ in Data(unfocusedJSON.utf8) })
+                .probeActiveTab(timeoutMilliseconds: 500)
+            try expectEqual(unfocused?.windowFocused, false, "unfocused window is reported")
+            let failed = await BrowserBridgeService(transport: { _ in
+                Data(#"{"id":1,"ok":false,"error":{"code":"bridge_error","message":"failed"}}"#.utf8)
+            }).probeActiveTab(timeoutMilliseconds: 500)
+            try expect(failed == nil, "failed probe returns nil")
+            let older = try JSONDecoder().decode(
+                BrowserStatusResult.self,
+                from: Data(#"{"connected":true,"hasActiveTab":true,"activePage":false,"activeTab":{"tabId":7}}"#.utf8)
+            )
+            try expect(older.windowFocused == nil && older.activeTab?.windowId == nil, "older extension status still decodes")
+        }
+
+        check("browser.tab.select.arguments") {
+            let invalid: [[String: Any]] = [
+                [:],
+                ["title": ""],
+                ["ref": ""],
+                ["ref": 4],
+                ["title": "Example", "app": 5],
+                ["title": "Example", "window": 5],
+                ["title": "Example", "ref": 7],
+            ]
+            for arguments in invalid {
+                let result = await ExtraTools.browserTabSelect(ToolArguments(arguments))
+                try expect(!result.ok, "invalid tab select arguments are rejected")
+                try expectEqual(result.error, "bad_arguments", "invalid tab select error code")
+            }
         }
     }
 

@@ -59,6 +59,21 @@ public enum VoiceRouting {
         return message
     }
 
+    /// Spoken instant commands that would act on the desktop are never
+    /// executed directly by the app. They become an ordinary engine request
+    /// so the local gate and tool catalog decide whether any action runs.
+    public static func requestText(for action: VoiceCommandAction) -> String? {
+        switch action {
+        case .openApp(let name):
+            let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+            return trimmed.isEmpty ? nil : "open \(trimmed)"
+        case .scroll(let direction):
+            return "scroll \(direction.rawValue)"
+        case .endSession, .interrupt, .hideNotch, .showNotch, .ignore:
+            return nil
+        }
+    }
+
     /// Maps a local command to the coordinator's action.
     public static func action(for command: InstantCommand) -> VoiceCommandAction {
         switch command {

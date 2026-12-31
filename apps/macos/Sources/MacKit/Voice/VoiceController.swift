@@ -160,15 +160,32 @@ public final class VoiceController {
         }
     }
 
+    /// Builds the router the listening session uses from persisted
+    /// preferences. Kept on the controller so checks can verify the production
+    /// preference key and selection without opening the microphone.
+    public static func makeBackendRouter(
+        preferences: VoicePreferences,
+        installer: SpeechModelInstaller,
+        localeIdentifier: String,
+        appleOnDeviceAvailable: Bool
+    ) -> SpeechBackendRouter {
+        SpeechBackendRouter(
+            installer: installer,
+            preference: preferences.speechEngine,
+            locale: localeIdentifier,
+            appleOnDeviceAvailable: appleOnDeviceAvailable
+        )
+    }
+
     private func prepareAndStartSession(token: Int) async {
         let preferences = VoicePreferences(defaults: defaults)
         let language = storedLanguage()
         let localeID = Self.recognizerLocale(for: language).identifier
         let appleAvailable = AppleSpeechBackend.appleOnDeviceAvailable(localeIdentifier: localeID)
-        let router = SpeechBackendRouter(
+        let router = Self.makeBackendRouter(
+            preferences: preferences,
             installer: installer,
-            preference: preferences.speechEngine,
-            locale: localeID,
+            localeIdentifier: localeID,
             appleOnDeviceAvailable: appleAvailable
         )
         self.router = router

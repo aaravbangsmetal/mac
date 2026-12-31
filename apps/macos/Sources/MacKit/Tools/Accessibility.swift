@@ -37,6 +37,14 @@ public enum AX {
     public static let selectedAttr = "AXSelected"
     public static let markCharAttr = "AXMenuItemMarkChar"
     public static let identifierAttr = "AXIdentifier"
+    public static let roleDescriptionAttr = "AXRoleDescription"
+    public static let enabledAttr = "AXEnabled"
+    public static let menuBarAttr = "AXMenuBar"
+    public static let menuAttr = "AXMenu"
+    public static let visibleChildrenAttr = "AXVisibleChildren"
+    public static let verticalScrollBarAttr = "AXVerticalScrollBar"
+    public static let horizontalScrollBarAttr = "AXHorizontalScrollBar"
+    public static let orientationAttr = "AXOrientation"
     public static let closeButtonAttr = "AXCloseButton"
     public static let pressAction = kAXPressAction as String
     public static let raiseAction = kAXRaiseAction as String
@@ -79,6 +87,13 @@ public enum AX {
         guard let value = copyAttribute(element, attribute) else { return nil }
         if let number = value as? NSNumber { return number.intValue }
         return value as? Int
+    }
+
+    public static func doubleAttribute(_ element: AXUIElement, _ attribute: String) -> Double? {
+        guard let value = copyAttribute(element, attribute) else { return nil }
+        if let number = value as? NSNumber { return number.doubleValue }
+        if let string = value as? String { return Double(string) }
+        return nil
     }
 
     public static func elementAttribute(_ element: AXUIElement, _ attribute: String) -> AXUIElement? {
@@ -156,6 +171,20 @@ public enum AX {
         var names: CFArray?
         guard AXUIElementCopyActionNames(element, &names) == .success, let names else { return [] }
         return (names as? [String]) ?? []
+    }
+
+    public static func subrole(of element: AXUIElement) -> String? {
+        stringAttribute(element, subroleAttr)
+    }
+
+    public static func isEnabled(_ element: AXUIElement) -> Bool {
+        boolAttribute(element, enabledAttr) ?? true
+    }
+
+    /// Structural menu and popover containers. They are not controls, but
+    /// their children are reachable only when the parent is open.
+    public static func isTransientContainerRole(_ role: String) -> Bool {
+        role == "AXMenu" || role == "AXMenuBar" || role == "AXPopover"
     }
 
     public static func supportsPress(_ element: AXUIElement) -> Bool {

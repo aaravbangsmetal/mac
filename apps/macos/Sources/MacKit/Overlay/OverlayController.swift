@@ -16,6 +16,7 @@ public final class OverlayController {
     private let marks = MarkOverlay()
     private let numbers = NumberOverlay()
     private let regionSelector = RegionSelector()
+    private let annotations = OverlayAnnotationOverlay()
 
     /// Last known cursor position in global top-left screen points. Kept
     /// while hidden so the next glide starts where Mac left off.
@@ -25,6 +26,7 @@ public final class OverlayController {
 
     private init() {
         let bridge = OverlayBridge.shared
+        bridge.clickHandler = { [weak self] point in self?.click(at: point) }
         bridge.pointHandler = { [weak self] x, y, label in
             self?.point(to: CGPoint(x: x, y: y), label: label)
         }
@@ -43,6 +45,12 @@ public final class OverlayController {
         bridge.selectRegionHandler = { [weak self] timeoutMs in
             guard let self else { return ["selected": false, "status": "cancelled"] }
             return await self.selectRegion(timeoutMs: timeoutMs)
+        }
+        OverlayAnnotationBridge.shared.handler = { [weak self] command in
+            guard let self else {
+                return .failure(ToolErrorCode.unsupported, "Overlay annotations are unavailable.")
+            }
+            return self.annotations.perform(command)
         }
     }
 
@@ -147,6 +155,42 @@ public final class OverlayController {
         cursor.hide()
     }
 
+    /// Feedback and cleanup when physical user input takes over and cancels
+    /// the active turn. Stops the cursor glide, plays a brief cancel dip on
+    /// the cursor and hides it, cancels any active region selection, ends a
+    /// streaming answer card, and clears transient marks and numbered targets.
+    ///
+    /// User annotations are intentionally preserved, including an active
+    /// annotation text editor, because the same physical input may be the user
+    /// editing them. Use `clearEphemeral()` for full session cleanup, or
+    /// `cancelTransientInteractions()` when only region selection and the
+    /// annotation editor should be released.
+    public func interruptForUserInput() {
+        glideTask?.cancel()
+        glideTask = nil
+        hideTask?.cancel()
+        hideTask = nil
+        if cursor.isShown {
+            cursor.cancelFeedback()
+            let delay = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion ? 80 : 200
+            hideTask = Task { @MainActor [weak self] in
+                do {
+                    try await Task.sleep(for: .milliseconds(delay))
+                } catch {
+                    return
+                }
+                guard let self, !Task.isCancelled else { return }
+                self.hideCursor()
+            }
+        } else {
+            cursor.hide()
+        }
+        regionSelector.cancel()
+        answerCard.finishStreaming()
+        marks.clear()
+        numbers.clear()
+    }
+
     // MARK: - Answer card
 
     /// Shows a completed answer in the floating card, replacing any previous
@@ -164,6 +208,7 @@ public final class OverlayController {
 
     /// Ends the current turn visually: the cursor goes away and an unfinished
     /// streaming card is dropped. A completed answer card stays for reading.
+    /// Annotations are independent user work and stay on screen.
     public func finishTurn() {
         hideCursor()
         answerCard.finishStreaming()
@@ -176,12 +221,15 @@ public final class OverlayController {
         marks.clear()
         numbers.clear()
         regionSelector.cancel()
+        annotations.clear()
     }
 
-    /// Cancels any active region selection. Called on interrupt and stop so a
-    /// crosshair overlay can never outlive its turn.
+    /// Cancels any active region selection and releases the annotation text
+    /// editor. Called on interrupt and stop so a crosshair overlay can never
+    /// outlive its turn; annotations themselves stay until removed.
     public func cancelTransientInteractions() {
         regionSelector.cancel()
+        annotations.finishEditingIfNeeded()
     }
 
     // MARK: - Marks and numbered targets
@@ -202,11 +250,12 @@ public final class OverlayController {
         }
     }
 
-    /// Clears drawn marks and numbered targets. Called by `clear_marks` and
-    /// when a fresh snapshot invalidates numbered references.
+    /// Clears drawn marks, numbered targets and annotations. Called by
+    /// `clear_marks` and when a fresh snapshot invalidates numbered references.
     public func clearMarks() {
         marks.clear()
         numbers.clear()
+        annotations.clear()
     }
 
     public func clearNumbers() {

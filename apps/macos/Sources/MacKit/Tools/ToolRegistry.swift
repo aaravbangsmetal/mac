@@ -54,6 +54,12 @@ public final class ToolRegistry: ToolExecuting {
         ) {
             return ToolResults.failure(failure.code, failure.message)
         }
+        if let token = context?.targetToken,
+           (name.hasPrefix("ui_") || name == "overlay_annotate" || name == "draw_mark"),
+           (arguments["target"] as? String)?.hasPrefix("#") == true,
+           !store.validateTargetToken(token, pid: observation.frontmostPID, generation: observation.generation) {
+            return ToolResults.failure(ToolErrorCode.targetChanged, "The observation expired. Read the screen again.")
+        }
         if let approval = context?.approval {
             if let failure = ActionPolicy.failure(
                 approval,
@@ -101,17 +107,17 @@ public final class ToolRegistry: ToolExecuting {
                 await ExtraTools.browserSelect(args)
             }
         case "browser_scroll":
-<<<<<<< HEAD
             return await browserCall(name: name, arguments: arguments, observation: observation, context: context) {
                 await ExtraTools.browserScroll(args)
             }
-=======
-            return await ExtraTools.browserScroll(args)
         case "browser_wait":
-            return await ExtraTools.browserWait(args)
+            return await browserCall(name: name, arguments: arguments, observation: observation, context: context) {
+                await ExtraTools.browserWait(args)
+            }
         case "browser_status":
-            return await ExtraTools.browserStatus()
->>>>>>> ec212301547464dd30fa769be07d7fac479fb625
+            return await browserCall(name: name, arguments: arguments, observation: observation, context: context) {
+                await ExtraTools.browserStatus()
+            }
         case "browser_tabs":
             return await browserCall(name: name, arguments: arguments, observation: observation, context: context) {
                 ExtraTools.browserTabs()
@@ -161,7 +167,7 @@ public final class ToolRegistry: ToolExecuting {
         case "app_open":
             return await AppTools.open(args)
         case "open_url":
-            return AppTools.openURL(args)
+            return await AppTools.openURL(args)
         case "app_list":
             return AppControlTools.listApps()
         case "app_close":
@@ -189,7 +195,7 @@ public final class ToolRegistry: ToolExecuting {
         case "ui_set_value":
             return await ui.setValue(args)
         case "ui_scroll":
-            return ui.scroll(args)
+            return await ui.scroll(args)
         case "ui_move":
             return ui.move(args)
         case "ui_toggle":
@@ -213,6 +219,13 @@ public final class ToolRegistry: ToolExecuting {
         case "cursor_point":
             return OverlayTools.cursorPoint(args)
         case "draw_text":
+            if args.has("x") || args.has("y") {
+                // A point is a one-point subject in global display coordinates.
+                return await OverlayTools.annotate(ToolArguments([
+                    "action": "add_text", "text": arguments["text"] ?? "",
+                    "x": arguments["x"] ?? NSNull(), "y": arguments["y"] ?? NSNull(), "w": 1, "h": 1,
+                ]), store: store)
+            }
             return OverlayTools.drawText(args)
         case "draw_mark":
             return OverlayTools.drawMark(args, store: store)
@@ -220,6 +233,8 @@ public final class ToolRegistry: ToolExecuting {
             return await OverlayTools.selectRegion(args)
         case "overlay_numbers":
             return OverlayTools.overlayNumbers(args, store: store)
+        case "overlay_annotate":
+            return await OverlayTools.annotate(args, store: store)
         case "clear_marks":
             return OverlayTools.clearMarks()
         case "clipboard_get":

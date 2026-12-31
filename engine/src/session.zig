@@ -556,7 +556,7 @@ pub const Engine = struct {
         // Record dispatch under the same lock as emission. A result can be
         // late or missing even if the app already performed the operation.
         if (!self.emitLocked(gen, ev)) return false;
-        self.agenda.blockActiveRestart();
+        if (!verify.safeToRestartAfter(name)) self.agenda.blockActiveRestart();
         self.agenda.noteEvent();
         return true;
     }
@@ -580,6 +580,7 @@ pub const Engine = struct {
             self.pending = null;
         }
         const id_copy = self.alloc.dupe(u8, id) catch return false;
+        if (kind == .permission) self.agenda.blockActiveRestart();
         self.pending = .{ .kind = kind, .id = id_copy, .turn = gen };
         return true;
     }
@@ -954,7 +955,13 @@ pub const Engine = struct {
             .independent => {},
         }
 
-        _ = self.interruptTurnLocked();
+        // Only an independent detour may return automatically. Explicit
+        // pause, stop, replacement and permission decisions never opt in.
+        if (self.interruptTurnLocked()) {
+            if (self.agenda.latest()) |prior| {
+                prior.return_after_detour = !prior.restart_blocked and prior.corrections == 0;
+            }
+        }
 
         var local_arena = std.heap.ArenaAllocator.init(self.alloc);
         defer local_arena.deinit();
@@ -1060,6 +1067,7 @@ pub const Engine = struct {
         if (self.agenda.active() == null) return false;
         self.cli_cache.invalidate();
         self.agenda.pauseActive();
+        for (self.agenda.tasks.items) |*paused| paused.return_after_detour = false;
         self.screen_map.clear();
         self.sendTurnDoneLocked(null, "cancelled");
         return true;
@@ -1424,6 +1432,14 @@ fn finishLocked(engine: *Engine, job: *TurnJob, status: []const u8, notice: ?Not
     engine.screen_map = job.screen_map;
     job.screen_map = old_map;
 
+    if (engine.agenda.latest()) |prior| {
+        const eligible = prior.return_after_detour;
+        prior.return_after_detour = false;
+        if (eligible and engine.session_open and std.mem.eql(u8, status, "ok") and !prior.restart_blocked) {
+            engine.handleAgendaIntentLocked(.resume_task, &.{});
+            return;
+        }
+    }
     engine.sendRestingStateLocked(job.gen);
 }
 
@@ -1559,13 +1575,13 @@ fn noteObservationId(job: *TurnJob, wire_id: []const u8) void {
     job.observation_id_len = n;
 }
 
-fn markVerifiedStep(engine: *Engine) void {
+fn markVerifiedStep(engine: *Engine, gen: u64) void {
     engine.mutex.lockUncancelable(engine.io);
     defer engine.mutex.unlock(engine.io);
-    if (!engine.closed) engine.agenda.noteVerifiedStep();
+    if (!engine.closed and engine.generation.isCurrent(gen)) engine.agenda.noteVerifiedStep();
 }
 
-fn noteScrollTarget(engine: *Engine, args_json: []const u8) void {
+fn noteScrollTarget(engine: *Engine, gen: u64, args_json: []const u8) void {
     var buf: [1024]u8 = undefined;
     var fba = std.heap.FixedBufferAllocator.init(&buf);
     const value = std.json.parseFromSliceLeaky(std.json.Value, fba.allocator(), args_json, .{}) catch return;
@@ -1589,7 +1605,7 @@ fn noteScrollTarget(engine: *Engine, args_json: []const u8) void {
     }
     engine.mutex.lockUncancelable(engine.io);
     defer engine.mutex.unlock(engine.io);
-    if (engine.closed) return;
+    if (engine.closed or !engine.generation.isCurrent(gen)) return;
     @memcpy(engine.scroll_dir_buf[0..direction.len], direction);
     engine.scroll_dir_len = direction.len;
     engine.scroll_amount = amount;
@@ -1711,6 +1727,7 @@ fn forceVerificationRead(
         return false;
     }
     _ = job.screen_map.updateFromOutput(outcome.output_json);
+    tracker.readScreen(outcome.output_json);
     noteObservationId(job, wire_id);
     const formatted = try formatScreenRead(arena, outcome.output_json);
     if (verify.semanticDigest(arena, outcome.output_json)) |digest| {
@@ -1989,8 +2006,8 @@ fn executeSkill(
                     .steps_total = prepared.len,
                 };
             }
-            markVerifiedStep(engine);
-            if (std.mem.eql(u8, step.op, "ui_scroll")) noteScrollTarget(engine, step.args_json);
+            markVerifiedStep(engine, gen);
+            if (std.mem.eql(u8, step.op, "ui_scroll")) noteScrollTarget(engine, gen, step.args_json);
         }
         if (std.mem.eql(u8, step.op, "screen_read")) {
             _ = job.screen_map.updateFromOutput(outcome.output_json);
@@ -2103,8 +2120,8 @@ fn runLocalTurn(job: *TurnJob) void {
                     failTurn(job, "unverified", "The action could not be verified.", null);
                     return;
                 }
-                markVerifiedStep(engine);
-                if (std.mem.eql(u8, step.tool, "ui_scroll")) noteScrollTarget(engine, step.args_json);
+                markVerifiedStep(engine, gen);
+                if (std.mem.eql(u8, step.tool, "ui_scroll")) noteScrollTarget(engine, gen, step.args_json);
             }
             if (std.mem.eql(u8, step.tool, "screen_read")) {
                 _ = job.screen_map.updateFromOutput(outcome.output_json);
@@ -2404,6 +2421,9 @@ fn runTurn(job: *TurnJob) void {
 
         engine.sendState(gen, .acting);
 
+        // A model cannot have seen a read or a changed hierarchy from
+        // earlier in its own batch. Keep one result per requested call.
+        var needs_replan = false;
         for (response.tool_calls) |call| {
             if (isCancelled(engine, gen)) return;
             if (!budget.startToolCall()) {
@@ -2431,6 +2451,16 @@ fn runTurn(job: *TurnJob) void {
                 }
                 continue;
             }
+
+            const desktop_change = verify.expectation(call.name, args_json, null).mutating;
+            if (needs_replan and desktop_change) {
+                if (!appendToolMessage(job, call.id, call.name, false, "Error: stale_plan. Inspect the new observation before choosing a dependent action.", null)) {
+                    failTurn(job, oom_notice.code, oom_notice.message, null);
+                    return;
+                }
+                continue;
+            }
+            if (desktop_change or std.mem.eql(u8, call.name, "screen_read") or std.mem.eql(u8, call.name, "browser_snapshot")) needs_replan = true;
 
             // Never replay a write whose dispatch was sent but effect is
             // unknown (check before the generic repeated-call guard so the
@@ -2593,12 +2623,13 @@ fn runTurn(job: *TurnJob) void {
                     if (action_idx) |idx| tracker.resolve(idx, eff);
                     effect_note = verify.formatNote(eff, &note_buf);
                     if (eff.status == .verified) {
-                        markVerifiedStep(engine);
-                        if (std.mem.eql(u8, call.name, "ui_scroll")) noteScrollTarget(engine, args_json);
+                        markVerifiedStep(engine, gen);
+                        if (std.mem.eql(u8, call.name, "ui_scroll")) noteScrollTarget(engine, gen, args_json);
                     }
                 }
                 if (std.mem.eql(u8, call.name, "screen_read")) {
                     _ = job.screen_map.updateFromOutput(outcome.output_json);
+                    tracker.readScreen(outcome.output_json);
                     noteObservationId(job, wire_id);
                     if (verify.semanticDigest(arena, outcome.output_json)) |digest| {
                         last_digest = digest;
@@ -2630,7 +2661,7 @@ fn runTurn(job: *TurnJob) void {
                     }
                 } else {
                     if (std.mem.eql(u8, call.name, "browser_snapshot")) {
-<<<<<<< HEAD
+                        _ = job.screen_map.updateFromBrowserOutput(outcome.output_json);
                         if (verify.semanticDigest(arena, outcome.output_json)) |digest| {
                             last_digest = digest;
                             if (loop_detector.observe(digest)) {
@@ -2639,20 +2670,14 @@ fn runTurn(job: *TurnJob) void {
                             }
                             _ = tracker.observe(digest);
                         }
+                    } else if (is_browser_action) {
+                        job.screen_map.clearBrowser();
                     }
                     const content = if (effect_note.len > 0)
                         (std.fmt.allocPrint(arena, "{s}\n{s}", .{ outcome.output_json, effect_note }) catch outcome.output_json)
                     else
                         outcome.output_json;
                     if (!appendToolMessage(job, call.id, call.name, true, content, null)) {
-=======
-                        _ = job.screen_map.updateFromBrowserOutput(outcome.output_json);
-                    } else if (is_browser_action) {
-                        // Actions bump the snapshot version and clear refs.
-                        job.screen_map.clearBrowser();
-                    }
-                    if (!appendToolMessage(job, call.id, call.name, true, outcome.output_json, null)) {
->>>>>>> ec212301547464dd30fa769be07d7fac479fb625
                         failTurn(job, oom_notice.code, oom_notice.message, null);
                         return;
                     }
@@ -2894,6 +2919,7 @@ fn formatScreenRead(arena: Allocator, output_json: []const u8) Allocator.Error![
                 const role = humanizeRole(arena, jsonString(el.get("role")) orelse "");
                 const etitle = jsonString(el.get("title")) orelse "";
                 const evalue = jsonString(el.get("value")) orelse "";
+                const state_text = jsonString(el.get("state")) orelse "";
                 const x = formatNumber(arena, jsonNumber(el.get("x")) orelse 0, "0");
                 const y = formatNumber(arena, jsonNumber(el.get("y")) orelse 0, "0");
                 const w = formatNumber(arena, jsonNumber(el.get("w")) orelse 0, "0");
@@ -2909,6 +2935,17 @@ fn formatScreenRead(arena: Allocator, output_json: []const u8) Allocator.Error![
                     try out.appendSlice(arena, " value \"");
                     appendEscapedText(&out, arena, evalue, 240);
                     try out.append(arena, '"');
+                }
+                if (state_text.len > 0) {
+                    try out.appendSlice(arena, " state ");
+                    appendEscapedText(&out, arena, state_text, 150);
+                }
+                for ([_][]const u8{ "enabled", "expanded", "selected", "focused", "checked", "actions", "choices" }) |key| {
+                    const state = el.get(key) orelse continue;
+                    if (state != .bool and state != .array) continue;
+                    const encoded = try std.json.Stringify.valueAlloc(arena, state, .{});
+                    try out.print(arena, " {s}=", .{key});
+                    appendEscapedText(&out, arena, encoded, 512);
                 }
                 try out.print(arena, " @ {s},{s} {s}x{s}\n", .{ x, y, w, h });
             }
@@ -3999,9 +4036,13 @@ const LoopHookCtx = struct { engine: *Engine, screens: [2][]const u8, reads: usi
 fn loopHook(ctx: ?*anyopaque, id: []const u8, name: []const u8, args: []const u8, msg_buf: []u8) bool {
     _ = args;
     const c: *LoopHookCtx = @ptrCast(@alignCast(ctx.?));
-    if (!std.mem.eql(u8, name, "screen_read")) return false;
-    const out = c.screens[c.reads % 2];
-    c.reads += 1;
+    const out: []const u8 = if (std.mem.eql(u8, name, "screen_read")) blk: {
+        const screen = c.screens[c.reads % 2];
+        c.reads += 1;
+        break :blk screen;
+    } else if (std.mem.eql(u8, name, "ui_keys")) blk: {
+        break :blk "{\"changed\":true,\"effect\":{\"dispatch\":\"sent\",\"status\":\"verified\",\"evidence\":\"window\",\"changed\":true}}";
+    } else return false;
     const msg = std.fmt.allocPrint(std.heap.page_allocator, "{{\"type\":\"tool.result\",\"id\":\"{s}\",\"ok\":true,\"output\":{s}}}", .{ id, out }) catch return false;
     defer std.heap.page_allocator.free(msg);
     if (msg.len + 1 > msg_buf.len) return false;
@@ -4151,7 +4192,7 @@ test "contract: stale tool.result from an earlier turn cannot advance the curren
     try testing.expectEqual(@as(usize, 1), script.calls);
 
     // Matching result advances the turn.
-    const fresh = try std.fmt.allocPrint(testing.allocator, "{{\"type\":\"tool.result\",\"id\":\"{s}\",\"ok\":true,\"output\":{{\"changed\":true}}}}", .{wire_id});
+    const fresh = try std.fmt.allocPrint(testing.allocator, "{{\"type\":\"tool.result\",\"id\":\"{s}\",\"ok\":true,\"output\":{{\"changed\":true,\"effect\":{{\"dispatch\":\"sent\",\"status\":\"verified\",\"evidence\":\"ax_value\",\"changed\":true}}}}}}", .{wire_id});
     defer testing.allocator.free(fresh);
     try testing.expect(engine.enqueueInbox(fresh));
     var advanced = false;
@@ -4631,7 +4672,9 @@ fn skillHook(ctx: ?*anyopaque, id: []const u8, name: []const u8, args: []const u
         c.last_step_args_len = n;
     }
     var out: []const u8 = "{\"changed\":true}";
-    if (std.mem.eql(u8, name, "skills_get")) {
+    if (std.mem.eql(u8, name, "ui_set_value") or std.mem.eql(u8, name, "ui_press")) {
+        out = "{\"changed\":true,\"effect\":{\"dispatch\":\"sent\",\"status\":\"verified\",\"evidence\":\"ax_value\",\"changed\":true}}";
+    } else if (std.mem.eql(u8, name, "skills_get")) {
         c.skill_reads += 1;
         out = c.steps_json;
     } else if (std.mem.eql(u8, name, "screen_read")) {
@@ -4876,4 +4919,130 @@ test "notes_get is allowed without confirmation and untrusted note text reaches 
     try testing.expectEqual(@as(usize, 1), countOccurrences(pumpToolNames(&res), "notes_get"));
     try testing.expectEqual(@as(usize, 0), res.confirms);
     try testing.expect(std.mem.indexOf(u8, script.lastTool(), "note") != null);
+}
+
+// These fixtures drive the real inbox, gate, provider loop and tool dispatch.
+// Only the provider and desktop are simulated. The provider must get each new
+// reference from the message it actually received.
+const DiscoveryFixture = struct {
+    parent: []const u8,
+    choice: []const u8,
+    role: []const u8,
+    missing: bool = false,
+    phase: usize = 0,
+    pressed: usize = 0,
+    selected: usize = 0,
+    reads: usize = 0,
+    saw_final: bool = false,
+    var current: *DiscoveryFixture = undefined;
+
+    fn call(ctx: *const providers.Context, id: []const u8, name: []const u8, arguments: []const u8) providers.Error!providers.Response {
+        const calls = try ctx.alloc.alloc(providers.ToolCall, 1);
+        calls[0] = .{ .id = id, .name = name, .arguments = arguments };
+        return .{ .text = "", .tool_calls = calls };
+    }
+    fn provider(ctx: *const providers.Context) providers.Error!providers.Response {
+        const f = current;
+        const last = ctx.messages[ctx.messages.len - 1];
+        const id = try std.fmt.allocPrint(ctx.alloc, "s{d}", .{ctx.messages.len});
+        if (last.role != .tool or !std.mem.eql(u8, last.tool_name, "screen_read")) return call(ctx, id, "screen_read", "{}");
+        const expected = if (f.phase == 1) f.choice else f.parent;
+        var lines = std.mem.splitScalar(u8, last.text, '\n');
+        while (lines.next()) |line| {
+            if (!std.mem.startsWith(u8, line, "#") or std.mem.indexOf(u8, line, expected) == null) continue;
+            const end = std.mem.indexOfScalar(u8, line, ' ') orelse continue;
+            if (f.phase == 2) {
+                if (std.mem.indexOf(u8, line, f.choice) == null) return error.ProviderError;
+                f.saw_final = true;
+                return .{ .text = "Verified.", .tool_calls = &.{} };
+            }
+            const args = try std.json.Stringify.valueAlloc(ctx.alloc, .{ .target = line[0..end] }, .{});
+            return call(ctx, id, "ui_press", args);
+        }
+        return .{ .text = "Which available choice should I use?", .tool_calls = &.{} };
+    }
+    fn desktop(_: ?*anyopaque, id: []const u8, name: []const u8, args: []const u8, buf: []u8) bool {
+        const f = current;
+        var mem = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+        defer mem.deinit();
+        const a = mem.allocator();
+        var output: []const u8 = undefined;
+        if (std.mem.eql(u8, name, "screen_read")) {
+            f.reads += 1;
+            const Row = struct { id: usize, role: []const u8, title: []const u8, value: []const u8 = "", expanded: bool = false };
+            const parent = Row{ .id = f.reads * 13, .role = f.role, .title = f.parent, .expanded = f.phase == 1, .value = if (f.phase == 2) f.choice else "" };
+            const other = Row{ .id = 6, .role = "AXMenuItem", .title = "Unrelated" };
+            const choice = Row{ .id = f.reads * 19, .role = "AXMenuItem", .title = f.choice };
+            const rows: []const Row = if (f.phase == 1 and !f.missing) &[_]Row{ other, choice, parent } else &[_]Row{ parent, other };
+            output = std.json.Stringify.valueAlloc(a, .{ .app = "Fixture", .title = "Surface", .elements = @as([]const Row, rows) }, .{}) catch return false;
+        } else {
+            f.pressed += 1;
+            const expected = std.fmt.allocPrint(a, "#{d}", .{f.reads * @as(usize, if (f.phase == 0) 13 else 19)}) catch return false;
+            if (std.mem.indexOf(u8, args, expected) == null or f.phase >= 2 or (f.missing and f.phase == 1)) return false;
+            if (f.phase == 1) f.selected += 1;
+            f.phase += 1;
+            output = if (f.phase == 1) "{\"effect\":{\"status\":\"unknown\"}}" else "{\"effect\":{\"status\":\"verified\",\"evidence\":\"selection\"}}";
+        }
+        const payload = std.fmt.bufPrint(buf[0 .. buf.len - 1], "{{\"type\":\"tool.result\",\"id\":\"{s}\",\"ok\":true,\"output\":{s}}}", .{ id, output }) catch return false;
+        buf[payload.len] = 0;
+        return true;
+    }
+};
+test "discovery re-reads unfamiliar choices and stops when absent" {
+    providers.test_hook = DiscoveryFixture.provider;
+    defer providers.test_hook = null;
+    for ([_]DiscoveryFixture{
+        .{ .parent = "Effort", .choice = "Medium", .role = "AXPopUpButton" },
+        .{ .parent = "Papier", .choice = "Recyclé", .role = "AXDisclosureTriangle" },
+        .{ .parent = "表示", .choice = "一覧", .role = "AXMenuButton" },
+        .{ .parent = "Format", .choice = "Unavailable", .role = "AXMenuButton", .missing = true },
+    }) |variant| {
+        var f = variant;
+        DiscoveryFixture.current = &f;
+        const engine = try Engine.create(std.testing.allocator);
+        defer engine.destroy();
+        try std.testing.expect(engine.enqueueInbox("{\"type\":\"configure\",\"provider\":\"mock\"}"));
+        try std.testing.expect(engine.enqueueInbox("{\"type\":\"session.start\"}"));
+        try std.testing.expect(engine.enqueueInbox("{\"type\":\"user.final\",\"text\":\"adjust the requested setting\"}"));
+        const r = pumpEvents(engine, .{ .tool = DiscoveryFixture.desktop });
+        try std.testing.expectEqualStrings("ok", pumpTurnStatus(&r));
+        try std.testing.expectEqual(@as(usize, if (f.missing) 1 else 2), f.pressed);
+        try std.testing.expectEqual(@as(usize, if (f.missing) 2 else 3), f.reads);
+        try std.testing.expect(f.saw_final != f.missing);
+        if (f.missing) try std.testing.expectEqualStrings("Which available choice should I use?", pumpSay(&r));
+    }
+}
+
+test "independent detour returns to pending observation once, ignoring obsolete response" {
+    const testing = std.testing;
+    const fixtures = @import("fixtures.zig");
+    var script = fixtures.Script{};
+    const replies = [_]fixtures.ScriptReply{
+        .{ .calls = &.{.{ .id = "a", .name = "screen_read", .args = "{}" }} },
+        .{ .text = "Short answer." },
+        .{ .text = "Returned." },
+    };
+    script.reset(&replies);
+    fixtures.install(&script);
+    defer fixtures.uninstall();
+    const engine = try Engine.create(testing.allocator);
+    defer engine.destroy();
+    try testing.expect(engine.enqueueInbox("{\"type\":\"configure\",\"provider\":\"mock\"}"));
+    try testing.expect(engine.enqueueInbox("{\"type\":\"session.start\"}"));
+    try testing.expect(engine.enqueueInbox("{\"type\":\"user.final\",\"text\":\"inspect the external window\"}"));
+    const Hook = struct {
+        fn interrupt(ctx: ?*anyopaque, _: []const u8, _: []const u8, _: []const u8, _: []u8) bool {
+            const e: *Engine = @ptrCast(@alignCast(ctx.?));
+            _ = e.enqueueInbox("{\"type\":\"user.final\",\"text\":\"what is six plus five?\"}");
+            return false; // pump sends the now-stale tool result
+        }
+    };
+    const cancelled = pumpEvents(engine, .{ .ctx = @ptrCast(engine), .tool = Hook.interrupt });
+    try testing.expectEqualStrings("cancelled", pumpTurnStatus(&cancelled));
+    const detour = pumpEvents(engine, .{});
+    try testing.expectEqualStrings("Short answer.", pumpSay(&detour));
+    const resumed = pumpEvents(engine, .{});
+    try testing.expectEqualStrings("Returned.", pumpSay(&resumed));
+    try testing.expectEqual(@as(usize, 1), resumed.screen_read_calls);
+    try testing.expectEqualStrings("inspect the external window", script.lastUser());
 }

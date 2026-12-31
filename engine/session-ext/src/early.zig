@@ -888,7 +888,7 @@ test "early: queueFollowUp prefixes" {
 test "early: correction cues suppress early actions" {
     try testing.expectEqualStrings("the other window", correctionCue("actually the other window").?);
     try testing.expectEqualStrings("open Notes", correctionCue("Instead, open Notes").?);
-    try testing.expect(correctionCue("actually").? != null);
+    try testing.expect(correctionCue("actually") != null);
     try testing.expect(correctionCue("open the file actually") == null);
     try testing.expect(correctionCue("actuallyplay") == null);
 

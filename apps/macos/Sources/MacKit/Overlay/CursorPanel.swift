@@ -1,6 +1,42 @@
 import AppKit
 import QuartzCore
 
+/// Pure cursor action feedback, separate from annotation selection or editing.
+/// Pointing, clicking and hiding never depend on overlay annotation state.
+public struct CursorFeedbackState: Equatable, Sendable {
+    public enum Action: String, Equatable, Sendable {
+        case none
+        case point
+        case click
+        case cancel
+    }
+
+    public private(set) var isVisible = false
+    public private(set) var lastAction: Action = .none
+
+    public init() {}
+
+    public mutating func point() {
+        isVisible = true
+        lastAction = .point
+    }
+
+    public mutating func click() {
+        isVisible = true
+        lastAction = .click
+    }
+
+    public mutating func cancel() {
+        isVisible = true
+        lastAction = .cancel
+    }
+
+    public mutating func hide() {
+        isVisible = false
+        lastAction = .none
+    }
+}
+
 /// Click-through panel showing Mac's cursor glyph and click ripple. It is
 /// always excluded from captures and never accepts mouse events.
 @MainActor
@@ -12,7 +48,10 @@ final class CursorPanel {
     private let panel: NSPanel
     private let cursorLayer = CAShapeLayer()
     private let rippleLayer = CAShapeLayer()
-    private(set) var isShown = false
+    private var feedback = CursorFeedbackState()
+
+    var isShown: Bool { feedback.isVisible }
+    var feedbackState: CursorFeedbackState { feedback }
 
     init() {
         let panel = NSPanel(
@@ -98,17 +137,17 @@ final class CursorPanel {
     }
 
     func show() {
+        feedback.point()
         cursorLayer.opacity = 1
         panel.orderFrontRegardless()
-        isShown = true
     }
 
     func hide() {
+        feedback.hide()
         rippleLayer.removeAllAnimations()
         rippleLayer.opacity = 0
         cursorLayer.removeAllAnimations()
         panel.orderOut(nil)
-        isShown = false
     }
 
     /// Positions the panel so the arrow tip lands on a global top-left point.
@@ -122,8 +161,32 @@ final class CursorPanel {
         panel.setFrameOrigin(origin)
     }
 
+    /// Brief cancel confirmation for physical user interruption: stops any
+    /// click ripple and dips the pointer's opacity once. The controller hides
+    /// the pointer shortly afterwards so the confirmation is readable.
+    func cancelFeedback() {
+        feedback.cancel()
+        rippleLayer.removeAllAnimations()
+        rippleLayer.opacity = 0
+        cursorLayer.removeAllAnimations()
+        cursorLayer.opacity = 1
+        panel.orderFrontRegardless()
+        guard !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion else { return }
+
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        let dip = CAKeyframeAnimation(keyPath: "opacity")
+        dip.values = [1.0, 0.35, 1.0]
+        dip.keyTimes = [0.0, 0.5, 1.0]
+        dip.duration = 0.18
+        dip.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+        cursorLayer.add(dip, forKey: "mac.cursor.cancel")
+        CATransaction.commit()
+    }
+
     /// Soft ripple halo plus a brief ~12% scale-up of the pointer.
     func pulse() {
+        feedback.click()
         let reduceMotion = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
         if reduceMotion {
             rippleLayer.removeAllAnimations()

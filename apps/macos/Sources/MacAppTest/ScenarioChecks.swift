@@ -387,7 +387,7 @@ enum ScenarioChecks {
 
         let initialIdentity = desktop.browserIdentity
         var approval = ScenarioBrowserApproval(identity: initialIdentity, command: .click(ref: 2), state: .approved)
-        var dispatched: [DOMCommand] = []
+        var dispatched: [ScenarioBrowserCommand] = []
         var validationBefore = BrowserIdentityCheck.valid
         var validationAfter = BrowserIdentityCheck.valid
         var requiresFreshSnapshot = false

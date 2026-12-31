@@ -37,7 +37,7 @@ public enum EffectStatus: String, Codable, Sendable {
 }
 
 /// Where an effect judgement came from, strongest evidence first.
-public enum EffectEvidence: String, Codable, Sendable {
+public enum EffectEvidenceKind: String, Codable, Sendable {
     case none
     case axValue = "ax_value"
     case selection
@@ -49,13 +49,13 @@ public enum EffectEvidence: String, Codable, Sendable {
 public struct EffectRecord: Codable, Sendable, Equatable {
     public var dispatch: DispatchStatus?
     public var status: EffectStatus?
-    public var evidence: EffectEvidence?
+    public var evidence: EffectEvidenceKind?
     public var changed: Bool?
 
     public init(
         dispatch: DispatchStatus? = nil,
         status: EffectStatus? = nil,
-        evidence: EffectEvidence? = nil,
+        evidence: EffectEvidenceKind? = nil,
         changed: Bool? = nil
     ) {
         self.dispatch = dispatch
@@ -171,13 +171,10 @@ public struct ToolResult: @unchecked Sendable {
     public var ok: Bool
     public var output: [String: Any]
     public var error: String?
-<<<<<<< HEAD
-    public var effect: EffectRecord?
-
-    public init(ok: Bool, output: [String: Any] = [:], error: String? = nil, effect: EffectRecord? = nil) {
-=======
     /// Structured evidence about the effect of a mutating tool, when one was
-    /// observed. Never holds screen content or typed text.
+    /// observed (`dispatch`, `status`, `evidence`, `changed`). Never holds
+    /// screen content or typed text. `EffectRecord` is the typed view of the
+    /// same fields for decoding and checks.
     public var effect: [String: Any]?
 
     public init(
@@ -186,7 +183,6 @@ public struct ToolResult: @unchecked Sendable {
         error: String? = nil,
         effect: [String: Any]? = nil
     ) {
->>>>>>> 36668d5d9a0cb01d4b48c52228d7a2421de0dcb4
         self.ok = ok
         self.output = output
         self.error = error
@@ -199,11 +195,7 @@ public struct ToolResult: @unchecked Sendable {
             result["error"] = error
         }
         if let effect {
-<<<<<<< HEAD
-            result["effect"] = effect.dictionary
-=======
             result["effect"] = effect
->>>>>>> 36668d5d9a0cb01d4b48c52228d7a2421de0dcb4
         }
         return result
     }
@@ -269,6 +261,7 @@ public struct ProviderSettings: Equatable, Sendable {
 public final class OverlayBridge {
     public static let shared = OverlayBridge()
 
+    public var clickHandler: ((CGPoint) -> Void)?
     public var pointHandler: ((_ x: Double, _ y: Double, _ label: String?) -> Void)?
     public var textHandler: ((_ text: String, _ x: Double?, _ y: Double?) -> Void)?
     public var markHandler: ((_ arguments: [String: Any]) -> Void)?

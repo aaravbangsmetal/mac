@@ -72,12 +72,10 @@ pub const Outcome = struct {
     explicit: bool = false,
 };
 
-fn parseObject(gpa: Allocator, args_json: []const u8) ?std.json.ObjectMap {
+fn parseObject(buf: *[8192]u8, args_json: []const u8) ?std.json.ObjectMap {
     // Small fixed buffer matches the gate so untrusted argument bytes can
     // never allocate unbounded memory.
-    _ = gpa;
-    var buf: [8192]u8 = undefined;
-    var fba = std.heap.FixedBufferAllocator.init(&buf);
+    var fba = std.heap.FixedBufferAllocator.init(buf);
     const value = std.json.parseFromSliceLeaky(std.json.Value, fba.allocator(), args_json, .{}) catch return null;
     return switch (value) {
         .object => |o| o,
@@ -141,12 +139,22 @@ fn keysAreSubmit(keys_raw: []const u8) bool {
     return false;
 }
 
+pub fn safeToRestartAfter(name: []const u8) bool {
+    // Local observations alone cannot have modified external state.
+    for ([_][]const u8{ "screen_read", "screen_shot", "screen_zoom", "context_digest", "wait", "window_list", "app_list", "browser_snapshot", "browser_tabs", "browser_wait", "file_list", "file_read" }) |read| {
+        if (std.mem.eql(u8, name, read)) return true;
+    }
+    return false;
+}
+
 fn isReadTool(name: []const u8) bool {
     const read_tools = [_][]const u8{
-        "screen_read",   "screen_shot",      "screen_zoom",  "context_digest", "window_list",
-        "clipboard_get", "browser_snapshot", "browser_tabs", "skills_list",    "skills_get",
-        "notes_get",     "wait",             "cursor_point", "draw_text",      "draw_mark",
-        "screen_recall",
+        "screen_read",     "screen_shot",      "screen_zoom",    "context_digest",  "window_list",
+        "clipboard_get",   "browser_snapshot", "browser_tabs",   "skills_list",     "skills_get",
+        "notes_get",       "wait",             "cursor_point",   "draw_text",       "draw_mark",
+        "screen_recall",   "app_list",         "file_list",      "file_read",       "browser_status",
+        "browser_wait",    "mcp_servers",      "mcp_list_tools", "checkpoints_get", "checkpoints_list",
+        "overlay_numbers", "overlay_annotate", "clear_marks",    "draw_stroke",
     };
     for (read_tools) |tool| {
         if (std.mem.eql(u8, name, tool)) return true;
@@ -156,12 +164,16 @@ fn isReadTool(name: []const u8) bool {
 
 fn isKnownMutating(name: []const u8) bool {
     const tools = [_][]const u8{
-        "app_open",      "open_url",       "window_focus",   "window_arrange",
-        "ui_click",      "ui_press",       "ui_type",        "ui_keys",
-        "ui_focus",      "ui_set_value",   "ui_scroll",      "ui_move",
-        "clipboard_set", "shell_run",      "browser_click",  "browser_focus",
-        "browser_type",  "browser_select", "browser_scroll", "browser_tab_select",
-        "skills_run",    "mcp_call",
+        "app_open",         "open_url",           "window_focus",   "window_arrange",
+        "ui_click",         "ui_press",           "ui_type",        "ui_keys",
+        "ui_focus",         "ui_set_value",       "ui_scroll",      "ui_move",
+        "clipboard_set",    "shell_run",          "browser_click",  "browser_focus",
+        "browser_type",     "browser_select",     "browser_scroll", "browser_tab_select",
+        "skills_run",       "mcp_call",           "ui_toggle",      "ui_select",
+        "ui_expand",        "ui_collapse",        "ui_drag",        "ui_hold",
+        "ui_move_relative", "ui_select_region",   "file_open",      "file_copy",
+        "file_scope_set",   "file_clipboard_set", "app_close",      "window_close",
+        "window_restore",
     };
     for (tools) |tool| {
         if (std.mem.eql(u8, name, tool)) return true;
@@ -174,7 +186,8 @@ fn isKnownMutating(name: []const u8) bool {
 pub fn classify(name: []const u8, args_json: []const u8, target_title: ?[]const u8) EffectClass {
     if (isReadTool(name)) return .read;
     if (!isKnownMutating(name)) return .prohibited_interaction;
-    const obj = parseObject(std.heap.page_allocator, args_json);
+    var storage: [8192]u8 = undefined;
+    const obj = parseObject(&storage, args_json);
     if (std.mem.eql(u8, name, "shell_run") or std.mem.eql(u8, name, "mcp_call")) return .consequential_change;
     if (std.mem.eql(u8, name, "skills_run")) return .reversible_change;
     if (std.mem.eql(u8, name, "ui_click") or std.mem.eql(u8, name, "ui_press")) {
@@ -203,7 +216,8 @@ pub fn expectation(name: []const u8, args_json: []const u8, target_title: ?[]con
     if (class == .read or class == .prohibited_interaction) {
         return .{ .class = class, .mutating = false, .prefers = .none };
     }
-    const obj = parseObject(std.heap.page_allocator, args_json);
+    var storage: [8192]u8 = undefined;
+    const obj = parseObject(&storage, args_json);
     var submission = false;
     if (std.mem.eql(u8, name, "ui_type")) {
         // Typing into a body field is reversible; only pressing Return submits.
@@ -417,6 +431,11 @@ pub fn evaluate(
         if (!c) {
             outcome.status = .contradicted;
             outcome.note = "the action did not change anything";
+        } else if ((std.mem.startsWith(u8, name, "ui_") or std.mem.startsWith(u8, name, "browser_")) and
+            !evidenceIsStructured(outcome.evidence))
+        {
+            outcome.status = .unknown;
+            outcome.note = "dispatch needs a fresh observation of the expected outcome";
         } else {
             outcome.status = .verified;
             outcome.note = if (outcome.evidence == .visual) "verified by a bounded visual change" else "verified by the change result";
@@ -550,6 +569,7 @@ pub const TrackedAction = struct {
 /// Per-turn record of mutating actions and their effect states.
 pub const Tracker = struct {
     gpa: Allocator,
+    screen: ?[]u8 = null,
     actions: std.ArrayList(TrackedAction) = .empty,
     observations: usize = 0,
     reobserve_used: bool = false,
@@ -563,6 +583,7 @@ pub const Tracker = struct {
             self.gpa.free(action.name);
             self.gpa.free(action.signature);
         }
+        if (self.screen) |old| self.gpa.free(old);
         self.actions.deinit(self.gpa);
         self.* = undefined;
     }
@@ -631,20 +652,27 @@ pub const Tracker = struct {
         return false;
     }
 
-    /// Records a fresh observation digest. An unresolved non-submission
-    /// action whose baseline state differs is upgraded to verified once.
-    pub fn observe(self: *Tracker, digest: u64) ?usize {
+    /// A digest can detect a loop, but cannot attest to any specific effect.
+    pub fn observe(self: *Tracker, _: u64) ?usize {
         self.observations += 1;
-        if (self.actions.items.len == 0) return null;
-        const idx = self.actions.items.len - 1;
-        const action = &self.actions.items[idx];
-        if (action.expectation.submission) return null;
-        if (action.state != .pending and action.state != .unknown and action.state != .contradicted) return null;
-        const baseline = action.baseline_digest orelse return null;
-        if (baseline == digest) return null;
-        action.state = .verified;
-        action.evidence = .ax_value;
-        return idx;
+        return null;
+    }
+
+    pub fn readScreen(self: *Tracker, data: []const u8) void {
+        const previous = self.screen;
+        defer if (previous) |old| self.gpa.free(old);
+        self.screen = if (data.len <= 1024 * 1024) self.gpa.dupe(u8, data) catch null else null;
+        const before = previous orelse return;
+        if (self.actions.items.len == 0) return;
+        const action = &self.actions.items[self.actions.items.len - 1];
+        if (action.expectation.submission or action.expectation.class == .consequential_change or
+            (action.state != .unknown and action.state != .contradicted) or self.observations != action.obs_at_begin) return;
+        var arena = std.heap.ArenaAllocator.init(self.gpa);
+        defer arena.deinit();
+        if (@import("discovery.zig").confirmed(arena.allocator(), before, data, action.name, action.signature[action.name.len + 1 ..])) {
+            action.state = .verified;
+            action.evidence = .ax_value;
+        }
     }
 
     pub fn lastMutating(self: *const Tracker) ?*const TrackedAction {
@@ -708,7 +736,7 @@ test "evaluation: unchanged field fails, visual cannot prove submission" {
     try std.testing.expect(unchanged.changed == false);
 
     const changed = try evaluate(a, "ui_type", "{\"text\":\"hi\",\"target\":\"#1\"}", true, "{\"changed\":true}", "Draft");
-    try expectStatus(.verified, changed);
+    try expectStatus(.unknown, changed);
 
     // Pressing Return is a submission: a changed frame alone is unverified.
     const visual_submit = try evaluate(a, "ui_type", "{\"text\":\"hi\",\"enter\":true}", true, "{\"changed\":true,\"evidence\":\"visual\"}", "Draft");
@@ -810,12 +838,14 @@ test "tracker never replays an uncertain write and verifies slow change once" {
     try std.testing.expect(tracker.blocksReplay("ui_set_value", "{\"target\":\"#1\",\"value\":\"x\"}"));
 
     // A slow change seen on a later observation verifies the action once.
+    tracker.readScreen(try @import("fixtures.zig").editorScreen(a, .{ .draft_b = "old" }));
     const idx2 = try tracker.begin("ui_set_value", "{\"target\":\"#2\",\"value\":\"y\"}", exp_attr, 100);
     const slow = try evaluate(a, "ui_set_value", "{\"target\":\"#2\",\"value\":\"y\"}", true, "{\"changed\":false}", "Draft");
     tracker.resolve(idx2, slow);
     try std.testing.expectEqual(ActionState.contradicted, tracker.lastMutating().?.state);
     try std.testing.expect(tracker.blocksReplay("ui_set_value", "{\"target\":\"#2\",\"value\":\"y\"}"));
-    try std.testing.expectEqual(@as(?usize, idx2), tracker.observe(200));
+    tracker.readScreen(try @import("fixtures.zig").editorScreen(a, .{ .draft_b = "y", .id_base = 12 }));
+    _ = tracker.observe(200);
     try std.testing.expectEqual(ActionState.verified, tracker.lastMutating().?.state);
     try std.testing.expectEqual(ActionState.verified, tracker.lastMutating().?.state);
     try std.testing.expect(tracker.observe(200) == null); // recognized once

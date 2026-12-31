@@ -431,7 +431,8 @@ public enum WaitTool {
         func waited() -> Int {
             let elapsed = (clock.now() - start) * 1000.0
             guard elapsed.isFinite, elapsed > 0 else { return 0 }
-            return Int(elapsed.rounded())
+            let cap = max(request.initialMs + request.timeoutMs, request.initialMs)
+            return max(0, min(Int(elapsed.rounded()), cap))
         }
         func finish(_ status: WaitStatus, matched: Bool? = nil) -> WaitOutcome {
             let flag: Bool?
@@ -557,13 +558,16 @@ public enum WaitTool {
             }
         }
 
-        // Read once.
-        if let outcome = handle(await probe()) {
-            return outcome
+        // Read once. A single match is only a candidate; every condition
+        // must survive the debounce recheck before it can satisfy the wait.
+        let firstProbe = await probe()
+        switch firstProbe {
+        case .unavailable, .targetChanged, .cancelled:
+            if let outcome = handle(firstProbe) { return outcome }
+        default:
+            break
         }
 
-        // Recheck after a short debounce so a single transient frame never
-        // satisfies the condition.
         let remainingBeforeDebounce = deadline - clock.now()
         if remainingBeforeDebounce <= 0 {
             return finish(.timedOut, matched: false)
@@ -572,8 +576,12 @@ public enum WaitTool {
         guard await sleep(debounce) else {
             return finish(.cancelled, matched: false)
         }
+        if Task.isCancelled {
+            return finish(.cancelled, matched: false)
+        }
 
-        // Bounded polling against one monotonic deadline.
+        // Bounded polling against one monotonic deadline. The first loop
+        // iteration is also the debounce confirmation.
         while true {
             if let outcome = handle(await probe()) {
                 return outcome

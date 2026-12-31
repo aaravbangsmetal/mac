@@ -20,12 +20,9 @@ pub const allow_decision: Decision = .{ .action = .allow };
 pub const ScreenMap = struct {
     gpa: Allocator,
     entries: std.ArrayList(Entry) = .empty,
-<<<<<<< HEAD
     /// Optional short-lived opaque target token from the last screen read.
     target_token: ?[]u8 = null,
-=======
     browser_entries: std.ArrayList(BrowserEntry) = .empty,
->>>>>>> ec212301547464dd30fa769be07d7fac479fb625
 
     pub const Entry = struct {
         id: i64,
@@ -65,10 +62,8 @@ pub const ScreenMap = struct {
             if (entry.value.len > 0) self.gpa.free(entry.value);
         }
         self.entries.clearRetainingCapacity();
-<<<<<<< HEAD
         if (self.target_token) |token| self.gpa.free(token);
         self.target_token = null;
-=======
         self.clearBrowser();
     }
 
@@ -78,7 +73,6 @@ pub const ScreenMap = struct {
             self.gpa.free(entry.role);
         }
         self.browser_entries.clearRetainingCapacity();
->>>>>>> ec212301547464dd30fa769be07d7fac479fb625
     }
 
     pub fn clone(self: *const ScreenMap, gpa: Allocator) Allocator.Error!ScreenMap {
@@ -267,19 +261,12 @@ fn jsonInt(v: ?std.json.Value) ?i64 {
     };
 }
 
-<<<<<<< HEAD
 fn jsonNumber(v: ?std.json.Value) ?f64 {
     const value = v orelse return null;
     return switch (value) {
         .integer => |i| @floatFromInt(i),
         .float => |f| f,
         .number_string => |s| std.fmt.parseFloat(f64, s) catch null,
-=======
-fn jsonBool(v: ?std.json.Value) ?bool {
-    const value = v orelse return null;
-    return switch (value) {
-        .bool => |b| b,
->>>>>>> 36668d5d9a0cb01d4b48c52228d7a2421de0dcb4
         else => null,
     };
 }
@@ -391,6 +378,31 @@ pub fn evaluate(name: []const u8, arguments_json: []const u8, screen: *const Scr
         else => null,
     } else null;
 
+    if (std.mem.eql(u8, name, "overlay_annotate")) {
+        const invalid: Decision = .{ .action = .deny, .reason = "Check the annotation and target before editing." };
+        const args = obj orelse return invalid;
+        const op = jsonString(args.get("action")) orelse return invalid;
+        var known_action = false;
+        for ([_][]const u8{
+            "add_text", "add_ink", "update", "remove", "select",
+            "copy",     "cut",     "move",   "list",
+        }) |allowed| {
+            if (std.mem.eql(u8, op, allowed)) {
+                known_action = true;
+                break;
+            }
+        }
+        if (!known_action) return invalid;
+        if (jsonString(args.get("target"))) |ref| {
+            const title = screen.titleForTarget(ref) orelse return invalid;
+            if (std.mem.trim(u8, title, &std.ascii.whitespace).len == 0) return invalid;
+        }
+        if (std.mem.eql(u8, op, "cut") or std.mem.eql(u8, op, "remove") or std.mem.eql(u8, op, "copy")) {
+            return .{ .action = .ask, .reason = "Remove annotations or replace the clipboard?" };
+        }
+        return allow_decision;
+    }
+
     if (std.mem.eql(u8, name, "shell_run")) {
         if (obj) |o| {
             if (jsonString(o.get("command"))) |command| {
@@ -418,6 +430,15 @@ pub fn evaluate(name: []const u8, arguments_json: []const u8, screen: *const Scr
         if (titleHasKeyword(title, &ask_click_keywords)) {
             return .{ .action = .ask, .reason = "Press a button that may send, delete or pay" };
         }
+        // Choosing a menu/popup option can be consequential even when the
+        // control's own label is ordinary, so inspect the option text too.
+        if (std.mem.eql(u8, name, "ui_select")) {
+            if (jsonString(click_args.get("option"))) |option| {
+                if (titleHasKeyword(option, &ask_click_keywords)) {
+                    return .{ .action = .ask, .reason = "Select an option that may send, delete or pay" };
+                }
+            }
+        }
         return allow_decision;
     }
 
@@ -439,7 +460,6 @@ pub fn evaluate(name: []const u8, arguments_json: []const u8, screen: *const Scr
         return allow_decision;
     }
 
-<<<<<<< HEAD
     if (std.mem.eql(u8, name, "file_copy")) {
         const reason = if (obj) |o| blk: {
             if (jsonString(o.get("mode"))) |mode| {
@@ -448,7 +468,8 @@ pub fn evaluate(name: []const u8, arguments_json: []const u8, screen: *const Scr
             break :blk "Copy files";
         } else "Copy or move files";
         return .{ .action = .ask, .reason = reason };
-=======
+    }
+
     const is_browser_target = std.mem.eql(u8, name, "browser_click") or
         std.mem.eql(u8, name, "browser_select") or
         std.mem.eql(u8, name, "browser_focus");
@@ -490,7 +511,6 @@ pub fn evaluate(name: []const u8, arguments_json: []const u8, screen: *const Scr
             }
         }
         return allow_decision;
->>>>>>> ec212301547464dd30fa769be07d7fac479fb625
     }
 
     if (std.mem.eql(u8, name, "mcp_call")) {
@@ -748,12 +768,10 @@ test "gate allows ordinary actions" {
     try std.testing.expectEqual(Action.allow, evaluate("browser_tabs", "{}", &map).action);
     try std.testing.expectEqual(Action.allow, evaluate("browser_tab_select", "{\"title\":\"x\"}", &map).action);
     try std.testing.expectEqual(Action.allow, evaluate("skills_list", "{}", &map).action);
-<<<<<<< HEAD
     try std.testing.expectEqual(Action.allow, evaluate("mcp_servers", "{}", &map).action);
     try std.testing.expectEqual(Action.allow, evaluate("mcp_list_tools", "{\"server\":\"calendar\"}", &map).action);
     try std.testing.expectEqual(Action.allow, evaluate("checkpoints_list", "{}", &map).action);
     try std.testing.expectEqual(Action.allow, evaluate("checkpoints_get", "{\"id\":\"x\"}", &map).action);
-=======
     try std.testing.expectEqual(Action.allow, evaluate("skills_get", "{\"name\":\"x\"}", &map).action);
     try std.testing.expectEqual(Action.allow, evaluate("notes_get", "{}", &map).action);
     try std.testing.expectEqual(Action.allow, evaluate("skills_run", "{\"name\":\"x\"}", &map).action);
@@ -766,7 +784,6 @@ test "gate denies actions it does not know" {
     try std.testing.expectEqual(Action.deny, decision.action);
     try std.testing.expect(decision.reason.len > 0);
     try std.testing.expectEqual(Action.deny, evaluate("", "{}", &map).action);
->>>>>>> 445aafbc6447e5748846530ef0e6f7244bc64a53
 }
 
 test "gate covers native controls, files and gestures" {
@@ -779,11 +796,43 @@ test "gate covers native controls, files and gestures" {
     try std.testing.expectEqual(Action.deny, evaluate("ui_toggle", "{}", &map).action);
     try std.testing.expectEqual(Action.ask, evaluate("ui_toggle", "{\"target\":\"#3\"}", &map).action);
     try std.testing.expectEqual(Action.allow, evaluate("ui_select", "{\"target\":\"#2\",\"option\":\"Blue\"}", &map).action);
+    try std.testing.expectEqual(Action.allow, evaluate("ui_select", "{\"target\":\"#2\",\"option\":\"Payment history\"}", &map).action);
     try std.testing.expectEqual(Action.deny, evaluate("ui_select", "{\"option\":\"Blue\"}", &map).action);
     try std.testing.expectEqual(Action.ask, evaluate("ui_select", "{\"target\":\"#1\",\"option\":\"Blue\"}", &map).action);
+    const delete_option = evaluate("ui_select", "{\"target\":\"#2\",\"option\":\"Delete all\"}", &map);
+    try std.testing.expectEqual(Action.ask, delete_option.action);
+    try std.testing.expectEqualStrings("Select an option that may send, delete or pay", delete_option.reason);
+    try std.testing.expectEqual(Action.ask, evaluate("ui_select", "{\"target\":\"#2\",\"option\":\"Confirm and pay\"}", &map).action);
+    try std.testing.expectEqual(Action.ask, evaluate("ui_select", "{\"target\":\"#2\",\"option\":\"SEND\"}", &map).action);
     try std.testing.expectEqual(Action.allow, evaluate("ui_expand", "{\"target\":\"#2\"}", &map).action);
     try std.testing.expectEqual(Action.allow, evaluate("ui_collapse", "{\"target\":\"#2\"}", &map).action);
     try std.testing.expectEqual(Action.deny, evaluate("ui_expand", "{\"target\":\"#99\"}", &map).action);
+
+    // Every state-aware control needs the same grounded, labeled target as
+    // ui_click/ui_press: coordinates, stale refs and blank labels are denied.
+    for ([_][]const u8{ "ui_toggle", "ui_select", "ui_expand", "ui_collapse" }) |name| {
+        try std.testing.expectEqual(Action.allow, evaluate(name, "{\"target\":\"#2\"}", &map).action);
+        try std.testing.expectEqual(Action.ask, evaluate(name, "{\"target\":\"#1\"}", &map).action);
+        try std.testing.expectEqual(Action.ask, evaluate(name, "{\"target\":\"#3\"}", &map).action);
+        for ([_][]const u8{
+            "{}",
+            "[]",
+            "{\"x\":100,\"y\":200}",
+            "{\"target\":\"#8\"}",
+            "{\"target\":\"#9\"}",
+            "{\"target\":\"#99\"}",
+            "{\"target\":\"2\"}",
+            "{\"target\":2}",
+        }) |args| {
+            try std.testing.expectEqual(Action.deny, evaluate(name, args, &map).action);
+        }
+    }
+    var stale = try testMap();
+    defer stale.deinit();
+    stale.clear();
+    for ([_][]const u8{ "ui_toggle", "ui_select", "ui_expand", "ui_collapse" }) |name| {
+        try std.testing.expectEqual(Action.deny, evaluate(name, "{\"target\":\"#2\"}", &stale).action);
+    }
 
     // ui_type with enter=true needs an independent decision; draft-only does not.
     try std.testing.expectEqual(Action.allow, evaluate("ui_type", "{\"text\":\"hi\",\"target\":\"#4\"}", &map).action);
@@ -816,6 +865,45 @@ test "gate covers native controls, files and gestures" {
     }
     try std.testing.expectEqual(Action.allow, evaluate("app_close", "{\"name\":\"Notes\"}", &map).action);
     try std.testing.expectEqual(Action.allow, evaluate("window_close", "{\"title\":\"Main\"}", &map).action);
+}
+
+test "gate grounds overlay annotations and asks before removing or copying" {
+    var map = try testMap();
+    defer map.deinit();
+
+    for ([_][]const u8{
+        "{}",
+        "[]",
+        "not json",
+        "{\"action\":5}",
+        "{\"action\":\"\"}",
+        "{\"action\":\"erase\"}",
+        "{\"action\":\"add_text\",\"target\":\"#99\",\"text\":\"hi\"}",
+        "{\"action\":\"add_text\",\"target\":\"#8\",\"text\":\"hi\"}",
+        "{\"action\":\"add_text\",\"target\":\"#9\",\"text\":\"hi\"}",
+        "{\"action\":\"list\",\"target\":\"#99\"}",
+    }) |args| {
+        const denied = evaluate("overlay_annotate", args, &map);
+        try std.testing.expectEqual(Action.deny, denied.action);
+        try std.testing.expect(denied.reason.len > 0);
+    }
+
+    try std.testing.expectEqual(Action.allow, evaluate("overlay_annotate", "{\"action\":\"add_text\",\"target\":\"#2\",\"text\":\"hi\"}", &map).action);
+    try std.testing.expectEqual(Action.allow, evaluate("overlay_annotate", "{\"action\":\"update\",\"id\":\"x\",\"text\":\"hi\"}", &map).action);
+    try std.testing.expectEqual(Action.allow, evaluate("overlay_annotate", "{\"action\":\"select\",\"target\":\"#1\"}", &map).action);
+    try std.testing.expectEqual(Action.allow, evaluate("overlay_annotate", "{\"action\":\"move\",\"ids\":[\"x\"],\"dx\":4,\"dy\":2}", &map).action);
+    try std.testing.expectEqual(Action.allow, evaluate("overlay_annotate", "{\"action\":\"list\"}", &map).action);
+
+    for ([_][]const u8{ "remove", "cut", "copy" }) |op| {
+        const args = try std.fmt.allocPrint(std.testing.allocator, "{{\"action\":\"{s}\",\"target\":\"#1\"}}", .{op});
+        defer std.testing.allocator.free(args);
+        const asked = evaluate("overlay_annotate", args, &map);
+        try std.testing.expectEqual(Action.ask, asked.action);
+        try std.testing.expectEqualStrings("Remove annotations or replace the clipboard?", asked.reason);
+    }
+
+    map.clear();
+    try std.testing.expectEqual(Action.deny, evaluate("overlay_annotate", "{\"action\":\"add_text\",\"target\":\"#2\",\"text\":\"hi\"}", &map).action);
 }
 
 test "gate asks for every mcp_call with a bounded reason" {

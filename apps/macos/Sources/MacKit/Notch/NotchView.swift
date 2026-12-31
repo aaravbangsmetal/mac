@@ -75,11 +75,13 @@ private func phaseSymbol(_ phase: NotchPhase) -> String {
 }
 
 private struct NotchGlyph: View {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     let phase: NotchPhase
     var size: CGFloat = 12
 
     var body: some View {
         Image(systemName: phaseSymbol(phase))
+            .symbolEffect(.bounce, options: .nonRepeating, value: !reduceMotion && (phase == .acting || phase == .thinking))
             .font(.system(size: size, weight: .semibold))
             .foregroundStyle(Color.white)
             .frame(width: size + 4, height: size + 4)

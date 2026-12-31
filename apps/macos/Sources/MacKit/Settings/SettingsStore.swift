@@ -11,6 +11,8 @@ public enum SettingsDefaultsKey {
     public static let language = "mac.language"
     public static let speakAnswers = "mac.speakAnswers"
     public static let showNotchWhenIdle = "mac.showNotchWhenIdle"
+    /// Persisted `BrowserHandler.identifier`; empty means the system default.
+    public static let preferredBrowser = "mac.preferredBrowser"
     public static let didOnboard = "didOnboard"
     /// JSON-encoded `[providerId: ProviderProfile]`: endpoint, model, recent
     /// models, CLI command/protocol overrides and fallback per profile.
@@ -260,6 +262,9 @@ public final class SettingsStore {
     public var model: String
     public var language: String
     public var speakAnswers: Bool
+    /// Chosen web-link handler from the discovered browser list, or empty to
+    /// use the system default. Never sent to the engine.
+    public var preferredBrowser: String
     /// The selected provider's key, loaded from the secret store and editable
     /// in the UI. Never persisted to defaults or logged.
     public var apiKey: String
@@ -295,6 +300,7 @@ public final class SettingsStore {
         self.model = ""
         self.language = "en"
         self.speakAnswers = false
+        self.preferredBrowser = ""
         self.apiKey = ""
         self.cliCommand = ""
         self.cliProtocol = ""
@@ -359,6 +365,8 @@ public final class SettingsStore {
         } else {
             speakAnswers = defaults.bool(forKey: SettingsDefaultsKey.speakAnswers)
         }
+        preferredBrowser = (defaults.string(forKey: SettingsDefaultsKey.preferredBrowser) ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
         apiKey = storedKey(for: resolvedProvider)
         hasKey = !apiKey.isEmpty
     }
@@ -440,6 +448,8 @@ public final class SettingsStore {
         defaults.set(model, forKey: SettingsDefaultsKey.model)
         defaults.set(language, forKey: SettingsDefaultsKey.language)
         defaults.set(speakAnswers, forKey: SettingsDefaultsKey.speakAnswers)
+        preferredBrowser = BrowserCatalog.normalize(preferredBrowser)
+        defaults.set(preferredBrowser, forKey: SettingsDefaultsKey.preferredBrowser)
 
         let trimmedKey = apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
         if trimmedKey.isEmpty {
@@ -543,6 +553,12 @@ public final class SettingsStore {
         applyProfile(profile(for: newValue))
         apiKey = storedKey(for: newValue)
         hasKey = !apiKey.isEmpty
+        // Switching provider is a complete user choice: remember it at once
+        // so closing Settings without pressing Save cannot revert the route.
+        persistProfiles()
+        defaults.set(provider, forKey: SettingsDefaultsKey.provider)
+        defaults.set(baseURL, forKey: SettingsDefaultsKey.baseURL)
+        defaults.set(model, forKey: SettingsDefaultsKey.model)
     }
 }
 

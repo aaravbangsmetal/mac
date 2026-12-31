@@ -70,8 +70,9 @@ that already exist under `~/Library/Application Support`.
   stable page. Returns `satisfied`, `timed_out`, `page_changed` or `cancelled`
   with `waited_ms`.
 - `status`: answered by the service worker. Reports the host, extension
-  version, active tab and whether the top-level page responds with a document
-  identity.
+  version, active tab, whether the top-level page responds with a document
+  identity, and (when available) the active tab's window id and whether the
+  browser reports that window as focused.
 
 Passwords, one-time codes and other protected fields are never read or acted
 on. The extension does not evaluate page text and never logs page content.

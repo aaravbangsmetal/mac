@@ -11,16 +11,13 @@ struct ConnectionsSettingsPane: View {
     @State private var isBusy = false
     @State private var noticeKey: L10nKey?
     @State private var noticeIsError = false
-<<<<<<< HEAD
     @State private var mcpServers: [MCPServerSummary] = []
     @State private var mcpConfigError = false
     @State private var mcpTools: [String: [MCPTool]] = [:]
     @State private var mcpToolErrors: [String: L10nKey] = [:]
     @State private var mcpLoadingServer: String?
-=======
     @State private var connectionStatus: BrowserConnectionStatus?
     @State private var isRefreshingStatus = false
->>>>>>> ec212301547464dd30fa769be07d7fac479fb625
 
     var body: some View {
         @Bindable var l10n = L10n.shared
@@ -130,8 +127,8 @@ struct ConnectionsSettingsPane: View {
         .contentMargins(.top, 8, for: .scrollContent)
         .task {
             refreshManifests()
-<<<<<<< HEAD
             reloadMCP()
+            await refreshStatus()
         }
     }
 
@@ -307,9 +304,6 @@ struct ConnectionsSettingsPane: View {
                 mcpToolErrors[server.name] = .connectionsMCPToolsFailed
             }
             mcpLoadingServer = nil
-=======
-            await refreshStatus()
->>>>>>> ec212301547464dd30fa769be07d7fac479fb625
         }
     }
 

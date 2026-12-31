@@ -171,13 +171,8 @@ An optional `trusted_state` snapshot from the app is appended to the system prom
 ## Speed rules
 
 1. The engine worker is already running; no setup on the first turn except the provider request itself.
-<<<<<<< HEAD
-2. Provider responses stream. Text deltas are forwarded as `say.delta`; tool calls are executed as soon as the model message containing them completes.
-3. No blocking verification round trip after a clean final answer. When the last mutating action is contradicted or unknown the engine performs at most one bounded verification read and correction before `turn.done`; otherwise `turn.done` fires as soon as the model replies with no tool calls.
-=======
 2. Provider responses stream. Text deltas are forwarded as `say.delta`; tool calls are executed as soon as the model message containing them completes. CLI adapters hold back only text that could still be a `MAC_TOOL ` line.
-3. No blocking verification round trip after a final answer. `turn.done` fires as soon as the model replies with no tool calls.
->>>>>>> 26ee096adea5f236f8f3858040a606b851d3ac1e
+3. No blocking verification round trip after a clean final answer. When the last mutating action is contradicted or unknown the engine performs at most one bounded verification read and correction before `turn.done`; otherwise `turn.done` fires as soon as the model replies with no tool calls.
 4. Tool calls in one model message run sequentially (the app owns the shared pointer/keyboard). Independent tool calls can be batched by the model; the engine sends them in order.
 5. Check counts are bounded: 12 model calls and 24 tool calls per turn.
 

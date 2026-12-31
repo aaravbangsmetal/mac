@@ -84,7 +84,10 @@ public struct ToolCallRequest: @unchecked Sendable, Equatable {
     public let name: String
     public let arguments: [String: Any]
 
-    public init(id: String, name: String, arguments: [String: Any]) {
+    public let targetToken: String?
+
+    public init(id: String, name: String, arguments: [String: Any], targetToken: String? = nil) {
+        self.targetToken = targetToken
         self.id = id
         self.name = name
         self.arguments = arguments
@@ -92,6 +95,7 @@ public struct ToolCallRequest: @unchecked Sendable, Equatable {
 
     public static func == (lhs: ToolCallRequest, rhs: ToolCallRequest) -> Bool {
         lhs.id == rhs.id
+            && lhs.targetToken == rhs.targetToken
             && lhs.name == rhs.name
             && (lhs.arguments as NSDictionary).isEqual(to: rhs.arguments)
     }
@@ -197,7 +201,7 @@ public struct SessionReducer: Sendable {
             guard let id = fields["id"] as? String else { return [] }
             let name = fields["name"] as? String ?? ""
             let arguments = fields["arguments"] as? [String: Any] ?? [:]
-            return [.toolCall(ToolCallRequest(id: id, name: name, arguments: arguments))]
+            return [.toolCall(ToolCallRequest(id: id, name: name, arguments: arguments, targetToken: fields["target_token"] as? String))]
 
         case "confirm":
             guard let id = fields["id"] as? String else { return [] }

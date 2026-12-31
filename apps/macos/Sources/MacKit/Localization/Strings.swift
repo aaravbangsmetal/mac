@@ -98,6 +98,10 @@ public enum L10nKey: String, CaseIterable, Sendable {
     case settingsSpeakAnswers
     case settingsSpeakAnswersDescription
     case settingsShowNotch
+    case settingsBrowsing
+    case settingsPreferredBrowser
+    case settingsPreferredBrowserSystem
+    case settingsPreferredBrowserNote
     case settingsStartAtLogin
     case settingsLanguage
     case settingsInterfaceLanguage
@@ -841,7 +845,6 @@ enum L10nTables {
         .notchAccessibilityState: "Mac is %@",
         .notchStepAccessibility: "Step: %@",
         .notchPermissionAccessibility: "Permission needed: %@",
-<<<<<<< HEAD
         .menuEdit: "Edit",
         .menuUndo: "Undo",
         .menuRedo: "Redo",
@@ -915,7 +918,6 @@ enum L10nTables {
         .connectionsMCPNoTools: "This server offers no tools.",
         .connectionsMCPToolsFailed: "Could not load tools from this server.",
         .connectionsMCPToolsTimeout: "The server timed out while listing tools.",
-=======
         .settingsProviderGemini: "Gemini",
         .settingsProviderGrok: "Grok",
         .settingsProviderCodex: "Codex CLI",
@@ -977,7 +979,10 @@ enum L10nTables {
         .settingsTestCLIInstalled: "Executable found.",
         .settingsTestCLINotInstalled: "Executable not found.",
         .settingsModelSuggestions: "Recent models",
->>>>>>> 26ee096adea5f236f8f3858040a606b851d3ac1e
+        .settingsBrowsing: "Browsing",
+        .settingsPreferredBrowser: "Preferred browser",
+        .settingsPreferredBrowserSystem: "System default",
+        .settingsPreferredBrowserNote: "Used when Mac opens a web link. Only browsers installed on this Mac are listed.",
     ]
 
     nonisolated static let hindi: [L10nKey: String] = [
@@ -1298,7 +1303,6 @@ enum L10nTables {
         .notchAccessibilityState: "Mac: %@",
         .notchStepAccessibility: "चरण: %@",
         .notchPermissionAccessibility: "अनुमति चाहिए: %@",
-<<<<<<< HEAD
         .menuEdit: "संपादन",
         .menuUndo: "पूर्ववत करें",
         .menuRedo: "फिर से करें",
@@ -1372,7 +1376,6 @@ enum L10nTables {
         .connectionsMCPNoTools: "यह सर्वर कोई टूल नहीं देता।",
         .connectionsMCPToolsFailed: "इस सर्वर से टूल लोड नहीं हो सके।",
         .connectionsMCPToolsTimeout: "टूल सूची बनाते समय सर्वर का समय समाप्त हो गया।",
-=======
         .settingsProviderGemini: "Gemini",
         .settingsProviderGrok: "Grok",
         .settingsProviderCodex: "Codex CLI",
@@ -1434,7 +1437,10 @@ enum L10nTables {
         .settingsTestCLIInstalled: "निष्पादन योग्य मिला।",
         .settingsTestCLINotInstalled: "निष्पादन योग्य नहीं मिला।",
         .settingsModelSuggestions: "हाल के मॉडल",
->>>>>>> 26ee096adea5f236f8f3858040a606b851d3ac1e
+        .settingsBrowsing: "ब्राउज़िंग",
+        .settingsPreferredBrowser: "पसंदीदा ब्राउज़र",
+        .settingsPreferredBrowserSystem: "सिस्टम डिफ़ॉल्ट",
+        .settingsPreferredBrowserNote: "जब Mac वेब लिंक खोलता है तब उपयोग होता है। केवल इस Mac पर इंस्टॉल ब्राउज़र सूचीबद्ध हैं।",
     ]
 
     nonisolated static let spanish: [L10nKey: String] = [
@@ -1755,7 +1761,6 @@ enum L10nTables {
         .notchAccessibilityState: "Mac está %@",
         .notchStepAccessibility: "Paso: %@",
         .notchPermissionAccessibility: "Permiso necesario: %@",
-<<<<<<< HEAD
         .menuEdit: "Edición",
         .menuUndo: "Deshacer",
         .menuRedo: "Rehacer",
@@ -1829,7 +1834,6 @@ enum L10nTables {
         .connectionsMCPNoTools: "Este servidor no ofrece herramientas.",
         .connectionsMCPToolsFailed: "No se pudieron cargar las herramientas de este servidor.",
         .connectionsMCPToolsTimeout: "El servidor agotó el tiempo al listar herramientas.",
-=======
         .settingsProviderGemini: "Gemini",
         .settingsProviderGrok: "Grok",
         .settingsProviderCodex: "Codex CLI",
@@ -1891,7 +1895,10 @@ enum L10nTables {
         .settingsTestCLIInstalled: "Ejecutable encontrado.",
         .settingsTestCLINotInstalled: "Ejecutable no encontrado.",
         .settingsModelSuggestions: "Modelos recientes",
->>>>>>> 26ee096adea5f236f8f3858040a606b851d3ac1e
+        .settingsBrowsing: "Navegación",
+        .settingsPreferredBrowser: "Navegador preferido",
+        .settingsPreferredBrowserSystem: "Predeterminado del sistema",
+        .settingsPreferredBrowserNote: "Se usa cuando Mac abre un enlace web. Solo se muestran los navegadores instalados en este Mac.",
     ]
 
     nonisolated static let french: [L10nKey: String] = [
@@ -2212,7 +2219,6 @@ enum L10nTables {
         .notchAccessibilityState: "Mac est %@",
         .notchStepAccessibility: "Étape : %@",
         .notchPermissionAccessibility: "Autorisation requise : %@",
-<<<<<<< HEAD
         .menuEdit: "Édition",
         .menuUndo: "Annuler",
         .menuRedo: "Rétablir",
@@ -2286,7 +2292,6 @@ enum L10nTables {
         .connectionsMCPNoTools: "Ce serveur ne propose aucun outil.",
         .connectionsMCPToolsFailed: "Impossible de charger les outils de ce serveur.",
         .connectionsMCPToolsTimeout: "Le serveur a expiré pendant la liste des outils.",
-=======
         .settingsProviderGemini: "Gemini",
         .settingsProviderGrok: "Grok",
         .settingsProviderCodex: "Codex CLI",
@@ -2348,7 +2353,10 @@ enum L10nTables {
         .settingsTestCLIInstalled: "Exécutable trouvé.",
         .settingsTestCLINotInstalled: "Exécutable introuvable.",
         .settingsModelSuggestions: "Modèles récents",
->>>>>>> 26ee096adea5f236f8f3858040a606b851d3ac1e
+        .settingsBrowsing: "Navigation",
+        .settingsPreferredBrowser: "Navigateur préféré",
+        .settingsPreferredBrowserSystem: "Par défaut du système",
+        .settingsPreferredBrowserNote: "Utilisé lorsque Mac ouvre un lien web. Seuls les navigateurs installés sur ce Mac sont proposés.",
     ]
 
     nonisolated static let german: [L10nKey: String] = [
@@ -2669,7 +2677,6 @@ enum L10nTables {
         .notchAccessibilityState: "Mac: %@",
         .notchStepAccessibility: "Schritt: %@",
         .notchPermissionAccessibility: "Berechtigung erforderlich: %@",
-<<<<<<< HEAD
         .menuEdit: "Bearbeiten",
         .menuUndo: "Widerrufen",
         .menuRedo: "Wiederholen",
@@ -2743,7 +2750,6 @@ enum L10nTables {
         .connectionsMCPNoTools: "Dieser Server bietet keine Werkzeuge an.",
         .connectionsMCPToolsFailed: "Die Werkzeuge dieses Servers konnten nicht geladen werden.",
         .connectionsMCPToolsTimeout: "Der Server hat beim Auflisten der Werkzeuge zu lange gebraucht.",
-=======
         .settingsProviderGemini: "Gemini",
         .settingsProviderGrok: "Grok",
         .settingsProviderCodex: "Codex CLI",
@@ -2805,7 +2811,10 @@ enum L10nTables {
         .settingsTestCLIInstalled: "Ausführbare Datei gefunden.",
         .settingsTestCLINotInstalled: "Ausführbare Datei nicht gefunden.",
         .settingsModelSuggestions: "Letzte Modelle",
->>>>>>> 26ee096adea5f236f8f3858040a606b851d3ac1e
+        .settingsBrowsing: "Surfen",
+        .settingsPreferredBrowser: "Bevorzugter Browser",
+        .settingsPreferredBrowserSystem: "Systemstandard",
+        .settingsPreferredBrowserNote: "Wird verwendet, wenn Mac einen Weblink öffnet. Es werden nur auf diesem Mac installierte Browser aufgeführt.",
     ]
 
     nonisolated static let japanese: [L10nKey: String] = [
@@ -3126,7 +3135,6 @@ enum L10nTables {
         .notchAccessibilityState: "Mac は%@",
         .notchStepAccessibility: "ステップ：%@",
         .notchPermissionAccessibility: "権限が必要です：%@",
-<<<<<<< HEAD
         .menuEdit: "編集",
         .menuUndo: "取り消す",
         .menuRedo: "やり直す",
@@ -3200,7 +3208,6 @@ enum L10nTables {
         .connectionsMCPNoTools: "このサーバーはツールを提供していません。",
         .connectionsMCPToolsFailed: "このサーバーからツールを読み込めませんでした。",
         .connectionsMCPToolsTimeout: "ツール一覧の取得中にサーバーがタイムアウトしました。",
-=======
         .settingsProviderGemini: "ジェミニ",
         .settingsProviderGrok: "グロック",
         .settingsProviderCodex: "Codex CLI",
@@ -3262,7 +3269,10 @@ enum L10nTables {
         .settingsTestCLIInstalled: "実行ファイルが見つかりました。",
         .settingsTestCLINotInstalled: "実行ファイルが見つかりません。",
         .settingsModelSuggestions: "最近のモデル",
->>>>>>> 26ee096adea5f236f8f3858040a606b851d3ac1e
+        .settingsBrowsing: "ブラウジング",
+        .settingsPreferredBrowser: "優先ブラウザ",
+        .settingsPreferredBrowserSystem: "システムデフォルト",
+        .settingsPreferredBrowserNote: "Mac がウェブリンクを開くときに使用されます。この Mac にインストールされているブラウザのみが表示されます。",
     ]
 
     nonisolated static let chineseSimplified: [L10nKey: String] = [
@@ -3583,7 +3593,6 @@ enum L10nTables {
         .notchAccessibilityState: "Mac：%@",
         .notchStepAccessibility: "步骤：%@",
         .notchPermissionAccessibility: "需要权限：%@",
-<<<<<<< HEAD
         .menuEdit: "编辑",
         .menuUndo: "撤销",
         .menuRedo: "重做",
@@ -3657,7 +3666,6 @@ enum L10nTables {
         .connectionsMCPNoTools: "此服务器没有提供工具。",
         .connectionsMCPToolsFailed: "无法从该服务器加载工具。",
         .connectionsMCPToolsTimeout: "服务器在列出工具时超时。",
-=======
         .settingsProviderGemini: "Gemini",
         .settingsProviderGrok: "Grok",
         .settingsProviderCodex: "Codex CLI",
@@ -3719,7 +3727,10 @@ enum L10nTables {
         .settingsTestCLIInstalled: "已找到可执行文件。",
         .settingsTestCLINotInstalled: "未找到可执行文件。",
         .settingsModelSuggestions: "最近的模型",
->>>>>>> 26ee096adea5f236f8f3858040a606b851d3ac1e
+        .settingsBrowsing: "浏览",
+        .settingsPreferredBrowser: "首选浏览器",
+        .settingsPreferredBrowserSystem: "系统默认",
+        .settingsPreferredBrowserNote: "当 Mac 打开网页链接时使用。仅列出此 Mac 上已安装的浏览器。",
     ]
 
     nonisolated static let portugueseBrazil: [L10nKey: String] = [
@@ -4040,7 +4051,6 @@ enum L10nTables {
         .notchAccessibilityState: "O Mac está %@",
         .notchStepAccessibility: "Etapa: %@",
         .notchPermissionAccessibility: "Permissão necessária: %@",
-<<<<<<< HEAD
         .menuEdit: "Editar",
         .menuUndo: "Desfazer",
         .menuRedo: "Refazer",
@@ -4114,7 +4124,6 @@ enum L10nTables {
         .connectionsMCPNoTools: "Este servidor não oferece ferramentas.",
         .connectionsMCPToolsFailed: "Não foi possível carregar as ferramentas deste servidor.",
         .connectionsMCPToolsTimeout: "O servidor expirou ao listar ferramentas.",
-=======
         .settingsProviderGemini: "Gemini",
         .settingsProviderGrok: "Grok",
         .settingsProviderCodex: "Codex CLI",
@@ -4176,6 +4185,9 @@ enum L10nTables {
         .settingsTestCLIInstalled: "Executável encontrado.",
         .settingsTestCLINotInstalled: "Executável não encontrado.",
         .settingsModelSuggestions: "Modelos recentes",
->>>>>>> 26ee096adea5f236f8f3858040a606b851d3ac1e
+        .settingsBrowsing: "Navegação",
+        .settingsPreferredBrowser: "Navegador preferido",
+        .settingsPreferredBrowserSystem: "Padrão do sistema",
+        .settingsPreferredBrowserNote: "Usado quando o Mac abre um link da web. Apenas navegadores instalados neste Mac são listados.",
     ]
 }

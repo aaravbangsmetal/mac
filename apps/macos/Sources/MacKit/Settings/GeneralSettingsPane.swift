@@ -9,6 +9,7 @@ struct GeneralSettingsPane: View {
     @State private var launchAtLogin = false
     @State private var loginUpdateFailed = false
     @State private var isChangingLoginItem = false
+    @State private var browserHandlers: [BrowserHandler] = []
 
     init(store: SettingsStore = .shared) {
         self.store = store
@@ -48,6 +49,22 @@ struct GeneralSettingsPane: View {
                 LanguagePicker(language: replyLanguageBinding, title: l10n.t(.settingsReplyLanguage))
             }
 
+            Section {
+                Picker(l10n.t(.settingsPreferredBrowser), selection: preferredBrowserBinding) {
+                    Text(l10n.t(.settingsPreferredBrowserSystem)).tag("")
+                    ForEach(browserHandlers) { handler in
+                        Text(handler.name).tag(handler.identifier)
+                    }
+                }
+                .pickerStyle(.menu)
+                Text(l10n.t(.settingsPreferredBrowserNote))
+                    .font(.caption)
+                    .foregroundStyle(DesignTokens.Palette.secondaryLabel)
+                    .fixedSize(horizontal: false, vertical: true)
+            } header: {
+                Text(l10n.t(.settingsBrowsing))
+            }
+
             Section(l10n.t(.settingsShortcut)) {
                 LabeledContent(l10n.t(.settingsSessionShortcut)) {
                     Text(l10n.t(.settingsSessionShortcutKeys))
@@ -82,8 +99,27 @@ struct GeneralSettingsPane: View {
         .contentMargins(.top, 8, for: .scrollContent)
         .task {
             refreshLoginItem()
+            browserHandlers = BrowserCatalog.available()
             L10n.shared.adoptLanguageIfUnset(fromReplyLanguage: store.language)
         }
+    }
+
+    private var preferredBrowserBinding: Binding<String> {
+        Binding(
+            get: {
+                let stored = BrowserCatalog.normalize(store.preferredBrowser)
+                guard !stored.isEmpty,
+                      browserHandlers.contains(where: { $0.identifier == stored })
+                else {
+                    return ""
+                }
+                return stored
+            },
+            set: { newValue in
+                store.preferredBrowser = newValue
+                store.save()
+            }
+        )
     }
 
     private var interfaceLanguageBinding: Binding<AppLanguage> {

@@ -190,7 +190,7 @@ public final class PerceptionHub {
         case .valueChanged:
             return
         case .appActivated, .focusedWindowChanged, .focusedElementChanged,
-             .windowCreated, .titleChanged, .destroyed:
+             .windowCreated, .titleChanged, .destroyed, .menuOpened, .menuClosed:
             _ = refreshObservation()
             let focus = focusSnapshot()
             onFocusChanged?(focus.appName, focus.windowTitle)

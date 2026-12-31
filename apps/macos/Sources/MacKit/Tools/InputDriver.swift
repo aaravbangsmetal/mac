@@ -144,6 +144,35 @@ public struct HeldReleasePlan: Equatable, Sendable {
     }
 }
 
+/// Pure decision for user interruption during synthetic input. Input is only
+/// considered interrupted when a real mouse or keyboard event arrived after
+/// our last posted event, or the pointer moved away from where we left it.
+/// A grace period absorbs the system delivering our own just-posted events.
+public enum InputInterruptionPolicy {
+    /// Our own echo arrives at or after our post time, so a foreign event is
+    /// one whose age is measurably younger than the time since our last post.
+    public static let eventToleranceSeconds: Double = 0.0005
+    public static let pointerTolerance: Double = 3
+
+    public static func interrupted(
+        now: Double,
+        ownEventAt: Double,
+        newestForeignEventAge: Double?,
+        pointerDistance: Double?
+    ) -> Bool {
+        guard ownEventAt > 0 else { return false }
+        let elapsed = max(0, now - ownEventAt)
+        if let age = newestForeignEventAge, age.isFinite, age >= 0,
+           age < elapsed - eventToleranceSeconds {
+            return true
+        }
+        if let pointerDistance, pointerDistance > pointerTolerance {
+            return true
+        }
+        return false
+    }
+}
+
 /// Single cancellable input owner. Posts mouse and keyboard events at the HID
 /// tap in global top-left points, remembers any key or button still held and
 /// releases every one on cancellation, error, focus loss or stop. Callers
@@ -151,6 +180,44 @@ public struct HeldReleasePlan: Equatable, Sendable {
 @MainActor
 public enum InputDriver {
     private static var held = HeldInputTracker()
+    private static var ownEventAt: Double = 0
+    private static var programmaticPointer: CGPoint?
+
+    private static func markOwnEvent(pointer: CGPoint? = nil) {
+        ownEventAt = ProcessInfo.processInfo.systemUptime
+        if let pointer { programmaticPointer = pointer }
+    }
+
+    /// True when a real user mouse or keyboard event arrived after our last
+    /// posted event, or the user moved the pointer. Long input loops check
+    /// this before every step and stop instead of fighting the user.
+    public static func userInterruptionDetected() -> Bool {
+        guard ownEventAt > 0 else { return false }
+        let now = ProcessInfo.processInfo.systemUptime
+        let types: [CGEventType] = [
+            .keyDown, .flagsChanged, .leftMouseDown, .rightMouseDown,
+            .otherMouseDown, .leftMouseDragged, .rightMouseDragged,
+            .otherMouseDragged, .scrollWheel, .mouseMoved,
+        ]
+        var newest: Double?
+        for type in types {
+            let age = CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: type)
+            if age.isFinite, age >= 0, age < 60 {
+                newest = min(newest ?? age, age)
+            }
+        }
+        var distance: Double?
+        if let expected = programmaticPointer {
+            let current = currentPointerLocation()
+            distance = hypot(Double(current.x - expected.x), Double(current.y - expected.y))
+        }
+        return InputInterruptionPolicy.interrupted(
+            now: now,
+            ownEventAt: ownEventAt,
+            newestForeignEventAge: newest,
+            pointerDistance: distance
+        )
+    }
 
     // Created per event so no non-Sendable state is shared across threads.
     private static var source: CGEventSource? {
@@ -177,6 +244,7 @@ public enum InputDriver {
             mouseButton: .left
         ) else { return false }
         event.post(tap: .cghidEventTap)
+        markOwnEvent(pointer: point)
         return true
     }
 
@@ -206,6 +274,7 @@ public enum InputDriver {
                 usleep(40_000)
             }
         }
+        markOwnEvent(pointer: point)
         return true
     }
 
@@ -231,6 +300,7 @@ public enum InputDriver {
             event.location = mouseLocation
         }
         event.post(tap: .cghidEventTap)
+        markOwnEvent()
         return true
     }
 
@@ -245,6 +315,7 @@ public enum InputDriver {
         down.post(tap: .cghidEventTap)
         usleep(8_000)
         up.post(tap: .cghidEventTap)
+        markOwnEvent()
         return true
     }
 
@@ -254,7 +325,7 @@ public enum InputDriver {
         let chunks = TextChunker.chunks(text)
         guard !chunks.isEmpty else { return true }
         for (index, chunk) in chunks.enumerated() {
-            if Task.isCancelled { return false }
+            if Task.isCancelled || userInterruptionDetected() { return false }
             guard postUnicodeChunk(chunk) else { return false }
             if index < chunks.count - 1 {
                 do {
@@ -280,6 +351,7 @@ public enum InputDriver {
         }
         down.post(tap: .cghidEventTap)
         up.post(tap: .cghidEventTap)
+        markOwnEvent()
         return true
     }
 
@@ -293,6 +365,7 @@ public enum InputDriver {
         down.flags = modifiers.cgFlags
         down.post(tap: .cghidEventTap)
         held.pressKey(code)
+        markOwnEvent()
         return true
     }
 
@@ -304,6 +377,7 @@ public enum InputDriver {
         }
         up.flags = modifiers.cgFlags
         up.post(tap: .cghidEventTap)
+        markOwnEvent()
         return true
     }
 
@@ -317,6 +391,7 @@ public enum InputDriver {
         ) else { return false }
         down.post(tap: .cghidEventTap)
         held.pressButton(button)
+        markOwnEvent(pointer: point)
         return true
     }
 
@@ -330,6 +405,7 @@ public enum InputDriver {
             mouseButton: button.cgButton
         ) else { return false }
         up.post(tap: .cghidEventTap)
+        markOwnEvent(pointer: point)
         return true
     }
 
@@ -342,6 +418,7 @@ public enum InputDriver {
             mouseButton: button.cgButton
         ) else { return false }
         drag.post(tap: .cghidEventTap)
+        markOwnEvent(pointer: point)
         return true
     }
 
@@ -370,6 +447,7 @@ public enum InputDriver {
                 up.post(tap: .cghidEventTap)
             }
         }
+        if plan.count > 0 { markOwnEvent() }
         return plan.count
     }
 }

@@ -42,6 +42,21 @@ private final class BridgeTimeoutGate: @unchecked Sendable {
     }
 }
 
+/// Result of probing the extension for the active tab and its window focus.
+public struct BrowserActiveTabProbe: Equatable, Sendable {
+    public var tabId: Int
+    public var title: String?
+    public var windowId: Int?
+    public var windowFocused: Bool?
+
+    public init(tabId: Int, title: String? = nil, windowId: Int? = nil, windowFocused: Bool? = nil) {
+        self.tabId = tabId
+        self.title = title
+        self.windowId = windowId
+        self.windowFocused = windowFocused
+    }
+}
+
 /// App-side client for the browser bridge.
 ///
 /// A transport closure carries one JSON command object to the native host and
@@ -278,6 +293,30 @@ public final class BrowserBridgeService {
             break
         }
         return result
+    }
+
+    /// Probes the extension for the currently active browser tab and whether
+    /// the browser reports that tab's window as focused. Returns nil when the
+    /// extension cannot answer; callers treat that as "not checked" rather
+    /// than as proof that the active tab is correct.
+    public func probeActiveTab(timeoutMilliseconds: Int = 1500) async -> BrowserActiveTabProbe? {
+        do {
+            let response = try await commandWithTimeout(.status, timeoutMilliseconds: timeoutMilliseconds)
+            guard response.ok,
+                  let parsed = try? response.decodeResult(BrowserStatusResult.self),
+                  parsed.connected,
+                  let tab = parsed.activeTab else {
+                return nil
+            }
+            return BrowserActiveTabProbe(
+                tabId: tab.tabId,
+                title: tab.title,
+                windowId: tab.windowId,
+                windowFocused: parsed.windowFocused
+            )
+        } catch {
+            return nil
+        }
     }
 
     /// Probes the bridge with a short deadline and reports each condition

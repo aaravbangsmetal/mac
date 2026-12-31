@@ -27,13 +27,20 @@ public final class UITools {
                     throw ToolFailure(ToolErrorCode.secureField, "Clicking a secure field is not allowed.")
                 }
                 if AX.perform(AX.pressAction, on: entry.element) {
-                    return ToolResults.success(["changed": true], effect: .unknown(.axValue))
+                    OverlayBridge.shared.clickHandler?(CGPoint(x: entry.frame.midX, y: entry.frame.midY))
+                    let afterState = stateSignature(entry.element)
+                    var output: [String: Any] = ["changed": true]
+                    if !afterState.isEmpty { output["state"] = afterState }
+                    // AXPress proves dispatch, not which semantic state the
+                    // app adopted. Only a specific expected state verifies.
+                    return ToolResults.success(output, effect: .unknown(.axValue))
                 }
                 let point = CGPoint(x: entry.frame.midX, y: entry.frame.midY)
                 try requireFrontmostMatchesLastRead()
                 guard InputDriver.click(at: point) else {
                     throw ToolFailure(ToolErrorCode.failed, "The click could not be sent.")
                 }
+                OverlayBridge.shared.clickHandler?(point)
                 return ToolResults.success([
                     "changed": true,
                     "x": Int(point.x.rounded()),
@@ -47,6 +54,7 @@ public final class UITools {
             guard InputDriver.click(at: point) else {
                 throw ToolFailure(ToolErrorCode.failed, "The click could not be sent.")
             }
+            OverlayBridge.shared.clickHandler?(point)
             return ToolResults.success([
                 "changed": true,
                 "x": Int(point.x.rounded()),
@@ -70,13 +78,20 @@ public final class UITools {
                 throw ToolFailure(ToolErrorCode.secureField, "Pressing a secure field is not allowed.")
             }
             if AX.perform(AX.pressAction, on: entry.element) {
-                return ToolResults.success(["changed": true], effect: .unknown(.axValue))
+                OverlayBridge.shared.clickHandler?(CGPoint(x: entry.frame.midX, y: entry.frame.midY))
+                    let afterState = stateSignature(entry.element)
+                var output: [String: Any] = ["changed": true]
+                if !afterState.isEmpty { output["state"] = afterState }
+                // AXPress proves dispatch, not which semantic state the app
+                // adopted. Only a specific expected state verifies.
+                return ToolResults.success(output, effect: .unknown(.axValue))
             }
             let point = CGPoint(x: entry.frame.midX, y: entry.frame.midY)
             try requireFrontmostMatchesLastRead()
             guard InputDriver.click(at: point) else {
                 throw ToolFailure(ToolErrorCode.failed, "The press could not be sent.")
             }
+            OverlayBridge.shared.clickHandler?(point)
             return ToolResults.success(["changed": true], effect: .unknown(.none))
         } catch let failure as ToolFailure {
             return ToolResults.failure(failure.code, failure.message)
@@ -96,7 +111,8 @@ public final class UITools {
                 throw ToolFailure(ToolErrorCode.secureField, "Focusing a secure field is not allowed.")
             }
             let focused = focusEntry(entry)
-            return ToolResults.success(["focused": focused])
+            let confirmed = focused && focusedElementMatches(entry)
+            return ToolResults.success(["focused": confirmed])
         } catch let failure as ToolFailure {
             return ToolResults.failure(failure.code, failure.message)
         } catch {
@@ -175,6 +191,9 @@ public final class UITools {
             for step in plan {
                 if Task.isCancelled {
                     throw ToolFailure(ToolErrorCode.cancelled, "Typing was cancelled.")
+                }
+                if InputDriver.userInterruptionDetected() {
+                    throw ToolFailure(ToolErrorCode.targetChanged, "You took over the mouse or keyboard, so typing stopped.")
                 }
                 try verifyDraftFocus(
                     targetEntry: targetEntry,
@@ -303,6 +322,9 @@ public final class UITools {
                 if Task.isCancelled {
                     throw ToolFailure(ToolErrorCode.cancelled, "Setting the value was cancelled.")
                 }
+                if InputDriver.userInterruptionDetected() {
+                    throw ToolFailure(ToolErrorCode.targetChanged, "You took over the mouse or keyboard, so setting the value stopped.")
+                }
                 try verifyDraftFocus(targetEntry: entry, identity: identity, startPID: startPID)
                 try requireNoSecureInput()
                 switch step {
@@ -340,7 +362,7 @@ public final class UITools {
 
     // MARK: - ui_scroll
 
-    public func scroll(_ args: ToolArguments) -> ToolResult {
+    public func scroll(_ args: ToolArguments) async -> ToolResult {
         do {
             try requireTrust()
             let raw = try args.requiredString("direction")
@@ -349,6 +371,37 @@ public final class UITools {
             }
             let requested = try args.optionalNumber("amount") ?? 3
             let amount = Int(min(max(requested.rounded(), 1), 100))
+            if let target = try args.optionalString("target") {
+                let entry = try resolveEntry(target)
+                try requireFrontmostMatchesLastRead()
+                let before = scrollPosition(of: entry.element, direction: direction)
+                let point = CGPoint(x: entry.frame.midX, y: entry.frame.midY)
+                guard InputDriver.postMouseMove(to: point) else {
+                    throw ToolFailure(ToolErrorCode.failed, "The pointer could not be moved to the scroll area.")
+                }
+                OverlayBridge.shared.pointHandler?(point.x, point.y, nil)
+                try await pause(15)
+                guard !InputDriver.userInterruptionDetected(),
+                      let live = store.resolve(target), CFEqual(live.element, entry.element),
+                      NSWorkspace.shared.frontmostApplication?.processIdentifier == entry.pid else {
+                    throw ToolFailure(ToolErrorCode.targetChanged, "Scroll interrupted. Read the screen again.")
+                }
+                guard InputDriver.scroll(direction: direction, amount: amount) else {
+                    throw ToolFailure(ToolErrorCode.failed, "The scroll could not be sent.")
+                }
+                try await pause(90)
+                guard !InputDriver.userInterruptionDetected(),
+                      NSWorkspace.shared.frontmostApplication?.processIdentifier == entry.pid else {
+                    throw ToolFailure(ToolErrorCode.targetChanged, "Scroll outcome unknown. Read the screen again.")
+                }
+                let after = scrollPosition(of: entry.element, direction: direction)
+                let effect = ScrollVerifier.evidence(before: before, after: after, direction: direction)
+                let contradicted = effect.status == .contradicted
+                return ToolResults.success(
+                    ["changed": !contradicted, "targeted": true, "verified": effect.status == .verified],
+                    effect: effect
+                )
+            }
             guard InputDriver.scroll(direction: direction, amount: amount) else {
                 throw ToolFailure(ToolErrorCode.failed, "The scroll could not be sent.")
             }
@@ -371,6 +424,7 @@ public final class UITools {
             guard InputDriver.postMouseMove(to: CGPoint(x: x, y: y)) else {
                 throw ToolFailure(ToolErrorCode.failed, "The pointer could not be moved.")
             }
+            OverlayBridge.shared.pointHandler?(x, y, nil)
             return ToolResults.success(["moved": true])
         } catch let failure as ToolFailure {
             return ToolResults.failure(failure.code, failure.message)
@@ -509,6 +563,66 @@ public final class UITools {
         }
     }
 
+    // MARK: - Live state and scroll probes
+
+    /// Compact structural snapshot used only for local effect evidence.
+    private func stateSignature(_ element: AXUIElement) -> String {
+        let role = AX.stringAttribute(element, AX.roleAttr) ?? ""
+        return AXSnapshotReader.stateTokens(
+            element: element,
+            role: role,
+            secure: AX.isSecure(role: role, subrole: AX.subrole(of: element)),
+            value: AX.copyAttribute(element, AX.valueAttr)
+        )
+    }
+
+    private func focusedElementMatches(_ entry: ElementStore.Entry) -> Bool {
+        let pid = entry.pid ?? store.currentPID
+        guard let pid else { return false }
+        let appElement = AXUIElementCreateApplication(pid)
+        AXUIElementSetMessagingTimeout(appElement, AX.messagingTimeout)
+        guard let focused = AX.focusedUIElement(of: appElement) else { return false }
+        return CFEqual(focused, entry.element)
+    }
+
+    /// Reads the scroller position that corresponds to `direction`: the
+    /// element's own scroll bars first, then the nearest descendant scrollers.
+    private func scrollPosition(of element: AXUIElement, direction: ScrollDirection) -> Double? {
+        let vertical = direction == .up || direction == .down
+        let attr = vertical ? AX.verticalScrollBarAttr : AX.horizontalScrollBarAttr
+        if let bar = AX.elementAttribute(element, attr),
+           let value = AX.doubleAttribute(bar, AX.valueAttr) {
+            return value
+        }
+        let role = AX.stringAttribute(element, AX.roleAttr) ?? ""
+        if role == "AXScrollBar", let value = AX.doubleAttribute(element, AX.valueAttr) {
+            return value
+        }
+        let wantedOrientation = vertical ? "AXVerticalOrientation" : "AXHorizontalOrientation"
+        var queue: [AXUIElement] = [element]
+        var head = 0
+        var visited = 0
+        var fallback: Double?
+        while head < queue.count, visited < 160 {
+            let current = queue[head]
+            head += 1
+            visited += 1
+            AXUIElementSetMessagingTimeout(current, AX.messagingTimeout)
+            let currentRole = AX.stringAttribute(current, AX.roleAttr) ?? ""
+            if currentRole == "AXScrollBar", let value = AX.doubleAttribute(current, AX.valueAttr) {
+                let orientation = AX.stringAttribute(current, AX.orientationAttr) ?? ""
+                if orientation == wantedOrientation { return value }
+                if orientation.isEmpty, fallback == nil { fallback = value }
+            }
+            if visited < 160 {
+                for child in AX.children(of: current).prefix(24) {
+                    queue.append(child)
+                }
+            }
+        }
+        return fallback
+    }
+
     // MARK: - Helpers
 
     private func requireTrust() throws {
@@ -528,6 +642,7 @@ public final class UITools {
     }
 
     private func resolveEntry(_ target: String) throws -> ElementStore.Entry {
+        try requireFrontmostMatchesLastRead()
         guard let entry = store.resolve(target) else {
             throw ToolFailure(ToolErrorCode.targetNotFound, "No element matches \(target). Read the screen again.")
         }

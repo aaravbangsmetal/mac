@@ -177,6 +177,7 @@ pub const Task = struct {
     goal: []const u8,
     state: TaskState,
     restart_blocked: bool = false,
+    return_after_detour: bool = false,
     intent_revision: u64 = 0,
     verified_steps: usize = 0,
     outstanding_steps: usize = 0,
@@ -325,7 +326,7 @@ pub const TaskAgenda = struct {
     }
 
     /// Retire the completed, failed, or explicitly cancelled active goal.
-    /// Older goals stay paused until the user requests resume.
+    /// The session decides whether a read-only detour can return.
     pub fn removeActive(self: *TaskAgenda) void {
         if (self.active() == null) return;
         self.dropLatest();

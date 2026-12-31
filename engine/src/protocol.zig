@@ -173,7 +173,14 @@ pub fn parseInbound(arena: Allocator, bytes: []const u8) error{OutOfMemory}!?Inb
         var output_json: []const u8 = "{}";
         if (obj.get("output")) |raw| {
             if (raw != .null) {
-                output_json = std.json.Stringify.valueAlloc(arena, raw, .{}) catch return error.OutOfMemory;
+                // Keep native evidence attached through the asynchronous result queue.
+                var normalized = raw;
+                if (obj.get("effect")) |effect| {
+                    if (normalized == .object and effect == .object) {
+                        try normalized.object.put(arena, "effect", effect);
+                    }
+                }
+                output_json = std.json.Stringify.valueAlloc(arena, normalized, .{}) catch return error.OutOfMemory;
             }
         }
         var effect: ?EffectRecord = null;

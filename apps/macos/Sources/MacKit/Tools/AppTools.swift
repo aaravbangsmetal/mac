@@ -229,7 +229,10 @@ public enum AppTools {
         }
     }
 
-    public static func openURL(_ args: ToolArguments) -> ToolResult {
+    /// Opens an http or https link in the user's preferred discovered browser,
+    /// or the system default when no usable preference is set. The argument is
+    /// validated before any handler is consulted or launched.
+    public static func openURL(_ args: ToolArguments, store: SettingsStore = .shared) async -> ToolResult {
         do {
             let raw = try args.requiredString("url")
             guard let url = URL(string: raw),
@@ -239,7 +242,14 @@ public enum AppTools {
                   !host.isEmpty else {
                 throw ToolFailure(ToolErrorCode.badArguments, "'url' must be an http or https URL.")
             }
-            guard NSWorkspace.shared.open(url) else {
+            let preferred = BrowserCatalog.normalize(store.preferredBrowser)
+            let handlers = preferred.isEmpty ? [] : BrowserCatalog.available()
+            let opened = await BrowserOpen.open(
+                url: url,
+                preferredIdentifier: preferred,
+                handlers: handlers
+            )
+            guard opened else {
                 throw ToolFailure(ToolErrorCode.failed, "The URL could not be opened.")
             }
             return ToolResults.success(["opened": true])

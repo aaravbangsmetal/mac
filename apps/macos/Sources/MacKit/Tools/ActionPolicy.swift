@@ -1,6 +1,85 @@
 import AppKit
+import ApplicationServices
 import CoreGraphics
 import Foundation
+
+/// Opaque, process-local identity for an observed window. Built from the
+/// process id and the Accessibility window's CFHash; stable while the same
+/// window is observed in this process and reveals no title or screen text.
+public enum WindowIdentity {
+    public static func make(pid: pid_t, windowHash: UInt) -> String {
+        let pidPart = UInt64(UInt32(bitPattern: pid))
+        return "win_" + ActionPolicy.fnv1a64Hex("\(pidPart):\(windowHash)")
+    }
+
+    public static func make(pid: pid_t, window: AXUIElement) -> String {
+        make(pid: pid, windowHash: UInt(CFHash(window)))
+    }
+}
+
+/// One screen_read's target binding. The token is opaque and single-read:
+/// a later successful read or any invalidation replaces it, so an old token
+/// can never authorize a target observed at another time.
+public struct IssuedTargetToken: Equatable, Sendable {
+    public let token: String
+    public let processID: pid_t
+    public let windowIdentity: String
+    public let observationGeneration: UInt64
+    public let readSerial: UInt64
+
+    public init(
+        token: String,
+        processID: pid_t,
+        windowIdentity: String,
+        observationGeneration: UInt64,
+        readSerial: UInt64
+    ) {
+        self.token = token
+        self.processID = processID
+        self.windowIdentity = windowIdentity
+        self.observationGeneration = observationGeneration
+        self.readSerial = readSerial
+    }
+}
+
+/// Issues and validates target tokens bound to pid, window identity,
+/// observation generation and a per-process nonce/read counter.
+public enum TargetTokenPolicy {
+    public static let prefix = "tt_"
+
+    public static func issue(
+        nonce: UInt64,
+        readSerial: UInt64,
+        processID: pid_t,
+        windowIdentity: String,
+        observationGeneration: UInt64
+    ) -> IssuedTargetToken {
+        let material = "\(nonce)|\(readSerial)|\(UInt32(bitPattern: processID))|\(windowIdentity)|\(observationGeneration)"
+        return IssuedTargetToken(
+            token: prefix + ActionPolicy.fnv1a64Hex(material),
+            processID: processID,
+            windowIdentity: windowIdentity,
+            observationGeneration: observationGeneration,
+            readSerial: readSerial
+        )
+    }
+
+    /// Exact match against the binding issued for the current read. Optional
+    /// live facts must agree when supplied; nil means that fact was not given.
+    public static func matches(
+        _ issued: IssuedTargetToken?,
+        token: String,
+        processID: pid_t? = nil,
+        windowIdentity: String? = nil,
+        observationGeneration: UInt64? = nil
+    ) -> Bool {
+        guard let issued, !token.isEmpty, issued.token == token else { return false }
+        if let processID, issued.processID != processID { return false }
+        if let windowIdentity, issued.windowIdentity != windowIdentity { return false }
+        if let observationGeneration, issued.observationGeneration != observationGeneration { return false }
+        return true
+    }
+}
 
 /// A snapshot of the facts that identify a target window at one moment: the
 /// frontmost process, the focused window, the display/scale and the shared
@@ -52,7 +131,10 @@ public struct ToolExecutionContext: Sendable {
     public let actionID: String?
     public let approval: ApprovalToken?
 
-    public init(actionID: String? = nil, approval: ApprovalToken? = nil) {
+    public let targetToken: String?
+
+    public init(actionID: String? = nil, approval: ApprovalToken? = nil, targetToken: String? = nil) {
+        self.targetToken = targetToken
         self.actionID = actionID
         self.approval = approval
     }
@@ -221,7 +303,7 @@ public enum ActionPolicy {
         return out
     }
 
-    private static func fnv1a64Hex(_ text: String) -> String {
+    static func fnv1a64Hex(_ text: String) -> String {
         var hash: UInt64 = 0xcbf29ce484222325
         for byte in text.utf8 {
             hash ^= UInt64(byte)

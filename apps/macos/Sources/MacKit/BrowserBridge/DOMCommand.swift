@@ -578,6 +578,9 @@ public struct BrowserStatusResult: Codable, Equatable, Sendable {
     public var documentId: String?
     public var snapshotId: Int?
     public var activeTab: BrowserActiveTab?
+    /// Whether the browser reports the active tab's window as focused. Nil on
+    /// older extensions that do not send it.
+    public var windowFocused: Bool?
 
     public init(
         connected: Bool,
@@ -587,7 +590,8 @@ public struct BrowserStatusResult: Codable, Equatable, Sendable {
         activePage: Bool = false,
         documentId: String? = nil,
         snapshotId: Int? = nil,
-        activeTab: BrowserActiveTab? = nil
+        activeTab: BrowserActiveTab? = nil,
+        windowFocused: Bool? = nil
     ) {
         self.connected = connected
         self.host = host
@@ -597,6 +601,7 @@ public struct BrowserStatusResult: Codable, Equatable, Sendable {
         self.documentId = documentId
         self.snapshotId = snapshotId
         self.activeTab = activeTab
+        self.windowFocused = windowFocused
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -608,6 +613,7 @@ public struct BrowserStatusResult: Codable, Equatable, Sendable {
         case documentId
         case snapshotId
         case activeTab
+        case windowFocused
     }
 
     public init(from decoder: Decoder) throws {
@@ -620,6 +626,7 @@ public struct BrowserStatusResult: Codable, Equatable, Sendable {
         documentId = try container.decodeIfPresent(String.self, forKey: .documentId)
         snapshotId = try container.decodeIfPresent(Int.self, forKey: .snapshotId)
         activeTab = try container.decodeIfPresent(BrowserActiveTab.self, forKey: .activeTab)
+        windowFocused = try container.decodeIfPresent(Bool.self, forKey: .windowFocused)
     }
 }
 
@@ -627,11 +634,13 @@ public struct BrowserActiveTab: Codable, Equatable, Sendable {
     public var tabId: Int
     public var url: String?
     public var title: String?
+    public var windowId: Int?
 
-    public init(tabId: Int, url: String? = nil, title: String? = nil) {
+    public init(tabId: Int, url: String? = nil, title: String? = nil, windowId: Int? = nil) {
         self.tabId = tabId
         self.url = url
         self.title = title
+        self.windowId = windowId
     }
 }
 

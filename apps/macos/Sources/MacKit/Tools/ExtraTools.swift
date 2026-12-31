@@ -748,14 +748,15 @@ public enum ExtraTools {
     }
 
     public static func browserTabs() -> ToolResult {
-        let tabs = BrowserTabs.listTabs()
-        let text = BrowserTabs.digest(tabs: tabs)
-        let payload: [[String: Any]] = tabs.map { tab in
+        let issued = BrowserTabs.tabsWithReferences()
+        let text = TabLogic.referenceDigest(issued)
+        let payload: [[String: Any]] = issued.map { entry in
             [
-                "app": tab.appName,
-                "window": tab.windowTitle,
-                "title": tab.tabTitle,
-                "selected": tab.isSelected,
+                "ref": entry.reference,
+                "app": entry.tab.appName,
+                "window": entry.tab.windowTitle,
+                "title": entry.tab.tabTitle,
+                "selected": entry.tab.isSelected,
             ]
         }
         return ToolResults.success(["text": text, "tabs": payload])
@@ -763,28 +764,189 @@ public enum ExtraTools {
 
     public static func browserTabSelect(_ args: ToolArguments) async -> ToolResult {
         do {
-            let title = try args.requiredString("title")
+            let rawReference = try args.optionalString("ref")
+            let reference = rawReference?.trimmingCharacters(in: .whitespacesAndNewlines)
+            if rawReference != nil, reference?.isEmpty != false {
+                throw ToolFailure(ToolErrorCode.badArguments, "Invalid arguments for browser_tab_select.")
+            }
+            let rawTitle = try args.optionalString("title")
+            let title = rawTitle?.trimmingCharacters(in: .whitespacesAndNewlines)
+            if rawTitle != nil, title?.isEmpty != false {
+                throw ToolFailure(ToolErrorCode.badArguments, "Invalid arguments for browser_tab_select.")
+            }
             let app = try args.optionalString("app") ?? ""
-            let selected = await BrowserTabs.selectTab(appName: app, tabTitleContains: title)
-            guard selected else {
-                return ToolResults.failure(
-                    ToolErrorCode.targetNotFound,
-                    "No browser tab matched that title. List the tabs and try again."
+            let rawWindow = try args.optionalString("window")
+            let window = rawWindow?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let windowFilter = (window?.isEmpty == false) ? window : nil
+            guard reference != nil || title != nil else {
+                throw ToolFailure(ToolErrorCode.badArguments, "Invalid arguments for browser_tab_select.")
+            }
+
+            let service = BrowserBridgeService.shared
+            let report: TabSelectionResult
+            if let reference {
+                report = await BrowserTabs.selectTab(reference: reference)
+            } else {
+                report = await BrowserTabs.selectTabWithRecovery(
+                    appName: app,
+                    tabTitleContains: title ?? "",
+                    windowTitleContains: windowFilter,
+                    maxAttempts: 3
                 )
             }
-            let service = BrowserBridgeService.shared
-            service.invalidateForTabChange()
-            var output: [String: Any] = ["selected": true, "verified": false]
-            if let snapshot = try? await service.refreshSnapshot() {
-                output["verified"] = true
-                if let tabId = snapshot.tabId {
-                    output["tabId"] = tabId
-                }
-                if let documentId = snapshot.documentId {
-                    output["documentId"] = documentId
-                }
-                output["snapshotId"] = snapshot.snapshotId
+
+            // A target was attempted (or the tab may already have moved), so
+            // the previous page identity is no longer trustworthy.
+            if report.tab != nil {
+                service.invalidateForTabChange()
             }
+
+            if let failure = report.failure {
+                switch failure {
+                case .accessibilityUnavailable:
+                    return ToolResults.failure(
+                        ToolErrorCode.accessibilityDenied,
+                        "Accessibility access is needed to select browser tabs."
+                    )
+                case .targetNotFound:
+                    let message = reference != nil
+                        ? "No browser tab matched that reference. List the tabs and try again."
+                        : "No browser tab matched that title. List the tabs and try again."
+                    return ToolResults.failure(ToolErrorCode.targetNotFound, message)
+                case .notSelected:
+                    return ToolResults.failure(
+                        ToolErrorCode.targetNotFound,
+                        "No browser tab could be selected. List the tabs and try again."
+                    )
+                case .notFocused:
+                    break
+                }
+            }
+
+            var output: [String: Any] = [
+                "selected": report.selected,
+                "focused": report.focused,
+                "verified": false,
+            ]
+            guard report.selected else {
+                return ToolResults.failure(
+                    ToolErrorCode.targetNotFound,
+                    "No browser tab could be selected. List the tabs and try again."
+                )
+            }
+            guard report.focused, let grounded = report.tab else {
+                output["reason"] = "focus_unverified"
+                if report.attempts > 1 { output["attempts"] = report.attempts }
+                return ToolResults.success(output)
+            }
+
+            var activeReport = report
+            var totalAttempts = report.attempts
+            var targetTab = grounded
+            var verified = false
+            var reason = "identity_unverified"
+            let maxVerificationAttempts = 2
+            verificationLoop: for attempt in 1...maxVerificationAttempts {
+                if attempt > 1 {
+                    // Re-ground and re-focus the same tab before trying the
+                    // snapshot again; the browser may have raced the first focus.
+                    let recovered = await BrowserTabs.selectTab(grounding: targetTab, maxAttempts: 2)
+                    activeReport = recovered
+                    totalAttempts += recovered.attempts
+                    if let refreshedTab = recovered.tab { targetTab = refreshedTab }
+                    output["selected"] = recovered.selected
+                    output["focused"] = recovered.focused
+                    guard recovered.verified else {
+                        reason = "focus_unverified"
+                        service.invalidateForTabChange()
+                        break verificationLoop
+                    }
+                }
+
+                let snapshot: DOMSnapshot
+                do {
+                    snapshot = try await service.refreshSnapshot()
+                } catch let error as BrowserBridgeError {
+                    service.invalidateForTabChange()
+                    if case .transportUnavailable = error {
+                        reason = "bridge_unavailable"
+                        break verificationLoop
+                    }
+                    reason = "snapshot_unavailable"
+                    if TabLogic.shouldRetryIdentityVerification(
+                        .titleMismatch,
+                        attempt: attempt,
+                        maxAttempts: maxVerificationAttempts
+                    ) {
+                        continue verificationLoop
+                    }
+                    break verificationLoop
+                } catch {
+                    service.invalidateForTabChange()
+                    reason = "snapshot_unavailable"
+                    if TabLogic.shouldRetryIdentityVerification(
+                        .titleMismatch,
+                        attempt: attempt,
+                        maxAttempts: maxVerificationAttempts
+                    ) {
+                        continue verificationLoop
+                    }
+                    break verificationLoop
+                }
+
+                var verdict = TabLogic.verifySnapshotIdentity(
+                    snapshot: snapshot,
+                    expectedTabTitle: targetTab.tabTitle
+                )
+                if verdict == .verified,
+                   let probe = await service.probeActiveTab() {
+                    if probe.tabId != snapshot.tabId {
+                        verdict = .tabChanged
+                    } else if probe.windowFocused == false {
+                        verdict = .windowUnfocused
+                    }
+                }
+
+                switch verdict {
+                case .verified:
+                    verified = true
+                    output["verified"] = true
+                    if let tabId = snapshot.tabId { output["tabId"] = tabId }
+                    if let documentId = snapshot.documentId { output["documentId"] = documentId }
+                    output["snapshotId"] = snapshot.snapshotId
+                    break verificationLoop
+                case .missingIdentity:
+                    service.invalidateForTabChange()
+                    reason = "identity_unavailable"
+                    break verificationLoop
+                case .titleMismatch, .windowUnfocused, .tabChanged:
+                    service.invalidateForTabChange()
+                    switch verdict {
+                    case .windowUnfocused:
+                        reason = "window_unfocused"
+                    case .tabChanged:
+                        reason = "tab_changed"
+                    default:
+                        reason = "identity_mismatch"
+                    }
+                    guard TabLogic.shouldRetryIdentityVerification(
+                        verdict,
+                        attempt: attempt,
+                        maxAttempts: maxVerificationAttempts
+                    ) else {
+                        break verificationLoop
+                    }
+                    continue verificationLoop
+                }
+            }
+
+            if !verified {
+                service.invalidateForTabChange()
+                output["verified"] = false
+                output["reason"] = reason
+            }
+            if totalAttempts > 1 { output["attempts"] = totalAttempts }
+            if activeReport.recovered || (verified && totalAttempts > 1) { output["recovered"] = true }
             return ToolResults.success(output)
         } catch let failure as ToolFailure {
             return ToolResults.failure(failure.code, failure.message)

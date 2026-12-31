@@ -45,16 +45,20 @@ public enum SelectMatcher {
         raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
     }
 
-    /// Chooses the best visible label for `option`: exact (case-insensitive),
-    /// then prefix, then substring. Returns the candidate index.
+    /// An abbreviated or repeated label is a reason to inspect again.
     public static func match(option: String, in labels: [String]) -> Int? {
         let wanted = normalize(option)
         guard !wanted.isEmpty else { return nil }
-        let normalized = labels.map(normalize)
-        if let exact = normalized.firstIndex(of: wanted) { return exact }
-        if let prefix = normalized.firstIndex(where: { $0.hasPrefix(wanted) }) { return prefix }
-        if let contains = normalized.firstIndex(where: { $0.contains(wanted) }) { return contains }
-        return nil
+        let found = labels.indices.filter { normalize(labels[$0]) == wanted }
+        return found.count == 1 ? found.first : nil
+    }
+
+    public static func selectionEvidence(option: String, value: String?, selected: Bool?) -> EffectEvidence {
+        if let value, !normalize(value).isEmpty {
+            return match(option: option, in: [value]) == nil ? .contradicted(.selection) : .verified(.selection)
+        }
+        guard let selected else { return .unknown(.selection) }
+        return selected ? .verified(.selection) : .contradicted(.selection)
     }
 
     public static func isSelected(markChar: String?, selected: Bool?) -> Bool {
@@ -91,7 +95,7 @@ public enum ControlTools {
             if !pressed {
                 return ToolResults.success(
                     ["changed": false, "state": before ?? desired ?? false],
-                    effect: .unknown(.axValue)
+                    effect: .verified(.axValue)
                 )
             }
             let sent = try press(entry: entry, store: store, errorMessage: "The control could not be pressed.")
@@ -106,6 +110,7 @@ public enum ControlTools {
             } catch {
                 throw ToolFailure(ToolErrorCode.cancelled, "The toggle was cancelled.")
             }
+            try validate(entry, store: store)
             let after = readToggleState(entry.element, role: entry.axRole)
             let changed = ToggleDecision.resultingChange(before: before, after: after, pressed: true)
             let state = after ?? desired ?? before ?? false
@@ -155,18 +160,11 @@ public enum ControlTools {
         option: String,
         store: ElementStore
     ) async throws -> ToolResult {
-        var items = menuItems(in: entry.element)
-        if items.isEmpty {
-            _ = try? press(entry: entry, store: store, errorMessage: "The menu could not be opened.")
-            do {
-                try await Task.sleep(for: .milliseconds(90))
-            } catch {
-                throw ToolFailure(ToolErrorCode.cancelled, "The selection was cancelled.")
-            }
-            items = openMenuItems(entry: entry, store: store)
-        }
+        // Disclosure is its own gated action. Never press a guessed option
+        // or search unrelated menus in other windows of the process.
+        let items = menuItems(in: entry.element)
         guard !items.isEmpty else {
-            throw ToolFailure(ToolErrorCode.unsupported, "The popup menu has no readable items.")
+            throw ToolFailure(ToolErrorCode.unsupported, "Open this menu and read the visible choices before selecting.")
         }
         let labels = items.map { menuItemLabel($0) }
         guard let index = SelectMatcher.match(option: option, in: labels) else {
@@ -187,12 +185,15 @@ public enum ControlTools {
         if beforeSelected {
             return ToolResults.success(
                 ["changed": false, "selected": true, "option": title],
-                effect: .unknown(.selection)
+                effect: .verified(.selection)
             )
         }
 
+        try validate(entry, store: store)
+        guard AX.isEnabled(item), menuItemLabel(item) == title else {
+            throw ToolFailure(ToolErrorCode.targetChanged, "The choice changed. Read the menu again.")
+        }
         let pressed = AX.perform(AX.pressAction, on: item)
-            || AX.perform("AXPick", on: item)
         guard pressed else {
             throw ToolFailure(ToolErrorCode.failed, "The menu option could not be selected.")
         }
@@ -201,31 +202,12 @@ public enum ControlTools {
         } catch {
             throw ToolFailure(ToolErrorCode.cancelled, "The selection was cancelled.")
         }
-        let afterMark = AX.stringAttribute(item, AX.markCharAttr)
-        let afterPopup = AX.stringAttribute(entry.element, AX.valueAttr)
-            ?? AX.stringAttribute(entry.element, AX.titleAttr)
-            ?? ""
-        let afterSelected: Bool?
-        if let afterMark {
-            afterSelected = !afterMark.isEmpty
-                || afterPopup.trimmingCharacters(in: .whitespacesAndNewlines)
-                    .range(of: title, options: [.caseInsensitive]) != nil
-        } else if !afterPopup.isEmpty {
-            afterSelected = afterPopup.trimmingCharacters(in: .whitespacesAndNewlines)
-                .caseInsensitiveCompare(title) == .orderedSame
-                || afterPopup.range(of: title, options: [.caseInsensitive]) != nil
-        } else {
-            afterSelected = nil
-        }
-        let changed = afterSelected ?? true
-        let effect: EffectEvidence
-        if let afterSelected {
-            effect = afterSelected ? .verified(.selection) : .contradicted(.selection)
-        } else {
-            effect = .unknown(.selection)
-        }
+        try validate(entry, store: store)
+        let effect = SelectMatcher.selectionEvidence(
+            option: title, value: AX.stringAttribute(entry.element, AX.valueAttr), selected: readSelected(item)
+        )
         return ToolResults.success(
-            ["changed": changed, "selected": afterSelected ?? true, "option": title],
+            ["changed": effect.status == .verified, "selected": effect.status == .verified, "option": title],
             effect: effect
         )
     }
@@ -285,28 +267,26 @@ public enum ControlTools {
         if beforeSelected == true {
             return ToolResults.success(
                 ["changed": false, "selected": true, "option": chosen.label],
-                effect: .unknown(.selection)
+                effect: .verified(.selection)
             )
         }
-        var pressed = AX.perform(AX.pressAction, on: chosen.pressable)
-        if !pressed, !CFEqual(chosen.element, chosen.pressable) {
-            pressed = AX.perform(AX.pressAction, on: chosen.element)
-        }
-        if !pressed {
-            _ = try? press(entry: entry, store: store, errorMessage: "The option could not be selected.")
-            pressed = true
+        try validate(entry, store: store)
+        guard AX.isEnabled(chosen.pressable),
+              AX.perform(AX.pressAction, on: chosen.pressable) else {
+            throw ToolFailure(ToolErrorCode.failed, "Selection failed. Inspect the control again.")
         }
         do {
             try await Task.sleep(for: .milliseconds(60))
         } catch {
             throw ToolFailure(ToolErrorCode.cancelled, "The selection was cancelled.")
         }
+        try validate(entry, store: store)
         let afterSelected = readSelected(chosen.element)
         let changed: Bool
         if let beforeSelected, let afterSelected {
             changed = beforeSelected != afterSelected
         } else {
-            changed = afterSelected ?? true
+            changed = afterSelected ?? false
         }
         let effect: EffectEvidence
         if let afterSelected {
@@ -315,7 +295,7 @@ public enum ControlTools {
             effect = .unknown(.selection)
         }
         return ToolResults.success(
-            ["changed": changed, "selected": afterSelected ?? true, "option": chosen.label],
+            ["changed": changed, "selected": afterSelected ?? false, "option": chosen.label],
             effect: effect
         )
     }
@@ -346,15 +326,12 @@ public enum ControlTools {
             if !ExpandDecision.shouldPress(current: before, desired: desired) {
                 return ToolResults.success(
                     ["changed": false, "expanded": before ?? desired],
-                    effect: .unknown(.axValue)
+                    effect: .verified(.axValue)
                 )
             }
             var sent = AX.setBool(entry.element, AX.expandedAttr, desired)
             if !sent {
                 sent = AX.perform(AX.pressAction, on: entry.element)
-            }
-            if !sent {
-                sent = try press(entry: entry, store: store, errorMessage: "The control could not be changed.")
             }
             guard sent else {
                 throw ToolFailure(ToolErrorCode.unsupported, "The control cannot expand or collapse.")
@@ -364,6 +341,7 @@ public enum ControlTools {
             } catch {
                 throw ToolFailure(ToolErrorCode.cancelled, "The change was cancelled.")
             }
+            try validate(entry, store: store)
             let after = readExpansion(entry.element)
             let changed = ExpandDecision.resultingChange(
                 before: before,
@@ -447,7 +425,23 @@ public enum ControlTools {
         guard let entry = store.resolve(target) else {
             throw ToolFailure(ToolErrorCode.targetNotFound, "No element matches \(target). Read the screen again.")
         }
+        try validate(entry, store: store)
         return entry
+    }
+
+    private static func validate(_ entry: ElementStore.Entry, store: ElementStore) throws {
+        guard !Task.isCancelled else { throw ToolFailure(ToolErrorCode.cancelled, "The action stopped.") }
+        guard let pid = entry.pid ?? store.currentPID,
+              NSWorkspace.shared.frontmostApplication?.processIdentifier == pid,
+              let current = store.resolve(ElementReference.format(entry.id)), CFEqual(current.element, entry.element),
+              AX.isEnabled(entry.element) else {
+            throw ToolFailure(ToolErrorCode.targetChanged, "The target changed. Read the screen again.")
+        }
+        if let window = entry.window {
+            guard let live = AX.focusedWindow(of: AXUIElementCreateApplication(pid)), CFEqual(window, live) else {
+                throw ToolFailure(ToolErrorCode.targetChanged, "The window changed. Read the screen again.")
+            }
+        }
     }
 
     /// Presses through AXPress, falling back to a click on the element center
@@ -538,20 +532,4 @@ public enum ControlTools {
         return items
     }
 
-    private static func openMenuItems(entry: ElementStore.Entry, store: ElementStore) -> [AXUIElement] {
-        let pid = entry.pid ?? store.currentPID ?? AX.pid(of: entry.element)
-        if let pid {
-            let appElement = AXUIElementCreateApplication(pid)
-            AXUIElementSetMessagingTimeout(appElement, AX.messagingTimeout)
-            let fromApp = menuItems(in: appElement)
-            if !fromApp.isEmpty { return fromApp }
-        }
-        let system = AXUIElementCreateSystemWide()
-        AXUIElementSetMessagingTimeout(system, AX.messagingTimeout)
-        if let focused = AX.focusedUIElement(of: system) {
-            let fromFocused = menuItems(in: focused)
-            if !fromFocused.isEmpty { return fromFocused }
-        }
-        return []
-    }
 }

@@ -375,6 +375,17 @@ async function statusResult() {
         return result;
     }
     result.activeTab = { tabId: tab.id };
+    if (typeof tab.windowId === "number") {
+        result.activeTab.windowId = tab.windowId;
+        try {
+            const win = await chrome.windows.get(tab.windowId);
+            if (win && typeof win.focused === "boolean") {
+                result.windowFocused = win.focused;
+            }
+        } catch (_) {
+            // Window focus is optional diagnostics; the tab id still stands.
+        }
+    }
     if (typeof tab.url === "string" && tab.url) {
         result.activeTab.url = tab.url;
     }

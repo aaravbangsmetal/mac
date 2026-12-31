@@ -94,6 +94,23 @@ enum PerceptionChecks {
             try expectEqual(invalid, .zero, "invalid scale yields zero")
         }
 
+        check("perception.ocr.windowGeometry") {
+            let window = CGRect(x: -1200, y: -100, width: 600, height: 400)
+            let converted = OCRGeometry.globalRect(
+                normalizedBox: CGRect(x: 0.125, y: 0.25, width: 0.5, height: 0.125),
+                imageFrame: window
+            )
+            try expectRect(converted, CGRect(x: -1125, y: 150, width: 300, height: 50),
+                           accuracy: 0.001, "window-relative boxes become global points")
+
+            let clipped = OCRGeometry.globalRect(
+                normalizedBox: CGRect(x: -0.125, y: 0.75, width: 0.25, height: 0.5),
+                imageFrame: window
+            )
+            try expectRect(clipped, CGRect(x: -1200, y: -100, width: 75, height: 100),
+                           accuracy: 0.001, "boxes cannot extend beyond the captured frame")
+        }
+
         check("perception.ocr.text") {
             let lines = [
                 PerceptionOCRLine(text: "right", x: 50, y: 10, w: 40, h: 12, confidence: 0.9),

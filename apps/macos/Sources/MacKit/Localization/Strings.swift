@@ -87,6 +87,19 @@ public enum L10nKey: String, CaseIterable, Sendable {
     case settingsShowNotch
     case settingsStartAtLogin
     case settingsLanguage
+    case settingsInterfaceLanguage
+    case settingsToolActivity
+    case settingsRecordToolActivity
+    case settingsToolActivityRetention
+    case settingsReplyLanguage
+    case settingsLoginEnabled
+    case settingsLoginNeedsApproval
+    case settingsLoginDisabled
+    case settingsLoginUnavailable
+    case settingsLoginUpdateFailed
+    case settingsShortcut
+    case settingsSessionShortcut
+    case settingsSessionShortcutKeys
 
     // Permission states
     case permissionGranted
@@ -222,6 +235,19 @@ enum L10nTables {
         .settingsShowNotch: "Show notch while idle",
         .settingsStartAtLogin: "Start at login",
         .settingsLanguage: "Language",
+        .settingsInterfaceLanguage: "Interface language",
+        .settingsToolActivity: "Tool Activity",
+        .settingsRecordToolActivity: "Record tool activity",
+        .settingsToolActivityRetention: "Keeps IDs, durations, and result codes until you turn it off or quit.",
+        .settingsReplyLanguage: "Reply language",
+        .settingsLoginEnabled: "Mac opens at login.",
+        .settingsLoginNeedsApproval: "Allow Mac in System Settings › General › Login Items.",
+        .settingsLoginDisabled: "Mac does not open at login.",
+        .settingsLoginUnavailable: "Login item is unavailable for this build.",
+        .settingsLoginUpdateFailed: "Could not update the login item. You can change it in System Settings › General › Login Items.",
+        .settingsShortcut: "Shortcut",
+        .settingsSessionShortcut: "Start or stop a session",
+        .settingsSessionShortcutKeys: "⌃⌥Space",
 
         .permissionGranted: "Granted",
         .permissionNotGranted: "Not granted",
@@ -336,6 +362,19 @@ enum L10nTables {
         .settingsShowNotch: "निष्क्रिय रहने पर नॉच दिखाएँ",
         .settingsStartAtLogin: "लॉगिन पर शुरू करें",
         .settingsLanguage: "भाषा",
+        .settingsInterfaceLanguage: "इंटरफ़ेस की भाषा",
+        .settingsToolActivity: "टूल गतिविधि",
+        .settingsRecordToolActivity: "टूल गतिविधि दर्ज करें",
+        .settingsToolActivityRetention: "बंद करने या ऐप छोड़ने तक आईडी, अवधि और नतीजे के कोड रखता है।",
+        .settingsReplyLanguage: "जवाब की भाषा",
+        .settingsLoginEnabled: "Mac लॉगिन पर खुलता है।",
+        .settingsLoginNeedsApproval: "सिस्टम सेटिंग्स › सामान्य › लॉगिन आइटम में Mac को अनुमति दें।",
+        .settingsLoginDisabled: "Mac लॉगिन पर नहीं खुलता है।",
+        .settingsLoginUnavailable: "इस बिल्ड में लॉगिन आइटम उपलब्ध नहीं है।",
+        .settingsLoginUpdateFailed: "लॉगिन आइटम अपडेट नहीं हो सका। इसे सिस्टम सेटिंग्स › सामान्य › लॉगिन आइटम में बदलें।",
+        .settingsShortcut: "शॉर्टकट",
+        .settingsSessionShortcut: "सत्र शुरू या बंद करें",
+        .settingsSessionShortcutKeys: "⌃⌥स्पेस",
 
         .permissionGranted: "दी गई",
         .permissionNotGranted: "नहीं दी गई",
@@ -450,6 +489,19 @@ enum L10nTables {
         .settingsShowNotch: "Mostrar la muesca cuando esté inactivo",
         .settingsStartAtLogin: "Abrir al iniciar sesión",
         .settingsLanguage: "Idioma",
+        .settingsInterfaceLanguage: "Idioma de la interfaz",
+        .settingsToolActivity: "Actividad de herramientas",
+        .settingsRecordToolActivity: "Registrar la actividad",
+        .settingsToolActivityRetention: "Conserva los ID, las duraciones y los códigos de resultado hasta que desactives la opción o cierres la app.",
+        .settingsReplyLanguage: "Idioma de respuesta",
+        .settingsLoginEnabled: "Mac se abre al iniciar sesión.",
+        .settingsLoginNeedsApproval: "Permite Mac en Ajustes del Sistema › General › Ítems de inicio de sesión.",
+        .settingsLoginDisabled: "Mac no se abre al iniciar sesión.",
+        .settingsLoginUnavailable: "El ítem de inicio de sesión no está disponible en esta compilación.",
+        .settingsLoginUpdateFailed: "No se pudo actualizar el ítem de inicio de sesión. Puedes cambiarlo en Ajustes del Sistema › General › Ítems de inicio de sesión.",
+        .settingsShortcut: "Atajo",
+        .settingsSessionShortcut: "Iniciar o detener una sesión",
+        .settingsSessionShortcutKeys: "⌃⌥Espacio",
 
         .permissionGranted: "Concedido",
         .permissionNotGranted: "No concedido",
@@ -564,6 +616,19 @@ enum L10nTables {
         .settingsShowNotch: "Afficher l’encoche au repos",
         .settingsStartAtLogin: "Ouvrir à l’ouverture de session",
         .settingsLanguage: "Langue",
+        .settingsInterfaceLanguage: "Langue de l’interface",
+        .settingsToolActivity: "Activité des outils",
+        .settingsRecordToolActivity: "Enregistrer l’activité",
+        .settingsToolActivityRetention: "Conserve les identifiants, durées et codes de résultat jusqu’à la désactivation ou la fermeture de l’app.",
+        .settingsReplyLanguage: "Langue des réponses",
+        .settingsLoginEnabled: "Mac s’ouvre à l’ouverture de session.",
+        .settingsLoginNeedsApproval: "Autorisez Mac dans Réglages Système › Général › Ouverture.",
+        .settingsLoginDisabled: "Mac ne s’ouvre pas à l’ouverture de session.",
+        .settingsLoginUnavailable: "L’élément d’ouverture est indisponible dans cette version.",
+        .settingsLoginUpdateFailed: "Impossible de mettre à jour l’élément d’ouverture. Vous pouvez le modifier dans Réglages Système › Général › Ouverture.",
+        .settingsShortcut: "Raccourci",
+        .settingsSessionShortcut: "Démarrer ou arrêter une session",
+        .settingsSessionShortcutKeys: "⌃⌥Espace",
 
         .permissionGranted: "Accordée",
         .permissionNotGranted: "Non accordée",
@@ -678,6 +743,19 @@ enum L10nTables {
         .settingsShowNotch: "Aussparung im Leerlauf anzeigen",
         .settingsStartAtLogin: "Bei der Anmeldung öffnen",
         .settingsLanguage: "Sprache",
+        .settingsInterfaceLanguage: "Oberflächensprache",
+        .settingsToolActivity: "Werkzeugaktivität",
+        .settingsRecordToolActivity: "Aktivität aufzeichnen",
+        .settingsToolActivityRetention: "Speichert IDs, Dauer und Ergebniscodes bis zum Ausschalten oder Beenden der App.",
+        .settingsReplyLanguage: "Antwortsprache",
+        .settingsLoginEnabled: "Mac wird bei der Anmeldung geöffnet.",
+        .settingsLoginNeedsApproval: "Erlaube Mac unter Systemeinstellungen › Allgemein › Anmeldeobjekte.",
+        .settingsLoginDisabled: "Mac wird bei der Anmeldung nicht geöffnet.",
+        .settingsLoginUnavailable: "Das Anmeldeobjekt ist in diesem Build nicht verfügbar.",
+        .settingsLoginUpdateFailed: "Das Anmeldeobjekt konnte nicht aktualisiert werden. Du kannst es unter Systemeinstellungen › Allgemein › Anmeldeobjekte ändern.",
+        .settingsShortcut: "Kurzbefehl",
+        .settingsSessionShortcut: "Sitzung starten oder stoppen",
+        .settingsSessionShortcutKeys: "⌃⌥Leertaste",
 
         .permissionGranted: "Erteilt",
         .permissionNotGranted: "Nicht erteilt",
@@ -792,6 +870,19 @@ enum L10nTables {
         .settingsShowNotch: "待機中もノッチを表示",
         .settingsStartAtLogin: "ログイン時に開く",
         .settingsLanguage: "言語",
+        .settingsInterfaceLanguage: "インターフェイスの言語",
+        .settingsToolActivity: "ツールのアクティビティ",
+        .settingsRecordToolActivity: "アクティビティを記録",
+        .settingsToolActivityRetention: "オフにするかアプリを終了するまで、ID、処理時間、結果コードを保持します。",
+        .settingsReplyLanguage: "返信の言語",
+        .settingsLoginEnabled: "ログイン時にMacが開きます。",
+        .settingsLoginNeedsApproval: "「システム設定」›「一般」›「ログイン項目」でMacを許可してください。",
+        .settingsLoginDisabled: "ログイン時にMacは開きません。",
+        .settingsLoginUnavailable: "このビルドではログイン項目を使用できません。",
+        .settingsLoginUpdateFailed: "ログイン項目を更新できませんでした。「システム設定」›「一般」›「ログイン項目」で変更できます。",
+        .settingsShortcut: "ショートカット",
+        .settingsSessionShortcut: "セッションを開始または停止",
+        .settingsSessionShortcutKeys: "⌃⌥スペース",
 
         .permissionGranted: "許可済み",
         .permissionNotGranted: "未許可",
@@ -906,6 +997,19 @@ enum L10nTables {
         .settingsShowNotch: "空闲时显示刘海",
         .settingsStartAtLogin: "登录时启动",
         .settingsLanguage: "语言",
+        .settingsInterfaceLanguage: "界面语言",
+        .settingsToolActivity: "工具活动",
+        .settingsRecordToolActivity: "记录工具活动",
+        .settingsToolActivityRetention: "保留 ID、耗时和结果代码，直到关闭此选项或退出应用。",
+        .settingsReplyLanguage: "回复语言",
+        .settingsLoginEnabled: "Mac 会在登录时打开。",
+        .settingsLoginNeedsApproval: "请在“系统设置”›“通用”›“登录项”中允许 Mac。",
+        .settingsLoginDisabled: "Mac 不会在登录时打开。",
+        .settingsLoginUnavailable: "此构建版本不支持登录项。",
+        .settingsLoginUpdateFailed: "无法更新登录项。你可以在“系统设置”›“通用”›“登录项”中更改。",
+        .settingsShortcut: "快捷键",
+        .settingsSessionShortcut: "开始或停止会话",
+        .settingsSessionShortcutKeys: "⌃⌥空格",
 
         .permissionGranted: "已授权",
         .permissionNotGranted: "未授权",
@@ -1020,6 +1124,19 @@ enum L10nTables {
         .settingsShowNotch: "Mostrar o entalhe quando inativo",
         .settingsStartAtLogin: "Abrir ao fazer login",
         .settingsLanguage: "Idioma",
+        .settingsInterfaceLanguage: "Idioma da interface",
+        .settingsToolActivity: "Atividade das ferramentas",
+        .settingsRecordToolActivity: "Registrar a atividade",
+        .settingsToolActivityRetention: "Mantém IDs, durações e códigos de resultado até você desativar a opção ou fechar o app.",
+        .settingsReplyLanguage: "Idioma das respostas",
+        .settingsLoginEnabled: "O Mac abre ao iniciar a sessão.",
+        .settingsLoginNeedsApproval: "Permita o Mac em Ajustes do Sistema › Geral › Itens de Início.",
+        .settingsLoginDisabled: "O Mac não abre ao iniciar a sessão.",
+        .settingsLoginUnavailable: "O item de início está indisponível nesta compilação.",
+        .settingsLoginUpdateFailed: "Não foi possível atualizar o item de início. Você pode alterá-lo em Ajustes do Sistema › Geral › Itens de Início.",
+        .settingsShortcut: "Atalho",
+        .settingsSessionShortcut: "Iniciar ou encerrar uma sessão",
+        .settingsSessionShortcutKeys: "⌃⌥Espaço",
 
         .permissionGranted: "Concedida",
         .permissionNotGranted: "Não concedida",

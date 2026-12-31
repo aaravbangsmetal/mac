@@ -1,4 +1,5 @@
 import Foundation
+import Observation
 
 public enum TimelineKind: String, Codable, Sendable {
     case utterance
@@ -24,6 +25,7 @@ public struct TimelineEntry: Identifiable, Equatable, Sendable {
 /// Bounded, in-memory history of what happened during a session. It is
 /// never written to disk and never logged; it exists only while Mac runs.
 @MainActor
+@Observable
 public final class TimelineStore {
     public let capacity: Int
     private let clock: () -> Date

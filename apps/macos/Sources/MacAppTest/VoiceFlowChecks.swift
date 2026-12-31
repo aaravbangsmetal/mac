@@ -574,6 +574,43 @@ enum VoiceFlowChecks {
 
     @MainActor
     private static func registerControllerChecks() {
+        check("voice.controller routes explicit session transcripts to the engine") {
+            let controller = VoiceFlowController(
+                vadConfig: VADConfig(sampleRate: 48_000),
+                transcriptMode: .engineRouted
+            )
+            var partials: [String] = []
+            var finals: [String] = []
+            var commands: [InstantCommand] = []
+            controller.onPartial = { partials.append($0) }
+            controller.onFinal = { finals.append($0) }
+            controller.onCommand = { commands.append($0) }
+
+            let samples = sineFrame(frequency: 440, amplitude: 0.15, sampleRate: 48_000, count: 960)
+            for frame in 0..<11 {
+                controller.processAudio(samples: samples, sampleRate: 48_000, at: Double(frame) * 20)
+            }
+            try expect(controller.currentLevel > 0, "capture frames update the meter")
+            try expect(controller.isSpeaking, "VAD uses the capture sample rate")
+
+            controller.processPartial("open Calculator", at: 250)
+            controller.processPartial("open  Calculator", at: 5_500)
+            try expectEqual(partials, ["open Calculator"], "repeated partials are deduplicated")
+            try expect(finals.isEmpty, "only the recognizer final starts an engine turn")
+
+            controller.processFinal("Open Calculator.")
+            controller.processFinal("  ")
+            controller.processFinal("Scroll down.")
+            try expectEqual(finals, ["Open Calculator.", "Scroll down."], "commands reach the engine as text")
+            try expect(commands.isEmpty, "local commands are bypassed")
+
+            controller.processPartial("scroll down", at: 6_000)
+            controller.reset()
+            controller.processPartial("scroll down", at: 0)
+            try expectEqual(partials, ["open Calculator", "scroll down", "scroll down"], "reset discards partial history")
+            try expectEqual(controller.currentLevel, 0, "reset clears the meter")
+        }
+
         check("voice.controller commits after silence and steers mid-sentence") {
             let controller = VoiceFlowController()
             var partials: [String] = []

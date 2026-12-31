@@ -12,6 +12,8 @@ enum MemoryChecks {
         check("memory.skillrunner.run") { try await skillRunnerRun() }
         check("memory.skillrunner.failures") { try await skillRunnerFailures() }
         check("memory.tracestore.ring-and-exports") { try await traceStoreChecks() }
+        check("memory.tooltrace.dispatch-and-result") { try await toolTraceChecks() }
+        check("memory.tooltrace.consent") { try await toolTraceConsentChecks() }
         check("memory.timelinestore.ring") { try await timelineStoreChecks() }
         check("memory.notesstore.persistence-and-caps") { try await notesStoreChecks() }
         check("memory.mcp.jsonrpc-framing") { try await jsonRPCFramingChecks() }
@@ -584,6 +586,84 @@ enum MemoryChecks {
             !emptyMarkdown.split(separator: "\n").contains(where: { $0.hasPrefix("| ") && !$0.hasPrefix("| Time") && !$0.hasPrefix("| ---") }),
             "empty markdown has no rows"
         )
+    }
+
+    // MARK: - ToolTraceRecorder
+
+    @MainActor
+    private static func toolTraceChecks() async throws {
+        var now = ContinuousClock.now
+        let trace = TraceStore()
+        let timeline = TimelineStore()
+        let recorder = ToolTraceRecorder(trace: trace, timeline: timeline, now: { now })
+        recorder.isEnabled = true
+
+        let success = await recorder.record {
+            now = now.advanced(by: .milliseconds(42))
+            return ToolResult(ok: true, output: ["text": "fixture-output"], error: "fixture-unexpected-code")
+        }
+        let failure = await recorder.record {
+            now = now.advanced(by: .milliseconds(3))
+            return ToolResults.failure(ToolErrorCode.secureField, "fixture-message")
+        }
+        let unknown = await recorder.record {
+            ToolResult(ok: false, error: "fixture-untrusted-code")
+        }
+        _ = await recorder.record { ToolResult(ok: false) }
+        try expectEqual(success.output["text"] as? String, "fixture-output", "success payload preserved")
+        try expectEqual(success.error, "fixture-unexpected-code", "success result passed through")
+        try expectEqual(failure.output["message"] as? String, "fixture-message", "failure payload preserved")
+        try expectEqual(unknown.error, "fixture-untrusted-code", "unknown result error passed through")
+
+        let events = trace.recent()
+        try expectEqual(events.map(\.kind), Array(repeating: ["tool.call", "tool.result"], count: 4).flatMap { $0 }, "dispatch and result order")
+        try expectEqual(events.map(\.durationMs), [nil, 42, nil, 3, nil, 0, nil, 0], "monotonic durations on results")
+        try expectEqual(events.map(\.code), [nil, nil, nil, ToolErrorCode.secureField, nil, ToolErrorCode.failed, nil, ToolErrorCode.failed], "only stable failure codes")
+        let ids = events.enumerated().compactMap { index, event in index.isMultiple(of: 2) ? event.name : nil }
+        try expect(ids.allSatisfy { UUID(uuidString: $0) != nil }, "local UUIDs")
+        try expectEqual(Set(ids).count, 4, "each call gets a distinct ID")
+        try expectEqual(events.enumerated().compactMap { index, event in index.isMultiple(of: 2) ? nil : event.name }, ids, "results share dispatch IDs")
+        try expectEqual(timeline.recent().map(\.text), [
+            "tool.call \(ids[0])", "tool.result \(ids[0]) 42 ms",
+            "tool.call \(ids[1])", "tool.result \(ids[1]) 3 ms secure_field",
+            "tool.call \(ids[2])", "tool.result \(ids[2]) 0 ms failed",
+            "tool.call \(ids[3])", "tool.result \(ids[3]) 0 ms failed",
+        ], "timeline contains the same structural metadata")
+        let json = String(decoding: try trace.exportJSON(), as: UTF8.self)
+        try expect(!json.contains("fixture-") && !trace.exportMarkdown().contains("fixture-"), "exports omit payloads and unknown codes")
+    }
+
+    @MainActor
+    private static func toolTraceConsentChecks() async throws {
+        let trace = TraceStore()
+        let timeline = TimelineStore()
+        var clockReads = 0
+        let recorder = ToolTraceRecorder(trace: trace, timeline: timeline, now: {
+            clockReads += 1
+            return ContinuousClock.now
+        })
+        try expect(!recorder.isEnabled, "recording defaults off")
+
+        let result = await recorder.record {
+            recorder.isEnabled = true
+            return ToolResult(ok: true)
+        }
+        try expect(result.ok, "tool still executes when recording is off")
+        try expectEqual(clockReads, 0, "disabled dispatch skips timing")
+        try expectEqual(trace.count, 0, "enabling mid-call does not write a trace result")
+        try expectEqual(timeline.count, 0, "enabling mid-call does not write a timeline result")
+
+        _ = await recorder.record {
+            recorder.isEnabled = false
+            recorder.isEnabled = true
+            return ToolResult(ok: false, error: ToolErrorCode.failed)
+        }
+        try expectEqual(trace.count, 0, "revocation clears the trace and drops the in-flight result")
+        try expectEqual(timeline.count, 0, "revocation clears the timeline and drops the in-flight result")
+
+        _ = await recorder.record { ToolResult(ok: true) }
+        try expectEqual(trace.recent().map(\.kind), ["tool.call", "tool.result"], "new opt-in records new calls")
+        try expectEqual(timeline.count, 2, "new opt-in records new timeline entries")
     }
 
     // MARK: - TimelineStore

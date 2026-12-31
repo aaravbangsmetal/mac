@@ -33,18 +33,18 @@ public final class VoiceController {
     @ObservationIgnored private var audioEngine: AVAudioEngine?
     @ObservationIgnored private var request: SFSpeechAudioBufferRecognitionRequest?
     @ObservationIgnored private var task: SFSpeechRecognitionTask?
+    @ObservationIgnored private var flow: VoiceFlowController?
     @ObservationIgnored private let synthesizer = AVSpeechSynthesizer()
 
     @ObservationIgnored private var tapInstalled = false
     @ObservationIgnored private var generation = 0
     @ObservationIgnored private var pipeline = 0
     @ObservationIgnored private var restartAttempts = 0
-    @ObservationIgnored private var lastLevelEmit: TimeInterval = 0
-    @ObservationIgnored private var lastPartialText = ""
+    @ObservationIgnored private var lastLevelEmitMs: Double = 0
 
     private static let maximumRestartAttempts = 5
     private static let restartDelay: Duration = .milliseconds(300)
-    private static let levelInterval: TimeInterval = 0.05
+    private static let levelIntervalMs: Double = 50
 
     public init() {}
 
@@ -149,19 +149,28 @@ public final class VoiceController {
         pipeline += 1
         let pipelineID = pipeline
 
+        let sampleRate = format.sampleRate
+        let flow = VoiceFlowController(
+            vadConfig: VADConfig(sampleRate: sampleRate),
+            transcriptMode: .engineRouted
+        )
+        flow.onPartial = { [weak self] text in self?.onPartial?(text) }
+        flow.onFinal = { [weak self] text in self?.onFinal?(text) }
+        self.flow = flow
+
         inputNode.installTap(onBus: 0, bufferSize: 1024, format: format) { [weak self] buffer, _ in
             request.append(buffer)
-            let level = VoiceMath.level(fromRMS: VoiceMath.rms(Self.samples(from: buffer)))
+            let samples = Self.samples(from: buffer)
+            let timeMs = Self.uptimeMs()
             Task { @MainActor [weak self] in
-                self?.handleLevel(level, token: token, pipelineID: pipelineID)
+                self?.handleAudio(samples, sampleRate: sampleRate, at: timeMs, token: token, pipelineID: pipelineID)
             }
         }
 
         audioEngine = engine
         self.request = request
         tapInstalled = true
-        lastLevelEmit = 0
-        lastPartialText = ""
+        lastLevelEmitMs = 0
 
         engine.prepare()
         do {
@@ -197,12 +206,18 @@ public final class VoiceController {
         }
     }
 
-    private func handleLevel(_ level: Float, token: Int, pipelineID: Int) {
-        guard token == generation, pipelineID == pipeline, isListening else { return }
-        let now = ProcessInfo.processInfo.systemUptime
-        guard now - lastLevelEmit >= Self.levelInterval else { return }
-        lastLevelEmit = now
-        onLevel?(level)
+    private func handleAudio(
+        _ samples: [Float],
+        sampleRate: Double,
+        at timeMs: Double,
+        token: Int,
+        pipelineID: Int
+    ) {
+        guard token == generation, pipelineID == pipeline, isListening, let flow else { return }
+        flow.processAudio(samples: samples, sampleRate: sampleRate, at: timeMs)
+        guard timeMs - lastLevelEmitMs >= Self.levelIntervalMs else { return }
+        lastLevelEmitMs = timeMs
+        onLevel?(flow.currentLevel)
     }
 
     private func handleRecognition(
@@ -215,18 +230,15 @@ public final class VoiceController {
     ) {
         guard token == generation, pipelineID == pipeline, isListening else { return }
 
-        if hasResult, !text.isEmpty, !isFinal, text != lastPartialText {
-            lastPartialText = text
+        if hasResult, !text.isEmpty, !isFinal {
             restartAttempts = 0
-            onPartial?(text)
+            flow?.processPartial(text, at: Self.uptimeMs())
         }
 
         if isFinal {
             restartAttempts = 0
-            lastPartialText = ""
-            if !text.isEmpty {
-                onFinal?(text)
-            }
+            flow?.processFinal(text)
+            guard token == generation, pipelineID == pipeline, isListening else { return }
             // Continuous listening: a finalized task cannot be reused, so
             // start a fresh one while the session stays open.
             scheduleRestart(token: token)
@@ -271,7 +283,7 @@ public final class VoiceController {
         phase = newPhase
         lastError = error
         restartAttempts = 0
-        lastLevelEmit = 0
+        lastLevelEmitMs = 0
         onLevel?(0)
         if let error {
             onFailure?(error)
@@ -292,7 +304,7 @@ public final class VoiceController {
         request = nil
         task?.cancel()
         task = nil
-        lastPartialText = ""
+        flow = nil
     }
 
     // MARK: Speech output
@@ -385,6 +397,10 @@ public final class VoiceController {
     }
 
     // MARK: Audio helpers
+
+    private nonisolated static func uptimeMs() -> Double {
+        ProcessInfo.processInfo.systemUptime * 1_000
+    }
 
     private nonisolated static func samples(from buffer: AVAudioPCMBuffer) -> [Float] {
         guard let channels = buffer.floatChannelData else { return [] }

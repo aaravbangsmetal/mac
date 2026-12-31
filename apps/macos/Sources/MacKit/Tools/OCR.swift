@@ -7,9 +7,16 @@ public struct OCRLine: Sendable, Equatable {
     /// Normalized Vision bounding box (origin at the bottom-left).
     public let box: CGRect
 
+    let confidence: Float
+
     public init(text: String, box: CGRect) {
+        self.init(text: text, box: box, confidence: 0)
+    }
+
+    init(text: String, box: CGRect, confidence: Float) {
         self.text = text
         self.box = box
+        self.confidence = confidence
     }
 }
 
@@ -17,13 +24,16 @@ public struct OCRLine: Sendable, Equatable {
 /// Runs Vision on a background queue so the main actor stays free.
 public enum OCR {
     public static func recognizeText(in image: CGImage, fast: Bool = false) async -> String {
+        assembleLines(await recognizeLines(in: image, fast: fast))
+    }
+
+    static func recognizeLines(in image: CGImage, fast: Bool) async -> [OCRLine] {
         let boxed = UncheckedBox(image)
-        let lines: [OCRLine] = await withCheckedContinuation { continuation in
+        return await withCheckedContinuation { continuation in
             DispatchQueue.global(qos: .userInitiated).async {
                 continuation.resume(returning: recognizeSynchronously(in: boxed.value, fast: fast))
             }
         }
-        return assembleLines(lines)
     }
 
     /// Groups observations into visual rows (top to bottom, left to right).
@@ -64,7 +74,7 @@ public enum OCR {
             guard let candidate = observation.topCandidates(1).first else { continue }
             let text = candidate.string.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !text.isEmpty else { continue }
-            lines.append(OCRLine(text: text, box: observation.boundingBox))
+            lines.append(OCRLine(text: text, box: observation.boundingBox, confidence: candidate.confidence))
         }
         return lines
     }

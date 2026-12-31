@@ -48,6 +48,7 @@ public struct AXSnapshot {
     public let visitedNodes: Int
     public let truncated: Bool
     public let interactiveCount: Int
+    let hasSecureField: Bool
 }
 
 /// Breadth-first walk of the Accessibility tree with hard node, depth, element
@@ -91,6 +92,7 @@ public enum AXSnapshotReader {
         var head = 0
         var visited = 0
         var truncated = false
+        var hasSecureField = false
         var interactive: [AXCandidate] = []
         var textCandidates: [AXCandidate] = []
         var texts: [String] = []
@@ -131,6 +133,8 @@ public enum AXSnapshotReader {
             }
             guard !role.isEmpty else { continue }
 
+            let secure = AX.isSecure(role: role, subrole: subrole)
+            if secure { hasSecureField = true }
             let isInteractive = isInteractiveRole(role)
             let isText = isTextRole(role)
             guard isInteractive || isText else { continue }
@@ -139,7 +143,6 @@ public enum AXSnapshotReader {
                   frame.height >= 1,
                   visibleBounds.intersects(frame) else { continue }
 
-            let secure = AX.isSecure(role: role, subrole: subrole)
             let rawTitle = AX.stringAttribute(element, AX.titleAttr)
             let rawDescription = AX.stringAttribute(element, AX.descriptionAttr)
             let rawPlaceholder = supportsPlaceholder(role) ? AX.stringAttribute(element, AX.placeholderAttr) : nil
@@ -173,7 +176,7 @@ public enum AXSnapshotReader {
                 }
             }
 
-            let content = textContent(role: role, text: blockValue, title: block(rawTitle))
+            let content = secure ? "" : textContent(role: role, text: blockValue, title: block(rawTitle))
             guard !content.isEmpty else { continue }
             if content != lastText {
                 texts.append(content)
@@ -211,7 +214,8 @@ public enum AXSnapshotReader {
             text: text,
             visitedNodes: visited,
             truncated: truncated || combined.count > candidates.count,
-            interactiveCount: interactive.count
+            interactiveCount: interactive.count,
+            hasSecureField: hasSecureField
         )
     }
 
@@ -330,22 +334,23 @@ public final class ScreenReader {
         }
 
         let snapshot = AXSnapshotReader.snapshot(for: target)
-        var text = snapshot.text
-        if Self.needsOCRFallback(
-            elementCount: snapshot.candidates.count,
-            interactiveCount: snapshot.interactiveCount,
-            textLength: text.count
-        ), CGPreflightScreenCaptureAccess() {
-            if case .success(let captured) = await ScreenCapture.capture(
-                region: snapshot.windowFrame,
-                promptIfDenied: false
-            ) {
-                let recognized = await OCR.recognizeText(in: captured.image, fast: false)
-                text = Self.mergeText(ax: text, ocr: recognized)
-            }
+        var ocrLines: [PerceptionOCRLine] = []
+        if !snapshot.hasSecureField,
+           Self.needsOCRFallback(
+               elementCount: snapshot.candidates.count,
+               interactiveCount: snapshot.interactiveCount,
+               textLength: snapshot.text.count
+           ),
+           let capture = await ScreenCapture.captureWindow(target) {
+            ocrLines = await OCRBridge.recognize(in: capture.image, imageFrame: capture.frame)
         }
-        text = AXSnapshotReader.clipBlock(text, 12_000)
+        let focused = snapshot.candidates.contains { !$0.isSecure }
+            ? AX.focusedUIElement(of: target.appElement)
+            : nil
+        return result(for: snapshot, focused: focused, ocrLines: ocrLines)
+    }
 
+    private func result(for snapshot: AXSnapshot, focused: AXUIElement?, ocrLines: [PerceptionOCRLine]) -> ToolResult {
         let entries = snapshot.candidates.enumerated().map { index, candidate in
             ElementStore.Entry(
                 id: index + 1,
@@ -380,12 +385,33 @@ public final class ScreenReader {
             windowTitle: snapshot.windowTitle,
             window: snapshot.window
         )
+        let focusedID = focused.flatMap { element in
+            entries.first { !$0.isSecure && CFEqual($0.element, element) }?.id
+        }
+        let text = Self.perceivedText(
+            ax: snapshot.text, focusedID: focusedID, ocrLines: snapshot.hasSecureField ? [] : ocrLines
+        )
         return ToolResults.success([
             "app": snapshot.appName,
             "title": snapshot.windowTitle,
             "elements": elements,
             "text": text,
         ])
+    }
+
+    package static func perceivedText(ax: String, focusedID: Int?, ocrLines: [PerceptionOCRLine]) -> String {
+        var sections: [String] = []
+        if let focusedID {
+            sections.append("Focused element: \(ElementReference.format(focusedID))")
+        }
+        let ocr = OCRBridge.screenText(from: ocrLines)
+        if !ocr.isEmpty {
+            sections.append(ocr)
+        }
+        if !ax.isEmpty {
+            sections.append(ScreenMemoryRedactor.redact(ax))
+        }
+        return AXSnapshotReader.clipBlock(sections.joined(separator: "\n"), 12_000)
     }
 
     /// Lightweight text used by `wait` for `expect_text` polling. Does not

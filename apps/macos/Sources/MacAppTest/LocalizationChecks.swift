@@ -139,6 +139,37 @@ enum LocalizationChecks {
             try expectEqual(L10n(defaults: defaults).language, .japanese, "valid stored value is loaded")
         }
 
+        check("l10n.interface-and-reply-language-are-independent") {
+            let suite = "mac.l10n.checks.\(UUID().uuidString)"
+            guard let defaults = UserDefaults(suiteName: suite) else {
+                throw CheckFailure("could not create defaults suite")
+            }
+            defer { defaults.removePersistentDomain(forName: suite) }
+
+            defaults.set("it", forKey: SettingsDefaultsKey.language)
+            let secrets = FakeSecretStore()
+            let store = SettingsStore(defaults: defaults, secrets: secrets)
+            let l10n = L10n(defaults: defaults)
+            try expectEqual(l10n.language, .english, "a saved reply preference leaves the interface at its default")
+            try expectEqual(store.language, "it", "existing reply preferences still load")
+            try expectEqual(l10n.t(.settingsInterfaceLanguage), "Interface language", "initial picker label")
+
+            var saves = 0
+            store.onChange = { saves += 1 }
+            l10n.language = .french
+            try expectEqual(l10n.t(.settingsInterfaceLanguage), "Langue de l’interface", "interface picker label updates")
+            try expectEqual(l10n.t(.settingsReplyLanguage), "Langue des réponses", "reply picker label updates")
+            try expectEqual(saves, 0, "changing the interface does not save provider settings")
+            try expectEqual(defaults.string(forKey: SettingsDefaultsKey.language), "it", "persisted reply language is preserved")
+            try expectEqual(store.configureMessage()["language"] as? String, "it", "engine receives the reply language")
+
+            store.language = "de"
+            store.save()
+            let reloaded = SettingsStore(defaults: defaults, secrets: secrets)
+            try expectEqual(reloaded.configureMessage()["language"] as? String, "de", "reply language still saves and configures")
+            try expectEqual(L10n(defaults: defaults).language, .french, "interface preference survives saving reply language")
+        }
+
         check("l10n.formatting-with-arguments") {
             let suite = "mac.l10n.checks.\(UUID().uuidString)"
             guard let defaults = UserDefaults(suiteName: suite) else {

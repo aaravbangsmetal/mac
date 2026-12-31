@@ -80,15 +80,12 @@ public final class AppCoordinator {
         }
 
         voice.onFinal = { [weak self] text in
-            guard let self, self.started else { return }
-            let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !trimmed.isEmpty else { return }
-            self.ensureSessionStarted()
+            guard let self, self.started, self.reducer.state.sessionOpen else { return }
             self.reducer.beginTurn()
             self.state = self.reducer.state
             self.publishNotch()
             self.overlay.hideCursor()
-            self.core.send(["type": "user.final", "text": trimmed, "source": "voice"])
+            self.core.send(["type": "user.final", "text": text, "source": "voice"])
         }
 
         voice.onLevel = { [weak self] level in
@@ -119,6 +116,7 @@ public final class AppCoordinator {
 
     /// Starts or stops a listening session.
     public func toggleSession() {
+        guard started else { return }
         if reducer.state.sessionOpen {
             endSession()
         } else {
@@ -231,7 +229,9 @@ public final class AppCoordinator {
     private func executeTool(_ request: ToolCallRequest) {
         Task { @MainActor [weak self] in
             guard let self else { return }
-            let result = await self.tools.execute(name: request.name, arguments: request.arguments)
+            let result = await ToolTraceRecorder.shared.record {
+                await self.tools.execute(name: request.name, arguments: request.arguments)
+            }
             var message = result.dictionary
             message["type"] = "tool.result"
             message["id"] = request.id

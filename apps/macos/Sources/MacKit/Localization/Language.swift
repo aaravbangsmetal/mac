@@ -2,9 +2,7 @@ import Foundation
 
 /// The languages the app can show its interface in.
 ///
-/// The raw value is a BCP 47 language tag, so it can be stored directly and
-/// handed to the engine as the reply language when the user asks for the same
-/// language everywhere.
+/// The raw value is a BCP 47 tag used for the interface preference and locale.
 public enum AppLanguage: String, CaseIterable, Codable, Identifiable, Sendable {
     case english = "en"
     case hindi = "hi"

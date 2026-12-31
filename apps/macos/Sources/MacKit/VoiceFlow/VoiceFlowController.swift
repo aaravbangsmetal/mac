@@ -15,6 +15,15 @@ import Foundation
 /// `VADConfig.sampleRate` to that rate when constructing the controller.
 @MainActor
 public final class VoiceFlowController {
+    public enum TranscriptMode {
+        case interactive
+        /// Use recognizer finals in an explicit capture session and leave
+        /// action authorization to the engine.
+        case engineRouted
+    }
+
+    private let transcriptMode: TranscriptMode
+
     // MARK: Outputs
 
     /// Latest accepted partial transcript (after wake-phrase removal).
@@ -82,8 +91,10 @@ public final class VoiceFlowController {
         echoGuard: EchoGuard = EchoGuard(),
         scheduler: SteeringScheduler = SteeringScheduler(),
         levelMeter: AudioLevelMeter = AudioLevelMeter(),
-        alwaysListening: Bool = true
+        alwaysListening: Bool = true,
+        transcriptMode: TranscriptMode = .interactive
     ) {
+        self.transcriptMode = transcriptMode
         self.vadConfig = vadConfig
         self.endpointerConfig = endpointerConfig
         self.wakeMatcher = wakeMatcher
@@ -143,6 +154,12 @@ public final class VoiceFlowController {
     /// Feeds the latest partial transcript from the recognizer.
     public func processPartial(_ text: String, at timeMs: Double) {
         let trimmed = Self.normalize(text)
+        if transcriptMode == .engineRouted {
+            guard !trimmed.isEmpty, trimmed != latestUtteranceText else { return }
+            latestUtteranceText = trimmed
+            onPartial?(trimmed)
+            return
+        }
         if !trimmed.isEmpty, !latestUtteranceText.isEmpty, trimmed != latestUtteranceText,
            !trimmed.hasPrefix(latestUtteranceText), !latestUtteranceText.hasPrefix(trimmed),
            Self.firstWord(trimmed) != Self.firstWord(latestUtteranceText) {
@@ -171,6 +188,15 @@ public final class VoiceFlowController {
     /// If the endpoint already committed the text during silence, the late
     /// final is ignored so the engine does not receive the same turn twice.
     public func processFinal(_ text: String) {
+        if transcriptMode == .engineRouted {
+            let trimmed = Self.normalize(text)
+            resetUtterance()
+            if !trimmed.isEmpty {
+                onFinal?(trimmed)
+            }
+            return
+        }
+
         let wasCommitted = committedOnSilence
         committedOnSilence = false
         guard !wasCommitted else {

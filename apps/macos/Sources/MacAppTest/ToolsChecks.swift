@@ -28,6 +28,9 @@ enum ToolsChecks {
         check("tools.rolesAndSecurity") {
             try await roleChecks()
         }
+        check("tools.screenReadPerception") {
+            try screenReadPerceptionChecks()
+        }
         check("tools.waitClampMath") {
             try await waitClampChecks()
         }
@@ -314,6 +317,40 @@ enum ToolsChecks {
         try expect(ScreenReader.needsOCRFallback(elementCount: 4, interactiveCount: 3, textLength: 0), "canvas-like tree needs OCR")
         try expect(ScreenReader.needsOCRFallback(elementCount: 2, interactiveCount: 1, textLength: 8), "sparse tree needs OCR")
         try expect(!ScreenReader.needsOCRFallback(elementCount: 30, interactiveCount: 10, textLength: 900), "rich tree does not need OCR")
+    }
+
+    @MainActor
+    private static func screenReadPerceptionChecks() throws {
+        let first = PerceptionOCRLine(text: "Canvas", x: -80, y: 30, w: 42, h: 12, confidence: 0.9)
+        let second = PerceptionOCRLine(text: "Token: sampleCredential", x: -80, y: 50, w: 220, h: 12, confidence: 0.9)
+        let text = ScreenReader.perceivedText(ax: "AX label", focusedID: 2, ocrLines: [second, first])
+        try expectEqual(text, """
+            Focused element: #2
+            OCR text (global screen points):
+            @ -80,30 42x12: Canvas
+            @ -80,50 220x12: Token: [redacted]
+            AX label
+            """, "focus refers to an existing AX ID and OCR uses unnumbered boxes")
+
+        let split = [
+            PerceptionOCRLine(text: "Password:", x: 0, y: 10, w: 50, h: 12, confidence: 0.9),
+            PerceptionOCRLine(text: "sampleCredential", x: 70, y: 10, w: 100, h: 12, confidence: 0.9),
+        ]
+        let sanitized = ScreenReader.perceivedText(ax: "", focusedID: nil, ocrLines: split)
+        try expectEqual(sanitized, "OCR text:\nPassword: [redacted]", "split credentials are sanitized before box formatting")
+
+        let many = (0..<100).map {
+            PerceptionOCRLine(text: "Line \($0)", x: 0, y: Double($0 * 15), w: 100, h: 12, confidence: 0.9)
+        }
+        let boxed = ScreenReader.perceivedText(ax: "", focusedID: nil, ocrLines: many)
+        try expectEqual(boxed.split(separator: "\n").count, 81, "OCR boxes have a fixed row limit")
+        try expectEqual(ScreenReader.perceivedText(ax: "AX only", focusedID: nil, ocrLines: []), "AX only",
+                        "empty OCR and missing focus leave ordinary text intact")
+
+        let multibyte = ScreenReader.perceivedText(
+            ax: String(repeating: "画", count: 13_000), focusedID: nil, ocrLines: []
+        )
+        try expectEqual(multibyte.count, 12_000, "text stays within the existing native result limit")
     }
 
     // MARK: - Wait clamps

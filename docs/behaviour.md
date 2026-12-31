@@ -16,6 +16,7 @@ Mac is a quiet, fast assistant that acts with the computer. It speaks only when 
 7. `turn.done` ends the turn. The session stays listening until stopped.
 
 Voice input uses on-device speech recognition. Typed input is available when the current language or device lacks on-device support.
+During an open listening session, voice activity detection drives the level and onset state. Apple Speech supplies the final transcript. The engine receives spoken actions and applies the same gate as typed requests.
 
 ## Asking first
 
@@ -34,6 +35,7 @@ The list lives in `engine/src/gate.zig` and is documented in [protocol](protocol
 ## Grounding
 
 - `screen_read` returns the focused app/window's Accessibility elements with stable `#N` ids for the rest of the read, plus an OCR fallback for canvases and terminal-like surfaces where Accessibility is thin.
+- When a sparse read needs OCR, Mac captures the resolved window and includes recognized text with bounding boxes in global screen points. It skips this capture when the Accessibility read discovers a secure field.
 - Tools that take `target: "#N"` are resolved by the app against the most recent read in the same app/window. A failed read invalidates old references.
 - `screen_shot` captures pixels; on Retina, pixels = points × scale. The engine attaches the image to the next provider request and tells the model the scale.
 
@@ -63,4 +65,5 @@ Structural codes (`missing_key`, `bad_config`, `provider_error`, `timeout`, `unr
 
 - Keys stay in the Keychain and engine memory. They are sent only to their configured provider.
 - Screen content, speech, typed text and model replies are never logged by engine or app. Logs carry IDs, event names, timings and error codes only.
+- **Settings › General › Record tool activity** shows recent tool dispatches and results for troubleshooting. It starts off each launch and clears the in-memory entries when switched off. Entries contain locally generated IDs, timings and recognized result codes.
 - The engine has no file or network access except the provider endpoint.

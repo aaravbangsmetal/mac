@@ -7,7 +7,7 @@ struct GeneralSettingsPane: View {
     @AppStorage(SettingsDefaultsKey.showNotchWhenIdle) private var showNotchWhenIdle = true
 
     @State private var launchAtLogin = false
-    @State private var launchError: String?
+    @State private var loginUpdateFailed = false
     @State private var isChangingLoginItem = false
 
     init(store: SettingsStore = .shared) {
@@ -15,47 +15,69 @@ struct GeneralSettingsPane: View {
     }
 
     var body: some View {
+        @Bindable var l10n = L10n.shared
+        @Bindable var activity = ToolTraceRecorder.shared
+
         Form {
-            Section {
-                Toggle("Show notch while idle", isOn: $showNotchWhenIdle)
+            Section(l10n.t(.settingsTabGeneral)) {
+                Toggle(l10n.t(.settingsShowNotch), isOn: $showNotchWhenIdle)
                     .toggleStyle(.switch)
-                Toggle("Start at login", isOn: loginBinding)
+                Toggle(l10n.t(.settingsStartAtLogin), isOn: loginBinding)
                     .toggleStyle(.switch)
                     .disabled(isChangingLoginItem)
-                if let statusText = loginStatusText {
-                    Text(statusText)
+                if let loginStatusKey {
+                    Text(l10n.t(loginStatusKey))
                         .font(.caption)
                         .foregroundStyle(DesignTokens.Palette.secondaryLabel)
                 }
-                if let launchError {
-                    Text(launchError)
+                if loginUpdateFailed {
+                    Text(l10n.t(.settingsLoginUpdateFailed))
                         .font(.caption)
                         .foregroundStyle(DesignTokens.Palette.danger)
                 }
-            } header: {
-                Text("General")
-            } footer: {
-                Text("The notch stays out of the way while Mac is idle.")
             }
 
-            Section("Language") {
-                LanguagePicker(language: $store.language)
+            Section(l10n.t(.settingsLanguage)) {
+                Picker(l10n.t(.settingsInterfaceLanguage), selection: $l10n.language) {
+                    ForEach(AppLanguage.allCases) { language in
+                        Text(language.displayName).tag(language)
+                    }
+                }
+                .pickerStyle(.menu)
+
+                LanguagePicker(language: $store.language, title: l10n.t(.settingsReplyLanguage))
                     .onChange(of: store.language) { _, _ in
                         store.save()
                     }
-                Text("Mac replies in this language.")
-                    .font(.caption)
-                    .foregroundStyle(DesignTokens.Palette.secondaryLabel)
             }
 
-            Section("Shortcut") {
-                LabeledContent("Start or stop a session") {
-                    Text("⌃⌥Space")
+            Section(l10n.t(.settingsShortcut)) {
+                LabeledContent(l10n.t(.settingsSessionShortcut)) {
+                    Text(l10n.t(.settingsSessionShortcutKeys))
                         .font(.body.monospaced())
                 }
-                Text("Press ⌃⌥Space to start or stop a session")
-                    .font(.caption)
-                    .foregroundStyle(DesignTokens.Palette.secondaryLabel)
+            }
+
+            Section(l10n.t(.settingsToolActivity)) {
+                Toggle(isOn: $activity.isEnabled) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(l10n.t(.settingsRecordToolActivity))
+                        Text(l10n.t(.settingsToolActivityRetention))
+                            .font(.caption)
+                            .foregroundStyle(DesignTokens.Palette.secondaryLabel)
+                    }
+                }
+                .toggleStyle(.switch)
+
+                ForEach(activity.recentActivity()) { entry in
+                    LabeledContent {
+                        Text(entry.date, style: .time)
+                    } label: {
+                        Text(entry.text)
+                            .font(.caption.monospaced())
+                            .textSelection(.enabled)
+                    }
+                }
             }
         }
         .formStyle(.grouped)
@@ -75,16 +97,16 @@ struct GeneralSettingsPane: View {
         )
     }
 
-    private var loginStatusText: String? {
+    private var loginStatusKey: L10nKey? {
         switch SMAppService.mainApp.status {
         case .enabled:
-            "Mac opens at login."
+            .settingsLoginEnabled
         case .requiresApproval:
-            "Allow Mac in System Settings › General › Login Items."
+            .settingsLoginNeedsApproval
         case .notRegistered:
-            "Mac does not open at login."
+            .settingsLoginDisabled
         case .notFound:
-            "Login item is unavailable for this build."
+            .settingsLoginUnavailable
         @unknown default:
             nil
         }
@@ -106,9 +128,9 @@ struct GeneralSettingsPane: View {
             } else {
                 try SMAppService.mainApp.unregister()
             }
-            launchError = nil
+            loginUpdateFailed = false
         } catch {
-            launchError = "Could not update the login item. You can change it in System Settings › General › Login Items."
+            loginUpdateFailed = true
         }
     }
 }

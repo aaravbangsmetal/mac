@@ -11,8 +11,8 @@ import Observation
 public final class L10n {
     public static let shared = L10n()
 
-    /// The `UserDefaults` key holding the chosen language's raw value.
-    public static let defaultsKey = "mac.language"
+    /// The interface preference. SettingsStore owns the reply-language key.
+    public static let defaultsKey = "mac.interfaceLanguage"
 
     @ObservationIgnored private let defaults: UserDefaults
 

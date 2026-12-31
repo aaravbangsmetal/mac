@@ -99,6 +99,44 @@ public enum ScreenCapture {
         }
     }
 
+    /// Captures the resolved window alone. A display crop can contain
+    /// unrelated windows covering the target, so ambiguity leaves AX as the fallback.
+    static func captureWindow(_ target: AXTarget) async -> (image: CGImage, frame: CGRect)? {
+        guard target.pid != getpid(), let frame = target.windowFrame,
+              !frame.isEmpty, CGPreflightScreenCaptureAccess(),
+              !AX.focusedElementIsSecure(pid: target.pid),
+              let content = try? await SCShareableContent.excludingDesktopWindows(
+                  true, onScreenWindowsOnly: true
+              ) else { return nil }
+
+        let matching = content.windows.filter { window in
+            window.owningApplication?.processID == target.pid
+                && window.isOnScreen && window.windowLayer == 0
+                && window.frame == frame
+                && (window.title ?? target.windowTitle) == target.windowTitle
+        }
+        guard matching.count == 1, let window = matching.first else { return nil }
+
+        let filter = SCContentFilter(desktopIndependentWindow: window)
+        let scale = min(CGFloat(filter.pointPixelScale), 4096 / max(frame.width, frame.height))
+        guard let width = Int(exactly: (frame.width * scale).rounded()),
+              let height = Int(exactly: (frame.height * scale).rounded()),
+              width > 0, height > 0 else { return nil }
+
+        let configuration = SCStreamConfiguration()
+        configuration.width = width
+        configuration.height = height
+        configuration.showsCursor = false
+        configuration.ignoreShadowsSingleWindow = true
+        configuration.captureResolution = .best
+
+        guard let image = try? await SCScreenshotManager.captureImage(
+            contentFilter: filter, configuration: configuration
+        ), AX.frame(of: target.window) == frame,
+           !AX.focusedElementIsSecure(pid: target.pid) else { return nil }
+        return (image, frame)
+    }
+
     public static func jpegData(from image: CGImage, quality: Double = 0.7) -> Data? {
         let representation = NSBitmapImageRep(cgImage: image)
         return representation.representation(

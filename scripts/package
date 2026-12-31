@@ -1,0 +1,23 @@
+#!/bin/sh
+# Builds a release app bundle and zip.
+# Usage: scripts/package <version> <build>
+set -eu
+
+[ "$#" -eq 2 ] || {
+  echo "usage: scripts/package <version> <build>" >&2
+  exit 2
+}
+
+version="$1"
+build="$2"
+cd "$(dirname "$0")/.."
+
+scripts/build-engine -Doptimize=ReleaseSafe
+swift build -c release --package-path apps/macos
+bin="$(swift build -c release --package-path apps/macos --show-bin-path)"
+scripts/bundle "dist/Mac.app" "$bin/MacApp" io.github.aaravbangsmetal.mac "$version" "$build"
+
+rm -f "dist/Mac-${version}.zip"
+ditto -c -k --keepParent "dist/Mac.app" "dist/Mac-${version}.zip"
+shasum -a 256 "dist/Mac-${version}.zip" | tee "dist/Mac-${version}.zip.sha256"
+echo "package: dist/Mac-${version}.zip"

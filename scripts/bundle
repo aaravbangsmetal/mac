@@ -1,0 +1,64 @@
+#!/bin/sh
+# Creates a .app bundle around an executable and signs it.
+# Usage: scripts/bundle <app> <executable> <bundle-id> <version> <build>
+set -eu
+
+[ "$#" -eq 5 ] || {
+  echo "usage: scripts/bundle <app> <executable> <bundle-id> <version> <build>" >&2
+  exit 2
+}
+
+app="$1"
+executable="$2"
+bundle_id="$3"
+version="$4"
+build="$5"
+name="$(basename "$app" .app)"
+exe_name="$(basename "$executable")"
+
+[ -x "$executable" ] || {
+  echo "bundle: executable not found: $executable" >&2
+  exit 1
+}
+
+rm -rf "$app"
+mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
+cp "$executable" "$app/Contents/MacOS/$exe_name"
+
+cat > "$app/Contents/Info.plist" <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>CFBundleDevelopmentRegion</key><string>en</string>
+  <key>CFBundleExecutable</key><string>${exe_name}</string>
+  <key>CFBundleIdentifier</key><string>${bundle_id}</string>
+  <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
+  <key>CFBundleName</key><string>${name}</string>
+  <key>CFBundleDisplayName</key><string>${name}</string>
+  <key>CFBundlePackageType</key><string>APPL</string>
+  <key>CFBundleShortVersionString</key><string>${version}</string>
+  <key>CFBundleVersion</key><string>${build}</string>
+  <key>LSMinimumSystemVersion</key><string>26.0</string>
+  <key>LSApplicationCategoryType</key><string>public.app-category.productivity</string>
+  <key>LSUIElement</key><true/>
+  <key>NSHighResolutionCapable</key><true/>
+  <key>NSPrincipalClass</key><string>NSApplication</string>
+  <key>NSMicrophoneUsageDescription</key><string>Mac listens for your request when you start a session.</string>
+  <key>NSSpeechRecognitionUsageDescription</key><string>Mac transcribes what you say so it can act on your request.</string>
+  <key>NSAppleEventsUsageDescription</key><string>Mac uses apps you choose when you ask it to act on your Mac.</string>
+</dict>
+</plist>
+EOF
+
+identity="${MAC_SIGN_IDENTITY:--}"
+if [ "$identity" = "-" ]; then
+  codesign --force --deep --sign - "$app" >/dev/null 2>&1 || {
+    echo "bundle: ad-hoc signing failed" >&2
+    exit 1
+  }
+else
+  codesign --force --deep --options runtime --timestamp --sign "$identity" "$app"
+fi
+
+echo "bundle: $app ($bundle_id $version, build $build)"

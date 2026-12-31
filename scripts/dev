@@ -1,0 +1,26 @@
+#!/bin/sh
+# Builds the engine (debug) and the app, bundles dist/Mac Dev.app and launches it.
+# Pass --no-launch to stop before launching (used by checks).
+set -eu
+cd "$(dirname "$0")/.."
+
+launch=1
+for arg in "$@"; do
+  case "$arg" in
+    --no-launch) launch=0 ;;
+    *)
+      echo "usage: scripts/dev [--no-launch]" >&2
+      exit 2
+      ;;
+  esac
+done
+
+scripts/build-engine
+swift build --package-path apps/macos
+bin="$(swift build --package-path apps/macos --show-bin-path)"
+scripts/bundle "dist/Mac Dev.app" "$bin/MacApp" io.github.aaravbangsmetal.mac.dev 0.1.0 1
+
+if [ "$launch" -eq 1 ]; then
+  pkill -f "dist/Mac Dev.app/Contents/MacOS/MacApp" 2>/dev/null || true
+  open "dist/Mac Dev.app"
+fi

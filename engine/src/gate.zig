@@ -483,6 +483,10 @@ test "gate allows ordinary actions" {
     try std.testing.expectEqual(Action.allow, evaluate("browser_tabs", "{}", &map).action);
     try std.testing.expectEqual(Action.allow, evaluate("browser_tab_select", "{\"title\":\"x\"}", &map).action);
     try std.testing.expectEqual(Action.allow, evaluate("skills_list", "{}", &map).action);
+    try std.testing.expectEqual(Action.allow, evaluate("mcp_servers", "{}", &map).action);
+    try std.testing.expectEqual(Action.allow, evaluate("mcp_list_tools", "{\"server\":\"calendar\"}", &map).action);
+    try std.testing.expectEqual(Action.allow, evaluate("checkpoints_list", "{}", &map).action);
+    try std.testing.expectEqual(Action.allow, evaluate("checkpoints_get", "{\"id\":\"x\"}", &map).action);
 }
 
 test "gate asks for every mcp_call with a bounded reason" {

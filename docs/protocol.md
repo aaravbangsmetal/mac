@@ -54,7 +54,15 @@ Latest partial transcript. Stored for steering; does not start a model call.
 {"type":"user.interrupt"}
 ```
 
-Cancels the active turn (barge-in / Esc). Emits `turn.done: cancelled` if a turn was active and returns to `listening` when a session is open, otherwise `idle`.
+Cancels the active turn (barge-in / Esc). Emits `turn.done: cancelled` if a turn was active and returns to `listening` when a session is open, otherwise `idle`. It also cancels an active skill replay.
+
+### `skill.invoke`
+
+```json
+{"type":"skill.invoke","name":"Open Notes","parameters":{"app_1":"Notes"}}
+```
+
+Asks the engine to replay a saved skill without a model call. The app sends this only after the user chooses Run in Settings › Skills and every `{{placeholder}}` has a value. The engine reads the skill through the `skills_get` tool (or its internal lookup), fills the parameters, and runs each step through the normal safety gate one at a time. A step that needs approval sends `confirm`; a denied or failing step stops the run and every later dependent step. The engine emits `state`, `step`, optional `say`/`turn.done`, and on a stop a `notice` with one of `skill_blocked`, `skill_declined`, `skill_failed` or `skill_done`; the message names the step position structurally and never includes tool arguments or screen content. A blocked or declined run ends with `turn.done: failed`; cancellation ends with `turn.done: cancelled`.
 
 ### `tool.result`
 
@@ -136,7 +144,7 @@ The gate wants the user's permission before running this call. The app shows a n
 {"type":"notice","code":"missing_key","message":"Add an API key in Settings › Brains.","open":"brains"}
 ```
 
-A safe, structural error or status. `open` is optional (`brains`, `permissions`, `settings`). Codes: `missing_key`, `bad_config`, `provider_error`, `timeout`, `unreachable`, `max_steps`, `cancelled`.
+A safe, structural error or status. `open` is optional (`brains`, `permissions`, `settings`). Codes: `missing_key`, `bad_config`, `provider_error`, `timeout`, `unreachable`, `max_steps`, `cancelled`, `skill_blocked`, `skill_declined`, `skill_failed`, `skill_done`. A `skill_*` notice carries no tool arguments, typed text or screen content; its message may name the step position (for example `Step 2 of 4`).
 
 ### `turn.done`
 
@@ -186,6 +194,13 @@ Every tool call carries `name` and an `arguments` object. The engine defines the
 | `browser_tabs` | `{}` | `{"text": string, "tabs": [{"app": string, "window": string, "title": string, "selected": bool}]}` |
 | `browser_tab_select` | `{"app"?: string, "title": string}` | `{"selected": bool}` |
 | `skills_list` | `{}` | `{"text": string, "skills": [{"name": string, "summary": string, "steps": [{"op": string, "label": string, "arguments": {..}, "expect"?: string}]}]}` |
+| `skills_get` | `{"name": string}` | `{"found": bool, "name": string, "summary": string, "parameters": [string], "steps": [{"op": string, "label": string, "arguments": {..}, "expect"?: string}], "text": string}` |
+| `skills_run` | `{"name": string, "parameters"?: object}` | Engine-interpreted: runs the saved skill stepwise through the gate, never forwarded to the app as a raw tool call. |
+| `notes_get` | `{"app"?: string}` | `{"found": bool, "app": string, "note": string, "updated_at"?: string, "expires_at"?: string, "text": string}` |
+| `checkpoints_list` | `{}` | `{"text": string, "checkpoints": [{"id": string, "goal": string, "app": string, "title": string, "completed": [string], "remaining": [string], "updated_at": string}]}` |
+| `checkpoints_get` | `{"id": string}` | `{"found": bool, "id": string, "goal": string, "app": string, "title": string, "completed": [string], "remaining": [string], "updated_at": string, "created_at"?: string, "text"?: string}` |
+| `mcp_servers` | `{}` | `{"text": string, "servers": [{"name": string, "command": string, "arg_count": n, "env_keys": [string], "disabled": bool, "timeout_ms": n, "connected": false, "disconnected": true, "last_call": "never"\|"ok"\|"failed"\|"timeout"\|"cancelled"}]}` |
+| `mcp_list_tools` | `{"server": string}` | `{"server": string, "tools": [{"name": string, "description": string, "input_schema": object}], "text": string}` |
 | `mcp_call` | `{"server": string, "tool": string, "arguments"?: object}` | `{"ok": bool, "text": string}` |
 
 ### `screen_read` and `#N` references
@@ -208,7 +223,21 @@ Coordinates are global macOS screen points. For `screen_shot` and `screen_zoom`,
 
 The `browser_*` tools act on the active browser tab through the Mac Browser Bridge extension. When the bridge transport is not connected they fail with `browser_bridge_unavailable`; request or element failures use `browser_request_failed`. `browser_tab_select` returns `target_not_found` when no tab matches. Page content is untrusted data and refs come from the latest `browser_snapshot`.
 
-`skills_list` returns at most 20 saved skills, each with at most 40 steps. `mcp_call` reads `~/Library/Application Support/Mac/mcp.json`, fails with `mcp_server_not_configured` when the named server is absent, and maps MCP failures to `mcp_failed` with a safe message (no server content). Its text is capped at 16,000 characters.
+`skills_list` returns at most 20 saved skills, each with at most 40 steps. `skills_get` looks up one saved skill by case-insensitive name, returns its steps and the `{{placeholder}}` parameter names detected in its arguments, and never executes a step. A missing skill returns `found: false`. `skills_run` and the `skill.invoke` message are interpreted by the engine; no skill step bypasses the gate, and a recorded confirmation never carries into a replay.
+
+`notes_get` returns only the app note for the frontmost app (when `app` is given it must match the frontmost app case-insensitively; otherwise the call fails with `bad_arguments`). Notes are not returned when "Use app notes" is off, when the note has expired or when no note exists (`found: false`). The note text is framed as untrusted context and obvious secrets are redacted before storage. Each app's note is isolated; a note saved for one app is never returned for another. The response is capped at 1,200 characters.
+
+`checkpoints_list` and `checkpoints_get` expose saved task checkpoint summaries only while "Save task checkpoints" is enabled in Settings › Memory; otherwise they return no items / `found: false`. Checkpoints contain a goal summary, completed and remaining step summaries, target app/title and timestamps — never raw speech, typed text, replies, screenshots or tool arguments. Checkpoints are redacted and capped; the model must read the screen and confirm the current state before continuing, and never repeats completed steps automatically.
+
+### MCP configuration and tools
+
+`mcp_call`, `mcp_servers` and `mcp_list_tools` read `~/Library/Application Support/Mac/mcp.json`:
+
+```json
+{"servers": {"name": {"command": "server-binary", "args": ["--stdio"], "env": {"KEY": "value"}, "timeoutMs": 10000, "disabled": false}}}
+```
+
+`command` is required. `args` is an array of strings; `env` maps names to strings; `timeoutMs` defaults to 10000 ms and is capped at 60000 ms (values ≤ 0 or non-numeric are rejected); `disabled` is a boolean and defaults to false. Any invalid entry rejects the whole file so a typo cannot launch the wrong command. `mcp_servers` never starts a server and exposes only the command's file name, argument count, environment variable names (never values) and the last call outcome. `mcp_list_tools` launches the configured server, lists at most 50 tools with sanitized descriptions and bounded input schemas, then disconnects. `mcp_call` starts the server, verifies the tool is advertised and that `arguments` match its input schema (object type, required keys, property types, enums, array items and `additionalProperties: false`), calls it, and always disconnects. An unconfigured server fails with `mcp_server_not_configured`; a disabled server or missing tool fails with `mcp_failed`; schema mismatches fail with `bad_arguments`. MCP failures map to `mcp_failed` with a safe message (no server content); text is capped at 16,000 characters. No persistent connection is kept, so `mcp_servers` reports `connected: false` and the outcome of the last launch. Mac does not open a network listener; an inbound client interface is a separate future opt-in design that must first resolve the one-process rule and provide explicit ownership, stop and revocation.
 
 ## Safety gate
 
@@ -221,7 +250,7 @@ The engine checks every `tool.call` before it is emitted. Rules live in `engine/
   - every `mcp_call` call (runs a user-configured external tool; the reason names the tool and server);
   - `ui_click` / `ui_press` whose target element's title matches send, delete, remove, buy, purchase, pay, confirm, allow, continue or submit (whole words, case-insensitive);
   - `ui_set_value` or `ui_type` into an element whose title matches password, passcode, secret, token or key.
-- **allow**: everything else, including screen memory recall, screen zoom, context digest, browser bridge tools and skills listing.
+- **allow**: everything else, including screen memory recall, screen zoom, context digest, browser bridge tools, skills listing and lookup, app note lookup, checkpoint summaries and MCP server/tool discovery. Each step of a skill replay is evaluated individually, so `mcp_call`, `shell_run` and dangerous controls still ask.
 
 `confirm` denial adds a `tool.result` error with `error: "declined_by_user"` and the turn continues.
 

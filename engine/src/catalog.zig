@@ -224,6 +224,30 @@ pub const tools = [_]Tool{
         .description = "Call a tool on a user-configured MCP server. Always asks the user first.",
         .schema = "{\"type\":\"object\",\"properties\":{\"server\":{\"type\":\"string\",\"description\":\"Configured MCP server name.\"},\"tool\":{\"type\":\"string\",\"description\":\"Tool name advertised by that server.\"},\"arguments\":{\"type\":\"object\",\"description\":\"Arguments object for the MCP tool.\"}},\"required\":[\"server\",\"tool\"]}",
     },
+    .{
+        .name = "mcp_servers",
+        .label = "List MCP servers",
+        .description = "List configured MCP servers with their timeout, environment variable names and last call status. Never launches a server.",
+        .schema = "{\"type\":\"object\",\"properties\":{}}",
+    },
+    .{
+        .name = "mcp_list_tools",
+        .label = "List MCP tools",
+        .description = "List the tools a configured MCP server offers, with descriptions and input schemas. Calling a tool still asks the user first.",
+        .schema = "{\"type\":\"object\",\"properties\":{\"server\":{\"type\":\"string\",\"description\":\"Configured MCP server name.\"}},\"required\":[\"server\"]}",
+    },
+    .{
+        .name = "checkpoints_list",
+        .label = "List task checkpoints",
+        .description = "List saved task checkpoints when the user opted in, so you can offer a next step without repeating completed actions.",
+        .schema = "{\"type\":\"object\",\"properties\":{}}",
+    },
+    .{
+        .name = "checkpoints_get",
+        .label = "Read task checkpoint",
+        .description = "Read one saved task checkpoint by id. Check the current screen before continuing and never repeat completed steps.",
+        .schema = "{\"type\":\"object\",\"properties\":{\"id\":{\"type\":\"string\",\"description\":\"Checkpoint identifier from checkpoints_list.\"}},\"required\":[\"id\"]}",
+    },
 };
 
 pub fn find(name: []const u8) ?*const Tool {
@@ -286,7 +310,7 @@ fn countToolsJson(gpa: Allocator, bytes: []const u8) !usize {
 }
 
 test "catalog contains every protocol tool with a valid schema" {
-    try std.testing.expectEqual(@as(usize, 35), tools.len);
+    try std.testing.expectEqual(@as(usize, 39), tools.len);
     for (tools) |tool| {
         const parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, tool.schema, .{});
         defer parsed.deinit();
@@ -304,7 +328,8 @@ test "catalog contains every protocol tool with a valid schema" {
         "ui_set_value",   "ui_scroll",        "ui_move",            "wait",          "cursor_point",  "draw_text",
         "draw_mark",      "clipboard_get",    "clipboard_set",      "shell_run",     "screen_recall", "screen_zoom",
         "context_digest", "browser_snapshot", "browser_click",      "browser_focus", "browser_type",  "browser_select",
-        "browser_scroll", "browser_tabs",     "browser_tab_select", "skills_list",   "mcp_call",
+        "browser_scroll", "browser_tabs",     "browser_tab_select", "skills_list",   "mcp_call",      "mcp_servers",
+        "mcp_list_tools", "checkpoints_list", "checkpoints_get",
     }) |name| {
         try std.testing.expect(find(name) != null);
     }

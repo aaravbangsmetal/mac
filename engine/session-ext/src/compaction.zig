@@ -182,6 +182,31 @@ pub fn shouldPrepare(summary_ready: bool, plan_value: Plan) bool {
     return !summary_ready and plan_value.should_compact and plan_value.summarize_prefix > 0;
 }
 
+/// Describes a background context summary: which intent revision it was built
+/// for and which event range it covers. A summary with an older revision is
+/// stale and must never be adopted into a newer goal.
+pub const SummaryTag = struct {
+    intent_revision: u64 = 0,
+    covered_from: u64 = 0,
+    covered_to: u64 = 0,
+};
+
+pub const Adoption = struct {
+    adopt: bool,
+    /// Events with a sequence greater than this are newer and stay verbatim.
+    keep_after_event: u64 = 0,
+};
+
+/// Decides whether a prepared summary may be adopted. Summaries from an older
+/// intent revision, covering an invalid or future range, are rejected; an
+/// adopted summary keeps every newer event after `covered_to`.
+pub fn adoptSummary(tag: SummaryTag, current_revision: u64, events_seen: u64) Adoption {
+    if (tag.intent_revision != current_revision) return .{ .adopt = false };
+    if (tag.covered_from > tag.covered_to) return .{ .adopt = false };
+    if (tag.covered_to > events_seen) return .{ .adopt = false };
+    return .{ .adopt = true, .keep_after_event = tag.covered_to };
+}
+
 /// Counters for a rolling summary kept in engine memory. The summary text
 /// itself belongs to the session; these counters only bound and describe it.
 pub const RollingSummary = struct {
@@ -623,6 +648,24 @@ test "compaction: messageCountToKeep and shouldPrepare" {
     const manual = Plan{ .should_compact = true, .keep_tail = 99, .summarize_prefix = 0, .estimated_tokens = 0 };
     try testing.expectEqual(messages.len, messageCountToKeep(&messages, manual));
     try testing.expect(!shouldPrepare(false, manual));
+}
+
+test "compaction: summary tags reject stale revisions and keep newer events" {
+    const current = adoptSummary(.{ .intent_revision = 2, .covered_from = 1, .covered_to = 5 }, 2, 8);
+    try testing.expect(current.adopt);
+    try testing.expectEqual(@as(u64, 5), current.keep_after_event);
+
+    // Late summary prepared for an older intent revision.
+    const stale = adoptSummary(.{ .intent_revision = 1, .covered_from = 1, .covered_to = 5 }, 2, 8);
+    try testing.expect(!stale.adopt);
+    // Summary claiming to cover events that have not happened yet.
+    const future = adoptSummary(.{ .intent_revision = 2, .covered_from = 1, .covered_to = 9 }, 2, 8);
+    try testing.expect(!future.adopt);
+    // Invalid range.
+    const invalid = adoptSummary(.{ .intent_revision = 2, .covered_from = 6, .covered_to = 5 }, 2, 8);
+    try testing.expect(!invalid.adopt);
+    // Exact range and zero-length range at the start are fine.
+    try testing.expect(adoptSummary(.{ .intent_revision = 0, .covered_from = 0, .covered_to = 0 }, 0, 0).adopt);
 }
 
 test "compaction: RollingSummary counters saturate and clear" {

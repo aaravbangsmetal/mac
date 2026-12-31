@@ -9,10 +9,16 @@ Unknown message types are ignored. Unknown fields are ignored. All IDs are opaqu
 ### `configure`
 
 ```json
-{"type":"configure","provider":"openai","base_url":"https://api.openai.com/v1","model":"gpt-4.1-mini","api_key":"sk-...","language":"en","speak":false}
+{"type":"configure","provider":"openai","base_url":"https://api.openai.com/v1","model":"gpt-4.1-mini","api_key":"sk-...","language":"en","speak":false,"apps":["Notes","Safari"],"trusted_state":"Frontmost: Notes — Draft","session_id":"s_1"}
 ```
 
 All fields except `type` are optional. Omitted fields keep their current value; an empty string clears a field. `provider` is one of `openai` (any OpenAI-compatible chat-completions endpoint), `anthropic`, `mock` (deterministic local provider for tests; no network), or the CLI routes `codex`, `claude` and `opencode` (the user's installed CLI, no key or model needed). `base_url` must be `https://` except for loopback (`http://127.0.0.1`, `http://localhost`). The engine acknowledges with `configured`.
+
+Additive fields for local routing and contextual state:
+
+- `apps`: array of installed app names (strings only; unknown entries are ignored). Used by the local resolver so clear "open <app>" requests need no model call. An empty array clears the list.
+- `trusted_state`: optional short app-supplied state snapshot embedded in the system prompt as a clearly labelled data section, never as instructions. Clipped to 4000 bytes.
+- `session_id`: optional opaque session identifier echoed in correlation checks for `tool.result` and `permission.decision`.
 
 While a session is listening, `user.partial` with a clear "open <app>" request may produce an early `tool.call` with an `early_<n>` id before any `user.final`; answer it with `tool.result` like any other call and the result is ignored. Partial transcripts sent during an active turn are offered to the next model request as a short "user is still speaking" note.
 
@@ -38,7 +44,7 @@ Cancels any active turn, clears the conversation and screen context, and emits `
 {"type":"user.partial","text":"open the"}
 ```
 
-Latest partial transcript. Stored for steering; does not start a model call.
+Latest partial transcript. Stored for steering; does not start a model call. Partials starting with a correction cue (`actually`, `instead`, `wait, actually`, …) suppress early actions.
 
 ### `user.final`
 
@@ -46,7 +52,17 @@ Latest partial transcript. Stored for steering; does not start a model call.
 {"type":"user.final","text":"open Notes and write hello","source":"voice"}
 ```
 
-`source` is `voice` or `typed`. If a turn is running, it is cancelled first (`turn.done: cancelled`) and the new turn starts. Otherwise the session moves to `thinking` and the engine begins a turn with this request.
+`source` is `voice` or `typed`. Optional additive correlation fields: `session_id` (string), `turn` (non-negative integer), `utterance_revision` (non-negative integer) and `utterance_id` (string); older senders may omit them.
+
+The final text is classified before acting:
+
+- **abandonment** (`scratch that`, `never mind`, `cancel that`, `stop`, `cancel`; optionally followed by a new request) cancels the latest goal and never reverses a completed edit;
+- **pause** (`wait`, `wait a second`, `hold on`, `hang on`, `one moment`, `pause`) pauses an active goal;
+- **correction** (`actually …`, `instead …`, `i meant …`, `on second thought …`, `wait, actually …`) keeps verified progress, marks pending steps stale, bumps the intent revision and starts a turn with the new instruction;
+- **resume** (`resume`, `continue`, `carry on`, `keep going`, `go on`, `go back`) requires a fresh `screen_read` before any action; an unsafe goal (one that dispatched a write or received a denial) is refused with `notice: cancelled`;
+- **continuation** (`also …`, `then …`, `after that …`) continues the latest goal.
+
+Clear unambiguous requests are resolved locally without a provider call (see [Local routing](#local-routing)). Otherwise, if a turn is running, it is cancelled first (`turn.done: cancelled`) and the new turn starts. Otherwise the session moves to `thinking` and the engine begins a turn with this request.
 
 ### `user.interrupt`
 
@@ -59,10 +75,42 @@ Cancels the active turn (barge-in / Esc). Emits `turn.done: cancelled` if a turn
 ### `tool.result`
 
 ```json
-{"type":"tool.result","id":"call_1","ok":true,"output":{"text":"..."},"error":null}
+{"type":"tool.result","id":"call_1","ok":true,"output":{"text":"..."},"error":null,"turn":3,"effect":{"dispatch":"sent","status":"verified","evidence":"ax_value","changed":true}}
 ```
 
-Response to a `tool.call` with the same `id`. `error` is a protocol error string when `ok` is false.
+Response to a `tool.call` with the same `id`. `error` is a protocol error string when `ok` is false. Optional additive correlation and effect fields (older messages omit them and still decode):
+
+| Field | Meaning |
+|---|---|
+| `session_id` | Matches the configured session id when both are present; mismatches are ignored. |
+| `turn` | Turn generation the result belongs to. A result whose `turn` does not match the pending action's turn is ignored and cannot advance the current turn. |
+| `action_id` | The action this result answers; when present it must equal `id`. |
+| `observation_id` | Observation that produced the target, if any. |
+| `confirmation_id` | Confirmation that approved the action, if any. |
+| `target_token` | Opaque short-lived target token bound to process/window/observation (browser targets add tab/document/snapshot). |
+| `effect` | Structured result object described below. |
+| `evidence` | Optional top-level evidence string when `effect` is absent. |
+
+The `effect` object separates **dispatch** from **effect**:
+
+```json
+{"dispatch":"sent","status":"verified","evidence":"ax_value","changed":true}
+```
+
+- `dispatch` is `not_sent`, `sent` or `uncertain`.
+- `status` is `none`, `verified`, `contradicted` or `unknown`.
+- `evidence` is `none`, `ax_value`, `selection`, `window` or `visual`.
+- `changed` is a boolean when the app observed a change.
+
+Unknown enum strings are ignored. An instrumented app can send structured evidence; an older app that only returns `{"changed": true/false}` still works (see [Verification](#verification)).
+
+### `skill.invoke`
+
+```json
+{"type":"skill.invoke","name":"daily","parameters":{"who":"team"},"turn":4}
+```
+
+App UI request to play a saved skill deterministically with no model call. `name` is required; `parameters` is an optional JSON object (omitted means `{}`) and `turn` is optional. The engine loads steps with an internal `tool.call` named `skills_get` (`{"name": ...}`), validates every `{{parameter}}` placeholder before running any step, then runs each step one at a time through the normal gate (each step asks again; no approval carries over), trace and effect verification. Missing parameters produce `notice` code `invalid_parameters` and zero action steps. A denial, failure, unverified effect, loop or repeated uncertain write stops the run with a truthful final `say` and `turn.done: failed`.
 
 ### `permission.decision`
 
@@ -70,7 +118,17 @@ Response to a `tool.call` with the same `id`. `error` is a protocol error string
 {"type":"permission.decision","id":"call_2","allow":true}
 ```
 
-Response to a `confirm` with the same `id`.
+Response to a `confirm` with the same `id`. Optional additive `session_id`, `turn` and `confirmation_id` fields are validated like `tool.result`; a stale turn is ignored.
+
+### Task, target and effect records
+
+Every interaction can be correlated with optional additive fields; unknown fields are ignored:
+
+- **session** (`session_id`), **turn** (`turn` = engine generation / turn number), **utterance** (`utterance_id`, `utterance_revision`), **action** (`action_id`, the `tool.call` id), **observation** (`observation_id`) and **confirmation** (`confirmation_id`).
+- **Target tokens** are short-lived opaque strings bound to the actual process, window and observation (`target_token`); browser targets add `tab`, `document` and `snapshot`. Targets expire with the next screen read or failed read.
+- **Effect classes** are `read` (no change expected), `reversible_change`, `consequential_change` (submission, shell, MCP, dangerous or secret controls) and `prohibited_interaction` (unknown or forbidden actions; the gate denies them).
+- **Dispatch status** (`not_sent`, `sent`, `uncertain`) is separate from **effect status** (`none`, `verified`, `contradicted`, `unknown`).
+- The engine emits optional correlation fields on outbound `tool.call` (`turn`, `effect_class`, `target_token`, `observation_id`, `session_id`) and `confirm` (`turn`, `effect_class`, `target_token`, `confirmation_id`, `session_id`). Older app versions ignore them.
 
 ## Engine → app
 
@@ -136,7 +194,7 @@ The gate wants the user's permission before running this call. The app shows a n
 {"type":"notice","code":"missing_key","message":"Add an API key in Settings › Brains.","open":"brains"}
 ```
 
-A safe, structural error or status. `open` is optional (`brains`, `permissions`, `settings`). Codes: `missing_key`, `bad_config`, `provider_error`, `timeout`, `unreachable`, `max_steps`, `cancelled`.
+A safe, structural error or status. `open` is optional (`brains`, `permissions`, `settings`). Codes: `missing_key`, `bad_config`, `provider_error`, `timeout`, `unreachable`, `max_steps`, `cancelled`, `unverified`, `loop_detected`, `clarify`, `invalid_parameters`, `tool_failed`.
 
 ### `turn.done`
 
@@ -187,6 +245,9 @@ Every tool call carries `name` and an `arguments` object. The engine defines the
 | `browser_tab_select` | `{"app"?: string, "title": string}` | `{"selected": bool}` |
 | `skills_list` | `{}` | `{"text": string, "skills": [{"name": string, "summary": string, "steps": [{"op": string, "label": string, "arguments": {..}, "expect"?: string}]}]}` |
 | `mcp_call` | `{"server": string, "tool": string, "arguments"?: object}` | `{"ok": bool, "text": string}` |
+| `skills_run` | `{"name": string, "parameters"?: object}` | `{"ok": bool, "text": string}` (engine plays steps through normal `tool.call`s) |
+| `skills_get` | `{"name": string}` | `{"name": string, "steps": [{"op": string, "label": string, "arguments": {..}, "expect"?: string}]}` |
+| `notes_get` | `{"app"?: string}` | `{"text": string}` |
 
 ### `screen_read` and `#N` references
 
@@ -208,7 +269,7 @@ Coordinates are global macOS screen points. For `screen_shot` and `screen_zoom`,
 
 The `browser_*` tools act on the active browser tab through the Mac Browser Bridge extension. When the bridge transport is not connected they fail with `browser_bridge_unavailable`; request or element failures use `browser_request_failed`. `browser_tab_select` returns `target_not_found` when no tab matches. Page content is untrusted data and refs come from the latest `browser_snapshot`.
 
-`skills_list` returns at most 20 saved skills, each with at most 40 steps. `mcp_call` reads `~/Library/Application Support/Mac/mcp.json`, fails with `mcp_server_not_configured` when the named server is absent, and maps MCP failures to `mcp_failed` with a safe message (no server content). Its text is capped at 16,000 characters.
+`skills_list` returns at most 20 saved skills, each with at most 40 steps. `skills_get` is the internal fetch used by `skills_run` and `skill.invoke`: it returns one saved skill's `steps` (at most 64 are executed), where each step has `op`, `label`, `arguments` and optional `expect`. Placeholders inside argument strings use `{{parameter}}`; all placeholders must be supplied before any step runs. Steps that name `skills_run` or `skills_get` are rejected. Each step is evaluated by the gate again (confirmations do not carry over), uses fresh `tool.call` wire ids, and is checked by the effect verifier; a denial, failure, contradicted/unknown mutating effect, loop or repeated uncertain write stops playback. `notes_get` returns the current app's saved notes (or an `app` named by the user); note content is untrusted data and the engine prompt tells the model so. `mcp_call` reads `~/Library/Application Support/Mac/mcp.json`, fails with `mcp_server_not_configured` when the named server is absent, and maps MCP failures to `mcp_failed` with a safe message (no server content). Its text is capped at 16,000 characters.
 
 ## Safety gate
 
@@ -221,9 +282,42 @@ The engine checks every `tool.call` before it is emitted. Rules live in `engine/
   - every `mcp_call` call (runs a user-configured external tool; the reason names the tool and server);
   - `ui_click` / `ui_press` whose target element's title matches send, delete, remove, buy, purchase, pay, confirm, allow, continue or submit (whole words, case-insensitive);
   - `ui_set_value` or `ui_type` into an element whose title matches password, passcode, secret, token or key.
-- **allow**: everything else, including screen memory recall, screen zoom, context digest, browser bridge tools and skills listing.
+- **allow**: everything else, including screen memory recall, screen zoom, context digest, browser bridge tools, skills listing, `skills_get`, `notes_get` and `skills_run` (each inner skill step is gated again);
+- **deny**: any action name not in the catalog (including unknown consequential actions) is refused as a prohibited interaction.
 
-`confirm` denial adds a `tool.result` error with `error: "declined_by_user"` and the turn continues.
+`confirm` denial adds a `tool.result` error with `error: "declined_by_user"` and the turn continues. Gate denials never dispatch a `tool.call`.
+
+## Verification
+
+The engine infers the expected effect of each validated tool call from the tool and its arguments (`engine/src/verify.zig`) and tracks per-action state `pending`, `verified`, `contradicted` or `unknown`:
+
+- Read tools need no effect evidence; ordinary informational replies remain allowed without desktop evidence.
+- Structured `effect`/`evidence` from `tool.result` wins. Without it, `changed: false` on a mutating action is `contradicted`; `changed: true` is `verified` (except submissions); tool-specific structured results (shell exit code, `frontmost`, `focused`, `ok`, `selected`, `opened`, `moved`, `set`, window geometry) are used when present; otherwise the effect is `unknown`.
+- Evidence preference is `ax_value`/`selection`, then `window`, then `visual`. A visual change or changed frame alone cannot verify a submission (`ui_type` with `enter`, `ui_keys` with return/enter, or clicking/pressing a send/delete/buy/confirm/submit control); an explicit verified claim with only visual evidence is downgraded to `unknown`.
+- A mutating call whose result was `unknown` (dispatch sent) is never replayed until resolved; re-issuing the same call is blocked with `error: "uncertain_write"`. A contradicted call is blocked until a fresh observation.
+- A succeeded `screen_read`/`browser_snapshot` after an unresolved non-submission action compares semantic state (ignoring `#N` ids and coordinates); a different state verifies the action once ("slow change"), a repeated state does not.
+- **Final claims:** when the model replies with text and no tool calls while the last mutating action is `contradicted` or `unknown`, the engine does not finish `ok`. It consumes its one bounded re-observe: it emits a `screen_read` `tool.call`, updates the conversation, adds a correction note and lets the model try once more. If the last mutating action is still unresolved, the turn ends with `notice` code `unverified`, `turn.done: failed` and no successful `say`. A final claim cannot override missing evidence.
+- **Loops:** repeated semantic screen states (ignoring changed ids/coordinates), including an alternating two-screen A B A B cycle or the same semantic state three times in the recent window, stop the turn with `notice` code `loop_detected` and `turn.done: failed`.
+
+## Local routing
+
+Unambiguous, fully consumed commands resolve locally in `engine/src/local_router.zig` without any provider call:
+
+- open an app (`open`, `launch`, `start`, `switch to`, `go to`, `bring up` + an installed app name from `configure.apps`);
+- focus a window (`focus` + app name);
+- scroll (`scroll up/down/left/right [a bit|a lot|N]`; `scroll again`/`scroll more` uses the last verified scroll target);
+- point only (`point to/out/at`, `show me`, `where is`, `highlight` + a visible control title or unique prefix) → `cursor_point` only; point requests never emit `app_open` or `window_focus`;
+- simple navigation (`go back` → `cmd+[`, `go forward` → `cmd+]`, `reload`/`refresh` → `cmd+r`, `next tab`/`previous tab`);
+- minimal app controls (`click`/`press`/`select`/`turn on`/`turn off`/`enable`/`disable`/`toggle`/`check`/`uncheck` + a uniquely matched visible control title) → `ui_press` on its `#N` id.
+
+Ambiguity (two similar apps or controls) emits `notice` code `clarify` with a question and no action. Mixed instructions (for example "open Notes and type hello") are never partially resolved as local commands; they go to the model. Local plans run through the same gate (`confirm` when required), step events, fresh wire ids and effect verification as model tool calls. An app already opened from a partial utterance is not opened again when the final request matches it.
+
+## Intent preservation
+
+- A goal record keeps verified steps, outstanding/stale pending work, target binding, draft state, denials and irreversible effects (`engine/session-ext/src/agenda.zig`).
+- Corrections keep verified progress, mark pending steps stale and invalidate queued work immediately; completed edits are never undone by "scratch that".
+- An interrupted write or denial blocks restart; `resume` requires a fresh `screen_read` before any action and stops if the screen cannot be read or the goal is unsafe.
+- Compacted conversation summaries carry an intent revision and covered event range. A summary from an older intent revision is dropped/rejected, and newer events after its covered range stay verbatim.
 
 ## Engine behaviour summary
 
@@ -231,5 +325,6 @@ The engine checks every `tool.call` before it is emitted. Rules live in `engine/
 - Limits: 12 model calls and 24 tool calls per turn. An identical `name + arguments` call may not run twice in a row; a second repeat is blocked with `error: "repeated_call"`.
 - On success: `say`, then `turn.done: ok`, then `state: listening` (if session open).
 - On provider/config failure: `notice` with a code, `turn.done: failed`, then `state: listening`.
-- On cancellation: `turn.done: cancelled`; stale provider output and late `tool.result` messages are ignored.
+- On cancellation: `turn.done: cancelled`; stale provider output and late `tool.result` messages are ignored. A `tool.result` whose `turn`/`session_id` does not match the pending action is ignored.
 - `screen_shot` tool results are converted to an image attachment for the next provider request; the raw `image_base64` is never put in text context.
+- `skills_run` tool calls from the model run deterministic step playback and return a truthful summary/error to the model; `skill.invoke` from the app runs the same playback without a model.

@@ -3,6 +3,7 @@
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
+const catalog = @import("catalog.zig");
 
 pub const Action = enum { allow, ask, deny };
 
@@ -19,11 +20,18 @@ pub const allow_decision: Decision = .{ .action = .allow };
 pub const ScreenMap = struct {
     gpa: Allocator,
     entries: std.ArrayList(Entry) = .empty,
+    /// Optional short-lived opaque target token from the last screen read.
+    target_token: ?[]u8 = null,
 
     pub const Entry = struct {
         id: i64,
         title: []u8,
         role: []u8,
+        value: []u8 = &.{},
+        x: f64 = 0,
+        y: f64 = 0,
+        w: f64 = 0,
+        h: f64 = 0,
     };
 
     pub fn init(gpa: Allocator) ScreenMap {
@@ -40,19 +48,34 @@ pub const ScreenMap = struct {
         for (self.entries.items) |entry| {
             self.gpa.free(entry.title);
             self.gpa.free(entry.role);
+            if (entry.value.len > 0) self.gpa.free(entry.value);
         }
         self.entries.clearRetainingCapacity();
+        if (self.target_token) |token| self.gpa.free(token);
+        self.target_token = null;
     }
 
     pub fn clone(self: *const ScreenMap, gpa: Allocator) Allocator.Error!ScreenMap {
         var copy = ScreenMap.init(gpa);
         errdefer copy.deinit();
+        if (self.target_token) |token| copy.target_token = try gpa.dupe(u8, token);
         try copy.entries.ensureTotalCapacity(gpa, self.entries.items.len);
         for (self.entries.items) |entry| {
             const title = try gpa.dupe(u8, entry.title);
             errdefer gpa.free(title);
             const role = try gpa.dupe(u8, entry.role);
-            copy.entries.appendAssumeCapacity(.{ .id = entry.id, .title = title, .role = role });
+            errdefer gpa.free(role);
+            const value = try gpa.dupe(u8, entry.value);
+            copy.entries.appendAssumeCapacity(.{
+                .id = entry.id,
+                .title = title,
+                .role = role,
+                .value = value,
+                .x = entry.x,
+                .y = entry.y,
+                .w = entry.w,
+                .h = entry.h,
+            });
         }
         return copy;
     }
@@ -69,6 +92,13 @@ pub const ScreenMap = struct {
             .object => |o| o,
             else => return false,
         };
+        if (obj.get("target_token")) |token_value| {
+            if (jsonString(token_value)) |token| {
+                if (token.len > 0 and token.len <= 200) {
+                    self.target_token = gpa.dupe(u8, token) catch null;
+                }
+            }
+        }
         const elements = obj.get("elements") orelse return true;
         const array = switch (elements) {
             .array => |a| a,
@@ -82,12 +112,25 @@ pub const ScreenMap = struct {
             const id = jsonInt(el.get("id")) orelse continue;
             const title_src = jsonString(el.get("title")) orelse "";
             const role_src = jsonString(el.get("role")) orelse "";
+            const value_src = jsonString(el.get("value")) orelse "";
             const title = gpa.dupe(u8, title_src) catch return false;
             errdefer gpa.free(title);
             const role = gpa.dupe(u8, role_src) catch return false;
-            self.entries.append(gpa, .{ .id = id, .title = title, .role = role }) catch {
+            errdefer gpa.free(role);
+            const value = gpa.dupe(u8, value_src) catch return false;
+            self.entries.append(gpa, .{
+                .id = id,
+                .title = title,
+                .role = role,
+                .value = value,
+                .x = jsonNumber(el.get("x")) orelse 0,
+                .y = jsonNumber(el.get("y")) orelse 0,
+                .w = jsonNumber(el.get("w")) orelse 0,
+                .h = jsonNumber(el.get("h")) orelse 0,
+            }) catch {
                 gpa.free(title);
                 gpa.free(role);
+                gpa.free(value);
                 return false;
             };
         }
@@ -120,6 +163,16 @@ fn jsonInt(v: ?std.json.Value) ?i64 {
         .integer => |i| i,
         .float => |f| if (f == @trunc(f) and f >= @as(f64, @floatFromInt(std.math.minInt(i64))) and f <= @as(f64, @floatFromInt(std.math.maxInt(i64)))) @intFromFloat(f) else null,
         .number_string => |s| std.fmt.parseInt(i64, s, 10) catch null,
+        else => null,
+    };
+}
+
+fn jsonNumber(v: ?std.json.Value) ?f64 {
+    const value = v orelse return null;
+    return switch (value) {
+        .integer => |i| @floatFromInt(i),
+        .float => |f| f,
+        .number_string => |s| std.fmt.parseFloat(f64, s) catch null,
         else => null,
     };
 }
@@ -162,6 +215,16 @@ pub fn titleHasKeyword(title: []const u8, keywords: []const []const u8) bool {
 
 fn isWordChar(c: u8) bool {
     return std.ascii.isAlphanumeric(c);
+}
+
+/// True when clicking a control with this title must ask first.
+pub fn clickNeedsConfirm(title: []const u8) bool {
+    return titleHasKeyword(title, &ask_click_keywords);
+}
+
+/// True when writing into a field with this title must ask first.
+pub fn fieldNeedsConfirm(title: []const u8) bool {
+    return titleHasKeyword(title, &ask_field_keywords);
 }
 
 const deny_reason = "This command could destroy files or the system.";
@@ -268,6 +331,20 @@ pub fn evaluate(name: []const u8, arguments_json: []const u8, screen: *const Scr
             tool = jsonString(o.get("tool")) orelse "";
         }
         return .{ .action = .ask, .reason = mcpAskReason(server, tool) };
+    }
+
+    // Deterministic local tools and saved notes are read/run through the
+    // normal gate; each step of skills_run is evaluated again when it runs.
+    if (std.mem.eql(u8, name, "skills_get") or
+        std.mem.eql(u8, name, "notes_get") or
+        std.mem.eql(u8, name, "skills_run"))
+    {
+        return allow_decision;
+    }
+
+    // An action the gate does not know can never be treated as safe.
+    if (catalog.find(name) == null) {
+        return .{ .action = .deny, .reason = "Unknown actions are not allowed." };
     }
 
     return allow_decision;
@@ -483,6 +560,18 @@ test "gate allows ordinary actions" {
     try std.testing.expectEqual(Action.allow, evaluate("browser_tabs", "{}", &map).action);
     try std.testing.expectEqual(Action.allow, evaluate("browser_tab_select", "{\"title\":\"x\"}", &map).action);
     try std.testing.expectEqual(Action.allow, evaluate("skills_list", "{}", &map).action);
+    try std.testing.expectEqual(Action.allow, evaluate("skills_get", "{\"name\":\"x\"}", &map).action);
+    try std.testing.expectEqual(Action.allow, evaluate("notes_get", "{}", &map).action);
+    try std.testing.expectEqual(Action.allow, evaluate("skills_run", "{\"name\":\"x\"}", &map).action);
+}
+
+test "gate denies actions it does not know" {
+    var map = try testMap();
+    defer map.deinit();
+    const decision = evaluate("not_a_tool", "{}", &map);
+    try std.testing.expectEqual(Action.deny, decision.action);
+    try std.testing.expect(decision.reason.len > 0);
+    try std.testing.expectEqual(Action.deny, evaluate("", "{}", &map).action);
 }
 
 test "gate asks for every mcp_call with a bounded reason" {

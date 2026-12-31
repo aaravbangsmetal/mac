@@ -249,6 +249,11 @@ BrowserBridgeInstaller.uninstall()
 
 ## Integration notes
 
+`ReadOnlyBrowserSnapshot` accepts a bounded frame from an authorized,
+caller-owned stream. It accepts only a web origin and control geometry, with
+no action handles. The production app has yet to attach a stream. The legacy
+host handler accepts snapshot requests only, because it has no confirmation context.
+
 What the rest of the app still needs to wire:
 
 - **Engine catalog and gate** (separate PR touching `engine/` and

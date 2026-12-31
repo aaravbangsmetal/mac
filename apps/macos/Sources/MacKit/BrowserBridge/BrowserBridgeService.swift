@@ -26,9 +26,8 @@ public enum BrowserBridgeError: Error, Equatable, Sendable, CustomStringConverti
 /// App-side client for the browser bridge.
 ///
 /// A transport closure carries one JSON command object to the native host and
-/// returns one JSON response object. Tests inject an in-memory closure; the
-/// app wires a pipe or socket to the `--native-messaging` host. Page content
-/// is kept in `latestSnapshot` only and is never logged.
+/// returns one JSON response object. Tests inject an in-memory closure.
+/// This command client has no production browser transport.
 @MainActor
 public final class BrowserBridgeService {
     public typealias Transport = (Data) async throws -> Data
@@ -154,11 +153,16 @@ public final class BrowserBridgeService {
         return output
     }
 
-    /// Builds a handler for `NativeMessagingHost`: each command read from the
-    /// native host's stdin is executed through this service's transport and
-    /// its response fields are written back. `NativeMessagingHost` adds `id`.
+    /// Builds a read-only handler for the legacy command envelope.
+    /// The native host has no action confirmation context.
     public func makeHostHandler() -> @Sendable (DOMCommand) async -> [String: Any] {
         { [weak self] command in
+            guard command == .snapshot else {
+                return NativeMessagingHost.failure(
+                    code: "unsupported_method",
+                    message: "The native browser bridge is read-only."
+                )
+            }
             guard let self else {
                 return NativeMessagingHost.failure(
                     code: "unavailable",

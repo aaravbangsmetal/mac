@@ -49,6 +49,10 @@ public enum NativeMessagingCodec {
     /// boundary and throws on a short header, truncated body or oversized
     /// declared length.
     public static func readMessage(from handle: FileHandle) throws -> Data? {
+        try readMessage(from: handle, limit: UInt32(maxMessageBytes))
+    }
+
+    static func readMessage(from handle: FileHandle, limit: UInt32) throws -> Data? {
         guard let header = try readExactly(headerBytes, from: handle, allowCleanEOF: true) else {
             return nil
         }
@@ -56,7 +60,7 @@ public enum NativeMessagingCodec {
         guard declared > 0 else {
             throw NativeMessagingError.invalidLengthHeader
         }
-        guard declared <= UInt32(maxMessageBytes) else {
+        guard declared <= limit else {
             throw NativeMessagingError.messageTooLarge(Int(declared))
         }
         guard let body = try readExactly(Int(declared), from: handle, allowCleanEOF: false) else {

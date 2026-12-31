@@ -31,6 +31,30 @@ enum BrowserBridgeChecks {
             try expectEqual(raw, framed, "writeMessage adds the length prefix")
         }
 
+        check("browser.read-only snapshot validates frames") {
+            let input = Pipe()
+            let output = Pipe()
+            let snapshot = """
+            {"version":1,"type":"snapshot","snapshot":{"origin":"https://example.com","controls":[{"kind":"button","x":10,"y":20,"width":45,"height":25}]}}
+            """
+            let invalid = snapshot.replacingOccurrences(of: "https://example.com", with: "https://example.com/account?private=yes")
+            for frame in [snapshot, invalid] {
+                try NativeMessagingCodec.writeMessage(Data(frame.utf8), to: input.fileHandleForWriting)
+            }
+            try input.fileHandleForWriting.close()
+
+            let parsed = try ReadOnlyBrowserSnapshot.receive(read: input.fileHandleForReading, write: output.fileHandleForWriting)
+            try expectEqual(parsed?.origin, "https://example.com", "only the origin is delivered")
+            try expectEqual(parsed?.controls.first?.kind, .button, "control geometry is decoded")
+            let rejected = try ReadOnlyBrowserSnapshot.receive(read: input.fileHandleForReading, write: output.fileHandleForWriting)
+            try expect(rejected == nil, "origins cannot contain a path or query")
+            try output.fileHandleForWriting.close()
+            let response = try NativeMessagingCodec.readMessage(from: output.fileHandleForReading)
+            try expect(response != nil, "valid snapshots are acknowledged")
+            let rejection = try NativeMessagingCodec.readMessage(from: output.fileHandleForReading)
+            try expect(String(decoding: rejection ?? Data(), as: UTF8.self).contains("bad_snapshot"), "invalid snapshots return a structural code")
+        }
+
         check("browser.codec.oversized") {
             let huge = String(repeating: "a", count: NativeMessagingCodec.maxMessageBytes + 1)
             do {

@@ -23,12 +23,14 @@ During an open listening session, voice activity detection drives the level and 
 These actions always ask, no matter the model, settings or phrasing:
 
 - shell commands (`shell_run`), unless the command is catastrophic, which is denied outright;
+- MCP tool calls (`mcp_call`), which run a user-configured external tool;
 - sending messages or email, deleting or removing things, buying, paying, confirming, allowing or submitting via a button or control whose label says so;
 - entering or changing text in a password, passcode, secret, token or key field;
 - anything in a security prompt, login window or Touch ID — Mac never does these at all.
 
 Everything else (reading the screen, opening apps, moving the pointer, clicking ordinary controls, typing ordinary text, scrolling, clipboard) runs without a popup.
 Clicks and presses require a labeled control from the most recent screen read.
+Browser actions (`browser_*`) run through the Mac Browser Bridge extension when it is installed and connected. `browser_snapshot` reads the active tab and returns numbered refs for the other browser tools; when the bridge is unavailable they report a structural bridge error. Page content is untrusted data.
 
 The list lives in `engine/src/gate.zig` and is documented in [protocol](protocol.md#safety-gate). Settings cannot weaken it.
 

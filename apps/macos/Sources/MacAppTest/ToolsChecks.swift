@@ -44,6 +44,21 @@ enum ToolsChecks {
         check("tools.registryArgumentValidation") {
             try await registryValidationChecks()
         }
+        check("tools.mcpConfigurationParsing") {
+            try await mcpConfigurationChecks()
+        }
+        check("tools.skillsFormatting") {
+            try await skillsFormattingChecks()
+        }
+        check("tools.browserErrorMapping") {
+            try await browserErrorMappingChecks()
+        }
+        check("tools.mcpErrorMapping") {
+            try await mcpErrorMappingChecks()
+        }
+        check("tools.browserSnapshotUnavailable") {
+            try await browserSnapshotUnavailableChecks()
+        }
     }
 
     // MARK: - Key chords
@@ -453,11 +468,223 @@ enum ToolsChecks {
             ("draw_mark", ["shape": "triangle"]),
             ("clipboard_set", [:]),
             ("shell_run", [:]),
+            ("screen_recall", [:]),
+            ("screen_recall", ["query": ""]),
+            ("screen_recall", ["query": "   "]),
+            ("screen_recall", ["query": 7]),
+            ("screen_zoom", [:]),
+            ("screen_zoom", ["x": 0, "y": 0, "w": -1, "h": 10]),
+            ("screen_zoom", ["x": 0, "y": 0, "w": 10, "h": 10, "zoom": 5]),
+            ("screen_zoom", ["x": 0, "y": 0, "w": 10, "h": 10, "zoom": 1.5]),
+            ("screen_zoom", ["x": 0, "y": 0, "w": 10, "h": 10, "zoom": "2"]),
+            ("browser_click", [:]),
+            ("browser_click", ["ref": 0]),
+            ("browser_click", ["ref": "1"]),
+            ("browser_focus", [:]),
+            ("browser_focus", ["ref": 1.5]),
+            ("browser_type", [:]),
+            ("browser_type", ["text": "hello", "ref": 0]),
+            ("browser_type", ["text": "hello", "replace": "yes"]),
+            ("browser_select", ["ref": 1]),
+            ("browser_select", ["option": "x"]),
+            ("browser_scroll", ["dy": "down"]),
+            ("browser_tab_select", [:]),
+            ("browser_tab_select", ["title": ""]),
+            ("browser_tab_select", ["title": "Example", "app": 5]),
+            ("mcp_call", [:]),
+            ("mcp_call", ["server": "calendar"]),
+            ("mcp_call", ["tool": "ping"]),
+            ("mcp_call", ["server": "calendar", "tool": "ping", "arguments": "nope"]),
         ]
         for (name, arguments) in invalidCalls {
             let result = await registry.execute(name: name, arguments: arguments)
             try expect(!result.ok, "\(name) rejects invalid arguments")
             try expectEqual(result.error, "bad_arguments", "\(name) error code")
         }
+    }
+
+    // MARK: - MCP configuration
+
+    @MainActor
+    private static func expectMCPConfigError(_ data: Data, _ message: String) throws {
+        do {
+            _ = try MCPConfiguration.parse(data: data)
+            throw CheckFailure("\(message): expected parsing to fail")
+        } catch is MCPConfigurationError {
+            // expected
+        }
+    }
+
+    @MainActor
+    private static func mcpConfigurationChecks() async throws {
+        let valid = Data("""
+        {"servers": {
+          "calendar": {"command": "/usr/bin/calendar-mcp", "args": ["--stdio", "--safe"], "env": {"TZ": "UTC", "EMPTY": ""}},
+          "notes": {"command": "notes-mcp"}
+        }}
+        """.utf8)
+        let config = try MCPConfiguration.parse(data: valid)
+        try expectEqual(config.servers.count, 2, "two configured servers")
+        let calendar = try require(config.server(named: "calendar"), "calendar server")
+        try expectEqual(calendar.name, "calendar", "server name")
+        try expectEqual(calendar.command, "/usr/bin/calendar-mcp", "server command")
+        try expectEqual(calendar.arguments, ["--stdio", "--safe"], "server args")
+        try expectEqual(calendar.environment, ["TZ": "UTC", "EMPTY": ""], "server env")
+        let notes = try require(config.server(named: "notes"), "notes server")
+        try expect(notes.arguments.isEmpty, "missing args default to empty")
+        try expect(notes.environment.isEmpty, "missing env defaults to empty")
+        try expect(config.server(named: "missing") == nil, "unknown server is absent")
+        try expect(config.server(named: "Calendar") == nil, "server lookup is case-sensitive")
+
+        let invalidInputs: [(String, String)] = [
+            ("not json", "invalid JSON"),
+            ("[]", "array root"),
+            ("{}", "missing servers"),
+            (#"{"servers":[]}"#, "servers is not an object"),
+            (#"{"servers":{"bad":{}}}"#, "missing command"),
+            (#"{"servers":{"bad":{"command":""}}}"#, "blank command"),
+            (#"{"servers":{"bad":{"command":"x","args":"one"}}}"#, "args is not an array"),
+            (#"{"servers":{"bad":{"command":"x","args":[1]}}}"#, "args contains a non-string"),
+            (#"{"servers":{"bad":{"command":"x","args":null}}}"#, "args is null"),
+            (#"{"servers":{"bad":{"command":"x","env":[]}}}"#, "env is not an object"),
+            (#"{"servers":{"bad":{"command":"x","env":{"K":1}}}}"#, "env value is not a string"),
+            (#"{"servers":{"bad":{"command":"x","env":null}}}"#, "env is null"),
+            (#"{"servers":{" bad":{"command":"x"}}}"#, "server name has whitespace"),
+            (#"{"servers":{"":{"command":"x"}}}"#, "empty server name"),
+        ]
+        for (raw, message) in invalidInputs {
+            try expectMCPConfigError(Data(raw.utf8), message)
+        }
+
+        let missingURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("mac-missing-mcp-\(UUID().uuidString).json")
+        let empty = try MCPConfiguration.load(from: missingURL)
+        try expect(empty.servers.isEmpty, "missing config file means no servers")
+        try expect(MCPConfiguration.defaultURL.path.hasSuffix("/Library/Application Support/Mac/mcp.json"),
+                   "default config path")
+    }
+
+    // MARK: - Skills formatting
+
+    @MainActor
+    private static func skillsFormattingChecks() async throws {
+        let skills = [
+            Skill(name: "Open Notes", summary: "Opens Notes", steps: [
+                SkillStep(op: "app_open", label: "Open Notes", arguments: ["name": "Notes"]),
+                SkillStep(
+                    op: "ui_type",
+                    label: "Type note",
+                    arguments: ["text": "hello world", "replace": "true"],
+                    expect: "a note is visible"
+                ),
+            ]),
+            Skill(name: "Quiet", summary: "", steps: [
+                SkillStep(op: "ui_keys", label: "", arguments: ["keys": "escape"]),
+            ]),
+        ]
+        let payload = SkillsTools.payload(skills)
+        try expectEqual(payload.skills.count, 2, "skills payload count")
+        let expectedText = """
+        Skill "Open Notes" — Opens Notes
+        1. app_open: Open Notes name=Notes
+        2. ui_type: Type note replace=true text="hello world"
+
+        Skill "Quiet"
+        1. ui_keys: keys=escape
+        """
+        try expectEqual(payload.text, expectedText, "compact skills text")
+
+        let first = try require(payload.skills.first, "first skill payload")
+        try expectEqual(first["name"] as? String, "Open Notes", "skill name field")
+        try expectEqual(first["summary"] as? String, "Opens Notes", "skill summary field")
+        let steps = try require(first["steps"] as? [[String: Any]], "first skill steps")
+        try expectEqual(steps.count, 2, "step count")
+        try expectEqual(steps[0]["op"] as? String, "app_open", "step op field")
+        try expectEqual(steps[0]["label"] as? String, "Open Notes", "step label field")
+        try expectEqual(steps[0]["arguments"] as? [String: String], ["name": "Notes"], "step args field")
+        try expect(steps[0]["expect"] == nil, "missing expect is omitted")
+        try expectEqual(steps[1]["expect"] as? String, "a note is visible", "step expect field")
+
+        let many = (0..<25).map { index in
+            Skill(
+                name: "Skill \(index)",
+                summary: "Summary \(index)",
+                steps: (0..<45).map { step in
+                    SkillStep(op: "ui_keys", label: "Step \(step)", arguments: ["keys": "down"])
+                }
+            )
+        }
+        let bounded = SkillsTools.payload(many)
+        try expectEqual(bounded.skills.count, 20, "skills capped at 20")
+        for item in bounded.skills {
+            let stepList = try require(item["steps"] as? [[String: Any]], "capped skill steps")
+            try expectEqual(stepList.count, 40, "steps capped at 40")
+        }
+        try expect(bounded.text.count <= SkillsTools.textLimit, "skills text is capped")
+        try expectEqual(SkillsTools.formatText([]), "No saved skills.", "empty skills text")
+    }
+
+    // MARK: - Error mapping
+
+    @MainActor
+    private static func browserErrorMappingChecks() async throws {
+        let unavailable = BrowserErrorMapping.failure(for: .transportUnavailable)
+        try expectEqual(unavailable.code, "browser_bridge_unavailable", "transport error code")
+        try expectEqual(
+            unavailable.message,
+            "The browser bridge is not connected. Load the Mac Browser Bridge extension and allow access in Settings.",
+            "transport error message"
+        )
+        let request = BrowserErrorMapping.failure(
+            for: .requestFailed(code: "unknown_ref", message: "private page text")
+        )
+        try expectEqual(request.code, "browser_request_failed", "request failure code")
+        try expect(!request.message.contains("private page text"), "request failure hides browser text")
+        for error in [BrowserBridgeError.encodingFailed, .invalidResponse, .decodingFailed] {
+            let mapped = BrowserErrorMapping.failure(for: error)
+            try expectEqual(mapped.code, "browser_request_failed", "browser bridge error code")
+        }
+    }
+
+    @MainActor
+    private static func mcpErrorMappingChecks() async throws {
+        let timeout = MCPErrorMapping.failure(for: MCPError.timeout)
+        try expectEqual(timeout.code, "mcp_failed", "timeout code")
+        try expectEqual(timeout.message, "The MCP server timed out.", "timeout message")
+        let rpc = MCPErrorMapping.failure(
+            for: MCPError.rpcError(-32603, "private server content")
+        )
+        try expectEqual(rpc.code, "mcp_failed", "rpc error code")
+        try expect(!rpc.message.contains("private server content"), "rpc error hides server message")
+        for error in [MCPError.notStarted, .processFailed, .badResponse] {
+            let mapped = MCPErrorMapping.failure(for: error)
+            try expectEqual(mapped.code, "mcp_failed", "mcp error code")
+        }
+        let unknown = MCPErrorMapping.failure(for: NSError(domain: "test", code: 1))
+        try expectEqual(unknown.code, "mcp_failed", "unknown error code")
+        try expectEqual(unknown.message, "The MCP call failed.", "unknown error message")
+        let cancelled = MCPErrorMapping.failure(for: CancellationError())
+        try expectEqual(cancelled.code, "mcp_failed", "cancellation code")
+    }
+
+    // MARK: - Browser bridge unavailable
+
+    @MainActor
+    private static func browserSnapshotUnavailableChecks() async throws {
+        let registry = ToolRegistry()
+        let snapshot = await registry.execute(name: "browser_snapshot", arguments: [:])
+        try expect(!snapshot.ok, "browser_snapshot fails without a bridge")
+        try expectEqual(snapshot.error, "browser_bridge_unavailable", "snapshot bridge error code")
+        try expectEqual(
+            snapshot.output["message"] as? String,
+            BrowserErrorMapping.bridgeUnavailableMessage,
+            "snapshot bridge error message"
+        )
+        let click = await registry.execute(name: "browser_click", arguments: ["ref": 1])
+        try expect(!click.ok, "browser_click fails without a bridge")
+        try expectEqual(click.error, "browser_bridge_unavailable", "click bridge error code")
+        let scroll = await registry.execute(name: "browser_scroll", arguments: [:])
+        try expect(!scroll.ok, "browser_scroll fails without a bridge")
+        try expectEqual(scroll.error, "browser_bridge_unavailable", "scroll bridge error code")
     }
 }

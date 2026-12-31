@@ -12,6 +12,10 @@ public enum ToolErrorCode {
     public static let unsupported = "unsupported"
     public static let failed = "failed"
     public static let unknownTool = "unknown_tool"
+    public static let browserBridgeUnavailable = "browser_bridge_unavailable"
+    public static let browserRequestFailed = "browser_request_failed"
+    public static let mcpServerNotConfigured = "mcp_server_not_configured"
+    public static let mcpFailed = "mcp_failed"
 }
 
 /// A failure that maps directly onto a tool result error code and a short
@@ -50,7 +54,7 @@ public struct UncheckedBox<Value>: @unchecked Sendable {
 
 /// Typed, defensive access to a tool call's JSON arguments. JSON booleans
 /// arrive as `NSNumber` too, so booleans and numbers are kept apart.
-public struct ToolArguments {
+public struct ToolArguments: @unchecked Sendable {
     public let raw: [String: Any]
 
     public init(_ raw: [String: Any]) {

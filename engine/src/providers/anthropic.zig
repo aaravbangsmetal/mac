@@ -482,7 +482,7 @@ test "anthropic request converts messages, tool calls, tool results and images" 
     try std.testing.expect(root.get("max_tokens").?.integer > 0);
     try std.testing.expectEqualStrings("SYSTEM", root.get("system").?.string);
     const tools = root.get("tools").?.array;
-    try std.testing.expectEqual(@as(usize, 22), tools.items.len);
+    try std.testing.expectEqual(catalog.tools.len, tools.items.len);
     const first_tool = tools.items[0].object;
     try std.testing.expect(first_tool.get("input_schema") != null);
 

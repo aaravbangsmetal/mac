@@ -151,7 +151,22 @@ const wait = session_ext.wait;
 const context = session_ext.context;
 ```
 
-## What `session.zig` should call
+## Runtime integration
+
+The session uses `early.TurnGeneration` for cancellation and runs the
+compaction policy before each provider request, after all results for the
+previous tool batch have arrived. It estimates request size from text, tool
+arguments, attachments, the system prompt and the tool catalog. Routes do
+not report their context window through `configure`, so the session uses a
+16,384-token estimate budget and the policy's default 70% watermark.
+
+Compaction replaces the eligible prefix with up to 4 KiB of quoted historical
+excerpts. The newest excerpts carry forward across compactions. The retained
+messages and their attachments are copied verbatim. If preparing the
+replacement fails, the worker uses its original history. Only a successful
+turn publishes its conversation, and `session.stop` clears it.
+
+## Other integration points
 
 - **On `user.partial`** (while a session is listening or a turn is running):
   - Count newly added words and time since the last steer. If a turn is
@@ -174,17 +189,6 @@ const context = session_ext.context;
     `cancelActive()`; "scratch that" → `scratchThat()`; optionally
     "drop queued" → `dropMostRecentPaused()`. Use `active()` to pick the
     goal/id for the next turn. `clear()` on `session.stop`.
-- **Compaction** (before each provider request): build a `MessageMeta` slice
-  from history (estimate tokens; set `has_tool_call`/`has_tool_result` from
-  tool messages, `has_image` for image attachments), call
-  `compaction.plan(metas, budget_tokens, 70)` (budget from config). If
-  `shouldPrepare(summary_ready, plan)`, produce a rolling summary of the
-  prefix of `summarize_prefix` non-system messages (provider or local
-  fallback) and mark it ready. When `plan.should_compact` is false, send the
-  full history unchanged. When it is true and the summary is ready, send the
-  system messages, the summary of the first `summarize_prefix` non-system
-  messages, and the last `messageCountToKeep(metas, plan)` messages. Never
-  drop the prefix without a summary: if none is ready, send the full history.
 - **Wait tool**: convert `wait` arguments `{ms, expect_text, timeout_ms}`
   with `wait.parseSpec(expect_text, timeout_ms, ms)`. Loop: read the screen,
   decide `matched`, call `wait.outcome(elapsed, spec.timeout_ms, matched)`;

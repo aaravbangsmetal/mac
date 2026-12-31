@@ -9,12 +9,17 @@ pub fn build(b: *std.Build) void {
         .{};
     const target = b.standardTargetOptions(.{ .default_target = default_target });
     const optimize = b.standardOptimizeOption(.{});
+    const session_ext = b.dependency("mac_session_ext", .{
+        .target = target,
+        .optimize = optimize,
+    }).module("session_ext");
 
     const mod = b.addModule("maccore", .{
         .root_source_file = b.path("src/abi.zig"),
         .target = target,
         .optimize = optimize,
         .link_libc = true,
+        .imports = &.{.{ .name = "session_ext", .module = session_ext }},
     });
 
     const lib = b.addLibrary(.{
@@ -29,6 +34,7 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = optimize,
         .link_libc = true,
+        .imports = &.{.{ .name = "session_ext", .module = session_ext }},
     });
     const tests = b.addTest(.{
         .root_module = test_mod,

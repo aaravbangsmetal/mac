@@ -444,12 +444,10 @@ pub fn stream(ctx: *const types.Context) types.Error!types.Response {
         .on_delta_ctx = ctx.on_delta_ctx,
     };
     try http.postJsonStream(
-        ctx.client,
+        ctx,
         url,
         &headers,
         body,
-        ctx.cancel_ctx,
-        ctx.should_cancel,
         .{ .ctx = @ptrCast(&sink_state), .on_line = onHttpLine },
     );
     return stream_state.finish(ctx.alloc);

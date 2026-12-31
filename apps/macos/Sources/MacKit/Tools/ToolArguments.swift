@@ -16,11 +16,19 @@ public enum ToolErrorCode {
     public static let browserRequestFailed = "browser_request_failed"
     public static let mcpServerNotConfigured = "mcp_server_not_configured"
     public static let mcpFailed = "mcp_failed"
+    public static let cancelled = "cancelled"
+    public static let targetChanged = "target_changed"
+    public static let targetExcluded = "target_excluded"
+    public static let needsUserInput = "needs_user_input"
+    public static let pathNotAllowed = "path_not_allowed"
+    public static let unexpectedEdit = "unexpected_edit"
+    public static let binaryFile = "binary_file"
+    public static let fileExists = "file_exists"
 }
 
 /// A failure that maps directly onto a tool result error code and a short
 /// human message. Never carries screen content, typed text or keys.
-public struct ToolFailure: Error, Equatable {
+public struct ToolFailure: Error, Equatable, Sendable {
     public let code: String
     public let message: String
 
@@ -31,14 +39,22 @@ public struct ToolFailure: Error, Equatable {
 }
 
 public enum ToolResults {
-    public static func success(_ output: [String: Any] = [:]) -> ToolResult {
-        ToolResult(ok: true, output: output, error: nil)
+    public static func success(
+        _ output: [String: Any] = [:],
+        effect: EffectEvidence? = nil
+    ) -> ToolResult {
+        ToolResult(ok: true, output: output, error: nil, effect: effect?.dictionary)
     }
 
-    public static func failure(_ code: String, _ message: String, extra: [String: Any] = [:]) -> ToolResult {
+    public static func failure(
+        _ code: String,
+        _ message: String,
+        extra: [String: Any] = [:],
+        effect: EffectEvidence? = nil
+    ) -> ToolResult {
         var output = extra
         output["message"] = message
-        return ToolResult(ok: false, output: output, error: code)
+        return ToolResult(ok: false, output: output, error: code, effect: effect?.dictionary)
     }
 }
 

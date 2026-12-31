@@ -110,6 +110,17 @@ public enum SpeechAudio {
         withUnsafeBytes(of: little) { data.append(contentsOf: $0) }
     }
 
+    /// Signed 16-bit little-endian PCM bytes, one channel, for streamed stdin.
+    public static func pcm16Data(_ samples: [Float]) -> Data {
+        let ints = toInt16(samples)
+        var data = Data(capacity: ints.count * MemoryLayout<Int16>.size)
+        for sample in ints {
+            let bits = UInt16(bitPattern: sample).littleEndian
+            withUnsafeBytes(of: bits) { data.append(contentsOf: $0) }
+        }
+        return data
+    }
+
     private static func appendUInt32(_ value: UInt32, to data: inout Data) {
         let little = value.littleEndian
         withUnsafeBytes(of: little) { data.append(contentsOf: $0) }
@@ -161,5 +172,40 @@ public struct AudioChunker: Sendable, Equatable {
         let tail = pending
         pending.removeAll(keepingCapacity: false)
         return tail
+    }
+}
+
+
+/// Keeps a bounded tail of recent audio so a local streaming runner can be
+/// started on the first speech frame without clipping the beginning of a word.
+///
+/// Pure value type; used on the audio queue by ``LocalPackSpeechBackend``.
+public struct AudioPreRollBuffer: Sendable, Equatable {
+    public let maxSamples: Int
+    private var tail: [Float] = []
+
+    public init(maxSamples: Int) {
+        self.maxSamples = max(0, maxSamples)
+    }
+
+    public var count: Int { tail.count }
+
+    /// Appends samples and keeps only the newest `maxSamples`.
+    public mutating func append(_ samples: [Float]) {
+        guard maxSamples > 0, !samples.isEmpty else { return }
+        tail.append(contentsOf: samples)
+        if tail.count > maxSamples {
+            tail.removeFirst(tail.count - maxSamples)
+        }
+    }
+
+    /// Returns the buffered samples and clears the buffer.
+    public mutating func drain() -> [Float] {
+        defer { tail.removeAll(keepingCapacity: false) }
+        return tail
+    }
+
+    public mutating func reset() {
+        tail.removeAll(keepingCapacity: false)
     }
 }

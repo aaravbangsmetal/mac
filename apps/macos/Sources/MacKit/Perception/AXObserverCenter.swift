@@ -13,6 +13,8 @@ public enum PerceptionEvent: Equatable, Sendable {
     case windowCreated
     case titleChanged
     case valueChanged
+    case menuOpened
+    case menuClosed
     case destroyed
 
     /// Stable, log-safe name for the event kind.
@@ -30,6 +32,10 @@ public enum PerceptionEvent: Equatable, Sendable {
             return "titleChanged"
         case .valueChanged:
             return "valueChanged"
+        case .menuOpened:
+            return "menuOpened"
+        case .menuClosed:
+            return "menuClosed"
         case .destroyed:
             return "destroyed"
         }
@@ -49,6 +55,10 @@ public enum PerceptionEvent: Equatable, Sendable {
             return .titleChanged
         case kAXValueChangedNotification:
             return .valueChanged
+        case kAXMenuOpenedNotification:
+            return .menuOpened
+        case kAXMenuClosedNotification:
+            return .menuClosed
         case kAXUIElementDestroyedNotification:
             return .destroyed
         default:
@@ -261,6 +271,8 @@ public final class AXObserverCenter {
         kAXWindowCreatedNotification,
         kAXTitleChangedNotification,
         kAXValueChangedNotification,
+        kAXMenuOpenedNotification,
+        kAXMenuClosedNotification,
         kAXUIElementDestroyedNotification,
     ]
 
@@ -268,6 +280,8 @@ public final class AXObserverCenter {
         kAXTitleChangedNotification,
         kAXFocusedUIElementChangedNotification,
         kAXUIElementDestroyedNotification,
+        kAXWindowMovedNotification,
+        kAXWindowResizedNotification,
     ]
 
     private static let elementNotificationNames: [String] = [
@@ -280,6 +294,39 @@ public final class AXObserverCenter {
     fileprivate func receiveAXNotification(_ name: String) {
         guard isRunning, let event = PerceptionEvent.from(notificationName: name) else { return }
         schedule(event)
+        // Focus moves to controls inside menus, popovers and new windows.
+        // Subscribe to the newly focused element/window so their value and
+        // title changes keep arriving as callbacks.
+        if event == .focusedElementChanged || event == .focusedWindowChanged || event == .windowCreated {
+            refreshFocusSubscriptions()
+        }
+    }
+
+    /// Adds notification subscriptions for the current focused window and
+    /// focused element without recreating the app observer. Duplicate adds
+    /// are harmless and the retained references are replaced.
+    private func refreshFocusSubscriptions() {
+        guard isRunning, let observer, let pid = observedPid else { return }
+        let app = AXUIElementCreateApplication(pid)
+        AXUIElementSetMessagingTimeout(app, 0.2)
+        let refcon = Unmanaged.passUnretained(self).toOpaque()
+        for name in Self.appNotificationNames {
+            AXObserverAddNotification(observer, app, name as CFString, refcon)
+        }
+        if let window = AccessibilityRead.element(app, kAXFocusedWindowAttribute) {
+            AccessibilityRead.setMessagingTimeout(window, 0.2)
+            for name in Self.windowNotificationNames {
+                AXObserverAddNotification(observer, window, name as CFString, refcon)
+            }
+            focusedWindowElement = window
+        }
+        if let element = AccessibilityRead.element(app, kAXFocusedUIElementAttribute) {
+            AccessibilityRead.setMessagingTimeout(element, 0.2)
+            for name in Self.elementNotificationNames {
+                AXObserverAddNotification(observer, element, name as CFString, refcon)
+            }
+            focusedElement = element
+        }
     }
 
     // MARK: - Debounce
@@ -325,6 +372,10 @@ public final class AXObserverCenter {
         case .titleChanged:
             return 2
         case .valueChanged:
+            return 1
+        case .menuClosed:
+            return 1
+        case .menuOpened:
             return 1
         }
     }

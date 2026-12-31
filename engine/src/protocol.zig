@@ -25,6 +25,33 @@ pub const State = enum {
     }
 };
 
+/// Effect classes for task records (docs/protocol.md).
+pub const EffectClass = enum { read, reversible_change, consequential_change, prohibited_interaction };
+
+pub const DispatchStatus = enum { not_sent, sent, uncertain };
+pub const EffectStatus = enum { none, verified, contradicted, unknown };
+pub const EffectEvidence = enum { none, ax_value, selection, window, visual };
+
+/// Optional structured `effect` object on `tool.result`. Every field is
+/// optional so older senders decode safely.
+pub const EffectRecord = struct {
+    dispatch: ?DispatchStatus = null,
+    status: ?EffectStatus = null,
+    evidence: ?EffectEvidence = null,
+    changed: ?bool = null,
+};
+
+/// Task/target correlation fields. All are optional and additive.
+pub const Correlation = struct {
+    session_id: ?[]const u8 = null,
+    turn: ?u64 = null,
+    utterance_revision: ?u64 = null,
+    action_id: ?[]const u8 = null,
+    observation_id: ?[]const u8 = null,
+    confirmation_id: ?[]const u8 = null,
+    target_token: ?[]const u8 = null,
+};
+
 pub const Configure = struct {
     provider: ?[]const u8 = null,
     base_url: ?[]const u8 = null,
@@ -32,11 +59,20 @@ pub const Configure = struct {
     api_key: ?[]const u8 = null,
     language: ?[]const u8 = null,
     speak: ?bool = null,
+    /// Installed app names for the local resolver (item 08).
+    apps: ?[]const []const u8 = null,
+    /// Optional app-supplied state snapshot for the prompt, treated as data.
+    trusted_state: ?[]const u8 = null,
+    session_id: ?[]const u8 = null,
 };
 
 pub const UserFinal = struct {
     text: []const u8,
     source: []const u8 = "typed",
+    session_id: ?[]const u8 = null,
+    turn: ?u64 = null,
+    utterance_revision: ?u64 = null,
+    utterance_id: ?[]const u8 = null,
 };
 
 pub const ToolResult = struct {
@@ -45,11 +81,29 @@ pub const ToolResult = struct {
     /// The `output` value serialised as compact JSON. `{}` when absent.
     output_json: []const u8 = "{}",
     @"error": ?[]const u8 = null,
+    session_id: ?[]const u8 = null,
+    turn: ?u64 = null,
+    action_id: ?[]const u8 = null,
+    observation_id: ?[]const u8 = null,
+    confirmation_id: ?[]const u8 = null,
+    target_token: ?[]const u8 = null,
+    effect: ?EffectRecord = null,
 };
 
 pub const PermissionDecision = struct {
     id: []const u8,
     allow: bool,
+    session_id: ?[]const u8 = null,
+    turn: ?u64 = null,
+    confirmation_id: ?[]const u8 = null,
+};
+
+/// App-initiated deterministic skill playback. `parameters_json` is the
+/// serialised parameters object (always a JSON object, `{}` when omitted).
+pub const SkillInvoke = struct {
+    name: []const u8,
+    parameters_json: []const u8 = "{}",
+    turn: ?u64 = null,
 };
 
 pub const Inbound = union(enum) {
@@ -61,6 +115,7 @@ pub const Inbound = union(enum) {
     user_interrupt,
     tool_result: ToolResult,
     permission_decision: PermissionDecision,
+    skill_invoke: SkillInvoke,
 };
 
 /// Parses one inbound message. Returns null for malformed JSON, unknown types
@@ -88,6 +143,9 @@ pub fn parseInbound(arena: Allocator, bytes: []const u8) error{OutOfMemory}!?Inb
         out.api_key = stringField(obj, "api_key");
         out.language = stringField(obj, "language");
         out.speak = boolField(obj, "speak");
+        out.apps = stringArrayField(arena, obj, "apps") catch return error.OutOfMemory;
+        out.trusted_state = stringField(obj, "trusted_state");
+        out.session_id = stringField(obj, "session_id");
         return .{ .configure = out };
     }
     if (std.mem.eql(u8, typ, "session.start")) return .session_start;
@@ -99,7 +157,14 @@ pub fn parseInbound(arena: Allocator, bytes: []const u8) error{OutOfMemory}!?Inb
     if (std.mem.eql(u8, typ, "user.final")) {
         const text = stringField(obj, "text") orelse return null;
         const source = stringField(obj, "source") orelse "typed";
-        return .{ .user_final = .{ .text = text, .source = source } };
+        return .{ .user_final = .{
+            .text = text,
+            .source = source,
+            .session_id = stringField(obj, "session_id"),
+            .turn = uintField(obj, "turn"),
+            .utterance_revision = uintField(obj, "utterance_revision"),
+            .utterance_id = stringField(obj, "utterance_id"),
+        } };
     }
     if (std.mem.eql(u8, typ, "user.interrupt")) return .user_interrupt;
     if (std.mem.eql(u8, typ, "tool.result")) {
@@ -108,22 +173,102 @@ pub fn parseInbound(arena: Allocator, bytes: []const u8) error{OutOfMemory}!?Inb
         var output_json: []const u8 = "{}";
         if (obj.get("output")) |raw| {
             if (raw != .null) {
-                output_json = std.json.Stringify.valueAlloc(arena, raw, .{}) catch return error.OutOfMemory;
+                // Keep native evidence attached through the asynchronous result queue.
+                var normalized = raw;
+                if (obj.get("effect")) |effect| {
+                    if (normalized == .object and effect == .object) {
+                        try normalized.object.put(arena, "effect", effect);
+                    }
+                }
+                output_json = std.json.Stringify.valueAlloc(arena, normalized, .{}) catch return error.OutOfMemory;
             }
+        }
+        var effect: ?EffectRecord = null;
+        if (obj.get("effect")) |raw_effect| {
+            if (raw_effect == .object) effect = parseEffectRecord(raw_effect.object);
         }
         return .{ .tool_result = .{
             .id = id,
             .ok = ok,
             .output_json = output_json,
             .@"error" = stringField(obj, "error"),
+            .session_id = stringField(obj, "session_id"),
+            .turn = uintField(obj, "turn"),
+            .action_id = stringField(obj, "action_id"),
+            .observation_id = stringField(obj, "observation_id"),
+            .confirmation_id = stringField(obj, "confirmation_id"),
+            .target_token = stringField(obj, "target_token"),
+            .effect = effect,
         } };
     }
     if (std.mem.eql(u8, typ, "permission.decision")) {
         const id = stringField(obj, "id") orelse return null;
         const allow = boolField(obj, "allow") orelse return null;
-        return .{ .permission_decision = .{ .id = id, .allow = allow } };
+        return .{ .permission_decision = .{
+            .id = id,
+            .allow = allow,
+            .session_id = stringField(obj, "session_id"),
+            .turn = uintField(obj, "turn"),
+            .confirmation_id = stringField(obj, "confirmation_id"),
+        } };
+    }
+    if (std.mem.eql(u8, typ, "skill.invoke")) {
+        const name = stringField(obj, "name") orelse return null;
+        var parameters_json: []const u8 = "{}";
+        if (obj.get("parameters")) |raw_params| {
+            if (raw_params == .object) {
+                parameters_json = std.json.Stringify.valueAlloc(arena, raw_params, .{}) catch return error.OutOfMemory;
+            }
+        }
+        return .{ .skill_invoke = .{
+            .name = name,
+            .parameters_json = parameters_json,
+            .turn = uintField(obj, "turn"),
+        } };
     }
     return null;
+}
+
+fn parseEffectRecord(obj: std.json.ObjectMap) EffectRecord {
+    var out: EffectRecord = .{};
+    if (stringField(obj, "dispatch")) |text| {
+        if (std.mem.eql(u8, text, "not_sent")) out.dispatch = .not_sent else if (std.mem.eql(u8, text, "sent")) out.dispatch = .sent else if (std.mem.eql(u8, text, "uncertain")) out.dispatch = .uncertain;
+    }
+    if (stringField(obj, "status")) |text| {
+        if (std.mem.eql(u8, text, "none")) out.status = .none else if (std.mem.eql(u8, text, "verified")) out.status = .verified else if (std.mem.eql(u8, text, "contradicted")) out.status = .contradicted else if (std.mem.eql(u8, text, "unknown")) out.status = .unknown;
+    }
+    if (stringField(obj, "evidence")) |text| {
+        if (std.mem.eql(u8, text, "none")) out.evidence = .none else if (std.mem.eql(u8, text, "ax_value")) out.evidence = .ax_value else if (std.mem.eql(u8, text, "selection")) out.evidence = .selection else if (std.mem.eql(u8, text, "window")) out.evidence = .window else if (std.mem.eql(u8, text, "visual")) out.evidence = .visual;
+    }
+    out.changed = boolField(obj, "changed");
+    return out;
+}
+
+fn stringArrayField(arena: Allocator, obj: std.json.ObjectMap, key: []const u8) Allocator.Error!?[]const []const u8 {
+    const raw = obj.get(key) orelse return null;
+    const array = switch (raw) {
+        .array => |a| a,
+        else => return null,
+    };
+    var list: std.ArrayList([]const u8) = .empty;
+    errdefer list.deinit(arena);
+    for (array.items) |item| {
+        switch (item) {
+            .string => |s| try list.append(arena, s),
+            else => {},
+        }
+    }
+    return try list.toOwnedSlice(arena);
+}
+
+fn uintField(obj: std.json.ObjectMap, key: []const u8) ?u64 {
+    const v = obj.get(key) orelse return null;
+    return switch (v) {
+        .integer => |i| if (i >= 0) @intCast(i) else null,
+        .float => |f| if (f >= 0 and f == @trunc(f) and f <= 9e15) @intFromFloat(f) else null,
+        .number_string => |s| std.fmt.parseInt(u64, s, 10) catch null,
+        else => null,
+    };
 }
 
 fn stringField(obj: std.json.ObjectMap, key: []const u8) ?[]const u8 {
@@ -189,6 +334,12 @@ const Buf = struct {
     fn fieldBool(self: *Buf, k: []const u8, v: bool) !void {
         try self.key(k);
         try self.add(if (v) "true" else "false");
+    }
+
+    fn fieldUint(self: *Buf, k: []const u8, v: u64) !void {
+        try self.key(k);
+        var num_buf: [32]u8 = undefined;
+        try self.add(std.fmt.bufPrint(&num_buf, "{d}", .{v}) catch "0");
     }
 
     fn finish(self: *Buf) ![]u8 {
@@ -276,23 +427,62 @@ pub fn encodeSay(gpa: Allocator, text: []const u8, done: bool) ![]u8 {
     return b.finish();
 }
 
+/// Optional additive correlation and effect metadata on outbound calls.
+pub const CallMeta = struct {
+    session_id: ?[]const u8 = null,
+    turn: ?u64 = null,
+    effect_class: ?[]const u8 = null,
+    target_token: ?[]const u8 = null,
+    observation_id: ?[]const u8 = null,
+};
+
+pub const ConfirmMeta = struct {
+    session_id: ?[]const u8 = null,
+    turn: ?u64 = null,
+    effect_class: ?[]const u8 = null,
+    target_token: ?[]const u8 = null,
+    confirmation_id: ?[]const u8 = null,
+};
+
 pub fn encodeToolCall(gpa: Allocator, id: []const u8, name: []const u8, arguments_json: []const u8) ![]u8 {
+    return encodeToolCallEx(gpa, id, name, arguments_json, null);
+}
+
+pub fn encodeToolCallEx(gpa: Allocator, id: []const u8, name: []const u8, arguments_json: []const u8, meta: ?CallMeta) ![]u8 {
     var b = try begin(gpa, "tool.call");
     errdefer b.deinit();
     try b.fieldStr("id", id);
     try b.fieldStr("name", name);
     try b.fieldRaw("arguments", arguments_json);
+    if (meta) |m| {
+        if (m.session_id) |v| try b.fieldStr("session_id", v);
+        if (m.turn) |v| try b.fieldUint("turn", v);
+        if (m.effect_class) |v| try b.fieldStr("effect_class", v);
+        if (m.target_token) |v| try b.fieldStr("target_token", v);
+        if (m.observation_id) |v| try b.fieldStr("observation_id", v);
+    }
     try b.byte('}');
     return b.finish();
 }
 
 pub fn encodeConfirm(gpa: Allocator, id: []const u8, name: []const u8, arguments_json: []const u8, reason: []const u8) ![]u8 {
+    return encodeConfirmEx(gpa, id, name, arguments_json, reason, null);
+}
+
+pub fn encodeConfirmEx(gpa: Allocator, id: []const u8, name: []const u8, arguments_json: []const u8, reason: []const u8, meta: ?ConfirmMeta) ![]u8 {
     var b = try begin(gpa, "confirm");
     errdefer b.deinit();
     try b.fieldStr("id", id);
     try b.fieldStr("name", name);
     try b.fieldRaw("arguments", arguments_json);
     try b.fieldStr("reason", reason);
+    if (meta) |m| {
+        if (m.session_id) |v| try b.fieldStr("session_id", v);
+        if (m.turn) |v| try b.fieldUint("turn", v);
+        if (m.effect_class) |v| try b.fieldStr("effect_class", v);
+        if (m.target_token) |v| try b.fieldStr("target_token", v);
+        if (m.confirmation_id) |v| try b.fieldStr("confirmation_id", v);
+    }
     try b.byte('}');
     return b.finish();
 }
@@ -454,6 +644,107 @@ test "encode events match docs/protocol.md" {
     try expectEvent(
         "{\"type\":\"turn.done\",\"status\":\"ok\"}",
         try encodeTurnDone(gpa, "ok"),
+        gpa,
+    );
+}
+
+test "compatibility: old-format messages decode without new fields" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const cfg = (try parseInbound(a, "{\"type\":\"configure\",\"provider\":\"openai\",\"model\":\"m\"}")).?.configure;
+    try std.testing.expect(cfg.apps == null);
+    try std.testing.expect(cfg.trusted_state == null);
+    try std.testing.expect(cfg.session_id == null);
+
+    const fin = (try parseInbound(a, "{\"type\":\"user.final\",\"text\":\"hi\",\"source\":\"voice\"}")).?.user_final;
+    try std.testing.expect(fin.turn == null);
+    try std.testing.expect(fin.utterance_revision == null);
+    try std.testing.expect(fin.session_id == null);
+
+    const tr = (try parseInbound(a, "{\"type\":\"tool.result\",\"id\":\"call_1\",\"ok\":true,\"output\":{\"changed\":true}}")).?.tool_result;
+    try std.testing.expect(tr.turn == null);
+    try std.testing.expect(tr.effect == null);
+    try std.testing.expect(tr.target_token == null);
+
+    const pd = (try parseInbound(a, "{\"type\":\"permission.decision\",\"id\":\"call_1\",\"allow\":false}")).?.permission_decision;
+    try std.testing.expect(pd.turn == null);
+    try std.testing.expect(pd.confirmation_id == null);
+}
+
+test "parse new task, target and effect fields" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const cfg = (try parseInbound(a,
+        \\{"type":"configure","apps":["Notes","Safari",5,"Calendar"],"trusted_state":"front: Notes","session_id":"s1"}
+    )).?.configure;
+    try std.testing.expectEqual(@as(usize, 3), cfg.apps.?.len);
+    try std.testing.expectEqualStrings("Notes", cfg.apps.?[0]);
+    try std.testing.expectEqualStrings("Calendar", cfg.apps.?[2]);
+    try std.testing.expectEqualStrings("front: Notes", cfg.trusted_state.?);
+    try std.testing.expectEqualStrings("s1", cfg.session_id.?);
+
+    const fin = (try parseInbound(a,
+        \\{"type":"user.final","text":"do it","session_id":"s1","turn":3,"utterance_revision":2,"utterance_id":"u9"}
+    )).?.user_final;
+    try std.testing.expectEqual(@as(u64, 3), fin.turn.?);
+    try std.testing.expectEqual(@as(u64, 2), fin.utterance_revision.?);
+    try std.testing.expectEqualStrings("u9", fin.utterance_id.?);
+
+    const tr = (try parseInbound(a,
+        \\{"type":"tool.result","id":"call_2","ok":true,"output":{"changed":true},"session_id":"s1","turn":4,"action_id":"call_2","observation_id":"call_1","confirmation_id":"call_2","target_token":"tok_1","effect":{"dispatch":"sent","status":"verified","evidence":"ax_value","changed":true}}
+    )).?.tool_result;
+    try std.testing.expectEqual(@as(u64, 4), tr.turn.?);
+    try std.testing.expectEqualStrings("call_1", tr.observation_id.?);
+    try std.testing.expectEqualStrings("tok_1", tr.target_token.?);
+    try std.testing.expectEqual(DispatchStatus.sent, tr.effect.?.dispatch.?);
+    try std.testing.expectEqual(EffectStatus.verified, tr.effect.?.status.?);
+    try std.testing.expectEqual(EffectEvidence.ax_value, tr.effect.?.evidence.?);
+    try std.testing.expectEqual(true, tr.effect.?.changed.?);
+
+    // Unknown enum values and wrong types are ignored, never panic.
+    const weird = (try parseInbound(a,
+        \\{"type":"tool.result","id":"call_3","ok":false,"error":"x","turn":"nope","effect":{"dispatch":"maybe","status":5,"evidence":"telepathy"}}
+    )).?.tool_result;
+    try std.testing.expect(weird.turn == null);
+    try std.testing.expectEqual(DispatchStatus.sent, weird.effect.?.dispatch orelse .sent);
+    try std.testing.expect(weird.effect.?.status == null);
+    try std.testing.expect(weird.effect.?.evidence == null);
+
+    const skill = (try parseInbound(a,
+        \\{"type":"skill.invoke","name":"daily","parameters":{"who":"team","n":2},"turn":7}
+    )).?.skill_invoke;
+    try std.testing.expectEqualStrings("daily", skill.name);
+    try std.testing.expectEqual(@as(u64, 7), skill.turn.?);
+    try std.testing.expectEqualStrings("{\"who\":\"team\",\"n\":2}", skill.parameters_json);
+
+    const no_params = (try parseInbound(a, "{\"type\":\"skill.invoke\",\"name\":\"x\"}")).?.skill_invoke;
+    try std.testing.expectEqualStrings("{}", no_params.parameters_json);
+    try std.testing.expect((try parseInbound(a, "{\"type\":\"skill.invoke\"}")) == null);
+}
+
+test "encode correlated calls and confirmations keeps old events stable" {
+    const gpa = std.testing.allocator;
+    try expectEvent(
+        "{\"type\":\"tool.call\",\"id\":\"call_1\",\"name\":\"app_open\",\"arguments\":{\"name\":\"Notes\"},\"turn\":3,\"effect_class\":\"reversible_change\",\"target_token\":\"tok\",\"observation_id\":\"obs_1\"}",
+        try encodeToolCallEx(gpa, "call_1", "app_open", "{\"name\":\"Notes\"}", .{
+            .turn = 3,
+            .effect_class = "reversible_change",
+            .target_token = "tok",
+            .observation_id = "obs_1",
+        }),
+        gpa,
+    );
+    try expectEvent(
+        "{\"type\":\"confirm\",\"id\":\"call_2\",\"name\":\"ui_press\",\"arguments\":{\"target\":\"#4\"},\"reason\":\"Press?\",\"turn\":3,\"effect_class\":\"consequential_change\",\"confirmation_id\":\"call_2\"}",
+        try encodeConfirmEx(gpa, "call_2", "ui_press", "{\"target\":\"#4\"}", "Press?", .{
+            .turn = 3,
+            .effect_class = "consequential_change",
+            .confirmation_id = "call_2",
+        }),
         gpa,
     );
 }

@@ -822,9 +822,13 @@ enum BrowserApprovalState: Equatable, Sendable {
     case dispatched
 }
 
+enum ScenarioBrowserCommand: Equatable, Sendable {
+    case click(ref: Int)
+}
+
 struct ScenarioBrowserApproval: Equatable, Sendable {
     let identity: ScenarioPageIdentity
-    let command: DOMCommand
+    let command: ScenarioBrowserCommand
     var state: BrowserApprovalState
 }
 

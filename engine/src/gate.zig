@@ -3,6 +3,7 @@
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
+const catalog = @import("catalog.zig");
 
 pub const Action = enum { allow, ask, deny };
 
@@ -19,11 +20,28 @@ pub const allow_decision: Decision = .{ .action = .allow };
 pub const ScreenMap = struct {
     gpa: Allocator,
     entries: std.ArrayList(Entry) = .empty,
+    /// Optional short-lived opaque target token from the last screen read.
+    target_token: ?[]u8 = null,
+    browser_entries: std.ArrayList(BrowserEntry) = .empty,
 
     pub const Entry = struct {
         id: i64,
         title: []u8,
         role: []u8,
+        value: []u8 = &.{},
+        x: f64 = 0,
+        y: f64 = 0,
+        w: f64 = 0,
+        h: f64 = 0,
+    };
+
+    /// One actionable element from the most recent `browser_snapshot`, keyed by
+    /// its snapshot-scoped ref. Cleared after any browser action or failed read.
+    pub const BrowserEntry = struct {
+        ref: i64,
+        name: []u8,
+        role: []u8,
+        protected: bool,
     };
 
     pub fn init(gpa: Allocator) ScreenMap {
@@ -33,6 +51,7 @@ pub const ScreenMap = struct {
     pub fn deinit(self: *ScreenMap) void {
         self.clear();
         self.entries.deinit(self.gpa);
+        self.browser_entries.deinit(self.gpa);
         self.* = undefined;
     }
 
@@ -40,19 +59,55 @@ pub const ScreenMap = struct {
         for (self.entries.items) |entry| {
             self.gpa.free(entry.title);
             self.gpa.free(entry.role);
+            if (entry.value.len > 0) self.gpa.free(entry.value);
         }
         self.entries.clearRetainingCapacity();
+        if (self.target_token) |token| self.gpa.free(token);
+        self.target_token = null;
+        self.clearBrowser();
+    }
+
+    pub fn clearBrowser(self: *ScreenMap) void {
+        for (self.browser_entries.items) |entry| {
+            self.gpa.free(entry.name);
+            self.gpa.free(entry.role);
+        }
+        self.browser_entries.clearRetainingCapacity();
     }
 
     pub fn clone(self: *const ScreenMap, gpa: Allocator) Allocator.Error!ScreenMap {
         var copy = ScreenMap.init(gpa);
         errdefer copy.deinit();
+        if (self.target_token) |token| copy.target_token = try gpa.dupe(u8, token);
         try copy.entries.ensureTotalCapacity(gpa, self.entries.items.len);
         for (self.entries.items) |entry| {
             const title = try gpa.dupe(u8, entry.title);
             errdefer gpa.free(title);
             const role = try gpa.dupe(u8, entry.role);
-            copy.entries.appendAssumeCapacity(.{ .id = entry.id, .title = title, .role = role });
+            errdefer gpa.free(role);
+            const value = try gpa.dupe(u8, entry.value);
+            copy.entries.appendAssumeCapacity(.{
+                .id = entry.id,
+                .title = title,
+                .role = role,
+                .value = value,
+                .x = entry.x,
+                .y = entry.y,
+                .w = entry.w,
+                .h = entry.h,
+            });
+        }
+        try copy.browser_entries.ensureTotalCapacity(gpa, self.browser_entries.items.len);
+        for (self.browser_entries.items) |entry| {
+            const name = try gpa.dupe(u8, entry.name);
+            errdefer gpa.free(name);
+            const role = try gpa.dupe(u8, entry.role);
+            copy.browser_entries.appendAssumeCapacity(.{
+                .ref = entry.ref,
+                .name = name,
+                .role = role,
+                .protected = entry.protected,
+            });
         }
         return copy;
     }
@@ -62,6 +117,74 @@ pub const ScreenMap = struct {
     /// reused. Returns false only when the JSON could not be parsed.
     pub fn updateFromOutput(self: *ScreenMap, output_json: []const u8) bool {
         self.clear();
+        const gpa = self.gpa;
+        const parsed = std.json.parseFromSlice(std.json.Value, gpa, output_json, .{}) catch return false;
+        defer parsed.deinit();
+        const obj = switch (parsed.value) {
+            .object => |o| o,
+            else => return false,
+        };
+        if (obj.get("target_token")) |token_value| {
+            if (jsonString(token_value)) |token| {
+                if (token.len > 0 and token.len <= 200) {
+                    self.target_token = gpa.dupe(u8, token) catch null;
+                }
+            }
+        }
+        const elements = obj.get("elements") orelse return true;
+        const array = switch (elements) {
+            .array => |a| a,
+            else => return true,
+        };
+        for (array.items) |item| {
+            const el = switch (item) {
+                .object => |o| o,
+                else => continue,
+            };
+            const id = jsonInt(el.get("id")) orelse continue;
+            const title_src = jsonString(el.get("title")) orelse "";
+            const role_src = jsonString(el.get("role")) orelse "";
+            const value_src = jsonString(el.get("value")) orelse "";
+            const title = gpa.dupe(u8, title_src) catch return false;
+            errdefer gpa.free(title);
+            const role = gpa.dupe(u8, role_src) catch return false;
+            errdefer gpa.free(role);
+            const value = gpa.dupe(u8, value_src) catch return false;
+            self.entries.append(gpa, .{
+                .id = id,
+                .title = title,
+                .role = role,
+                .value = value,
+                .x = jsonNumber(el.get("x")) orelse 0,
+                .y = jsonNumber(el.get("y")) orelse 0,
+                .w = jsonNumber(el.get("w")) orelse 0,
+                .h = jsonNumber(el.get("h")) orelse 0,
+            }) catch {
+                gpa.free(title);
+                gpa.free(role);
+                gpa.free(value);
+                return false;
+            };
+        }
+        return true;
+    }
+
+    pub fn titleForTarget(self: *const ScreenMap, target: []const u8) ?[]const u8 {
+        const id = parseTarget(target) orelse return null;
+        for (self.entries.items) |entry| {
+            if (entry.id == id) {
+                if (entry.title.len == 0) return null;
+                return entry.title;
+            }
+        }
+        return null;
+    }
+
+    /// Replaces browser element names from a successful `browser_snapshot`
+    /// result. On a malformed result the browser map is left empty so old refs
+    /// cannot be reused. Returns false only when the JSON could not be parsed.
+    pub fn updateFromBrowserOutput(self: *ScreenMap, output_json: []const u8) bool {
+        self.clearBrowser();
         const gpa = self.gpa;
         const parsed = std.json.parseFromSlice(std.json.Value, gpa, output_json, .{}) catch return false;
         defer parsed.deinit();
@@ -79,14 +202,24 @@ pub const ScreenMap = struct {
                 .object => |o| o,
                 else => continue,
             };
-            const id = jsonInt(el.get("id")) orelse continue;
-            const title_src = jsonString(el.get("title")) orelse "";
+            const ref = jsonInt(el.get("ref")) orelse continue;
+            if (ref < 1) continue;
+            const name_src = jsonString(el.get("name")) orelse "";
             const role_src = jsonString(el.get("role")) orelse "";
-            const title = gpa.dupe(u8, title_src) catch return false;
-            errdefer gpa.free(title);
-            const role = gpa.dupe(u8, role_src) catch return false;
-            self.entries.append(gpa, .{ .id = id, .title = title, .role = role }) catch {
-                gpa.free(title);
+            const secure = jsonBool(el.get("secure")) orelse false;
+            const protected_src = jsonBool(el.get("protected")) orelse false;
+            const name = gpa.dupe(u8, name_src) catch return false;
+            const role = gpa.dupe(u8, role_src) catch {
+                gpa.free(name);
+                return false;
+            };
+            self.browser_entries.append(gpa, .{
+                .ref = ref,
+                .name = name,
+                .role = role,
+                .protected = secure or protected_src,
+            }) catch {
+                gpa.free(name);
                 gpa.free(role);
                 return false;
             };
@@ -94,17 +227,21 @@ pub const ScreenMap = struct {
         return true;
     }
 
-    pub fn titleForTarget(self: *const ScreenMap, target: []const u8) ?[]const u8 {
-        const id = parseTarget(target) orelse return null;
-        for (self.entries.items) |entry| {
-            if (entry.id == id) {
-                if (entry.title.len == 0) return null;
-                return entry.title;
-            }
+    pub fn browserEntryForRef(self: *const ScreenMap, ref: i64) ?BrowserEntry {
+        for (self.browser_entries.items) |entry| {
+            if (entry.ref == ref) return entry;
         }
         return null;
     }
 };
+
+fn jsonBool(v: ?std.json.Value) ?bool {
+    const value = v orelse return null;
+    return switch (value) {
+        .bool => |b| b,
+        else => null,
+    };
+}
 
 fn jsonString(v: ?std.json.Value) ?[]const u8 {
     const value = v orelse return null;
@@ -120,6 +257,16 @@ fn jsonInt(v: ?std.json.Value) ?i64 {
         .integer => |i| i,
         .float => |f| if (f == @trunc(f) and f >= @as(f64, @floatFromInt(std.math.minInt(i64))) and f <= @as(f64, @floatFromInt(std.math.maxInt(i64)))) @intFromFloat(f) else null,
         .number_string => |s| std.fmt.parseInt(i64, s, 10) catch null,
+        else => null,
+    };
+}
+
+fn jsonNumber(v: ?std.json.Value) ?f64 {
+    const value = v orelse return null;
+    return switch (value) {
+        .integer => |i| @floatFromInt(i),
+        .float => |f| f,
+        .number_string => |s| std.fmt.parseFloat(f64, s) catch null,
         else => null,
     };
 }
@@ -162,6 +309,16 @@ pub fn titleHasKeyword(title: []const u8, keywords: []const []const u8) bool {
 
 fn isWordChar(c: u8) bool {
     return std.ascii.isAlphanumeric(c);
+}
+
+/// True when clicking a control with this title must ask first.
+pub fn clickNeedsConfirm(title: []const u8) bool {
+    return titleHasKeyword(title, &ask_click_keywords);
+}
+
+/// True when writing into a field with this title must ask first.
+pub fn fieldNeedsConfirm(title: []const u8) bool {
+    return titleHasKeyword(title, &ask_field_keywords);
 }
 
 const deny_reason = "This command could destroy files or the system.";
@@ -221,6 +378,31 @@ pub fn evaluate(name: []const u8, arguments_json: []const u8, screen: *const Scr
         else => null,
     } else null;
 
+    if (std.mem.eql(u8, name, "overlay_annotate")) {
+        const invalid: Decision = .{ .action = .deny, .reason = "Check the annotation and target before editing." };
+        const args = obj orelse return invalid;
+        const op = jsonString(args.get("action")) orelse return invalid;
+        var known_action = false;
+        for ([_][]const u8{
+            "add_text", "add_ink", "update", "remove", "select",
+            "copy",     "cut",     "move",   "list",
+        }) |allowed| {
+            if (std.mem.eql(u8, op, allowed)) {
+                known_action = true;
+                break;
+            }
+        }
+        if (!known_action) return invalid;
+        if (jsonString(args.get("target"))) |ref| {
+            const title = screen.titleForTarget(ref) orelse return invalid;
+            if (std.mem.trim(u8, title, &std.ascii.whitespace).len == 0) return invalid;
+        }
+        if (std.mem.eql(u8, op, "cut") or std.mem.eql(u8, op, "remove") or std.mem.eql(u8, op, "copy")) {
+            return .{ .action = .ask, .reason = "Remove annotations or replace the clipboard?" };
+        }
+        return allow_decision;
+    }
+
     if (std.mem.eql(u8, name, "shell_run")) {
         if (obj) |o| {
             if (jsonString(o.get("command"))) |command| {
@@ -232,7 +414,11 @@ pub fn evaluate(name: []const u8, arguments_json: []const u8, screen: *const Scr
         return .{ .action = .ask, .reason = "Run a shell command" };
     }
 
-    const is_click = std.mem.eql(u8, name, "ui_click") or std.mem.eql(u8, name, "ui_press");
+    // State-aware controls press the same kind of labeled elements as
+    // ui_click/ui_press and carry the same asking-first rules.
+    const is_click = std.mem.eql(u8, name, "ui_click") or std.mem.eql(u8, name, "ui_press") or
+        std.mem.eql(u8, name, "ui_toggle") or std.mem.eql(u8, name, "ui_select") or
+        std.mem.eql(u8, name, "ui_expand") or std.mem.eql(u8, name, "ui_collapse");
     if (is_click) {
         // A coordinate or unclassified target could activate a control that
         // requires confirmation or belongs to protected system UI.
@@ -244,6 +430,15 @@ pub fn evaluate(name: []const u8, arguments_json: []const u8, screen: *const Scr
         if (titleHasKeyword(title, &ask_click_keywords)) {
             return .{ .action = .ask, .reason = "Press a button that may send, delete or pay" };
         }
+        // Choosing a menu/popup option can be consequential even when the
+        // control's own label is ordinary, so inspect the option text too.
+        if (std.mem.eql(u8, name, "ui_select")) {
+            if (jsonString(click_args.get("option"))) |option| {
+                if (titleHasKeyword(option, &ask_click_keywords)) {
+                    return .{ .action = .ask, .reason = "Select an option that may send, delete or pay" };
+                }
+            }
+        }
         return allow_decision;
     }
 
@@ -253,6 +448,64 @@ pub fn evaluate(name: []const u8, arguments_json: []const u8, screen: *const Scr
         if (jsonString(obj.?.get("target"))) |target| {
             if (screen.titleForTarget(target)) |title| {
                 if (titleHasKeyword(title, &ask_field_keywords)) {
+                    return .{ .action = .ask, .reason = "Type into a password or secret field" };
+                }
+            }
+        }
+        // Sending via Return is consequential: typing and submitting need an
+        // independent decision even without a labeled send button.
+        if (std.mem.eql(u8, name, "ui_type") and (jsonBool(obj.?.get("enter")) orelse false)) {
+            return .{ .action = .ask, .reason = "Press Return after typing, which may send or submit" };
+        }
+        return allow_decision;
+    }
+
+    if (std.mem.eql(u8, name, "file_copy")) {
+        const reason = if (obj) |o| blk: {
+            if (jsonString(o.get("mode"))) |mode| {
+                if (std.ascii.eqlIgnoreCase(mode, "move")) break :blk "Move files";
+            }
+            break :blk "Copy files";
+        } else "Copy or move files";
+        return .{ .action = .ask, .reason = reason };
+    }
+
+    const is_browser_target = std.mem.eql(u8, name, "browser_click") or
+        std.mem.eql(u8, name, "browser_select") or
+        std.mem.eql(u8, name, "browser_focus");
+    if (is_browser_target) {
+        const fresh: Decision = .{
+            .action = .deny,
+            .reason = "Read the browser page and choose a labeled control by ref.",
+        };
+        const browser_args = obj orelse return fresh;
+        const ref = jsonInt(browser_args.get("ref")) orelse return fresh;
+        if (ref < 1) return fresh;
+        const entry = screen.browserEntryForRef(ref) orelse return fresh;
+        if (entry.protected) {
+            return .{ .action = .ask, .reason = "Interact with a protected browser field" };
+        }
+        if (!std.mem.eql(u8, name, "browser_focus") and titleHasKeyword(entry.name, &ask_click_keywords)) {
+            return .{ .action = .ask, .reason = "Press a browser control that may send, delete or pay" };
+        }
+        return allow_decision;
+    }
+
+    if (std.mem.eql(u8, name, "browser_type")) {
+        const browser_args = obj orelse return .{
+            .action = .deny,
+            .reason = "Read the browser page before typing.",
+        };
+        if (browser_args.get("ref")) |raw_ref| {
+            if (raw_ref != .null) {
+                const fresh: Decision = .{
+                    .action = .deny,
+                    .reason = "Read the browser page and choose a labeled field by ref.",
+                };
+                const ref = jsonInt(raw_ref) orelse return fresh;
+                if (ref < 1) return fresh;
+                const entry = screen.browserEntryForRef(ref) orelse return fresh;
+                if (entry.protected or titleHasKeyword(entry.name, &ask_field_keywords)) {
                     return .{ .action = .ask, .reason = "Type into a password or secret field" };
                 }
             }
@@ -268,6 +521,20 @@ pub fn evaluate(name: []const u8, arguments_json: []const u8, screen: *const Scr
             tool = jsonString(o.get("tool")) orelse "";
         }
         return .{ .action = .ask, .reason = mcpAskReason(server, tool) };
+    }
+
+    // Deterministic local tools and saved notes are read/run through the
+    // normal gate; each step of skills_run is evaluated again when it runs.
+    if (std.mem.eql(u8, name, "skills_get") or
+        std.mem.eql(u8, name, "notes_get") or
+        std.mem.eql(u8, name, "skills_run"))
+    {
+        return allow_decision;
+    }
+
+    // An action the gate does not know can never be treated as safe.
+    if (catalog.find(name) == null) {
+        return .{ .action = .deny, .reason = "Unknown actions are not allowed." };
     }
 
     return allow_decision;
@@ -458,6 +725,20 @@ fn testMap() !ScreenMap {
     return map;
 }
 
+fn browserElements() []const u8 {
+    return
+    \\{"url":"https://example.com","title":"Example","tabId":7,"documentId":"doc-1","snapshotId":2,"elements":[
+    \\ {"ref":1,"role":"button","name":"Send"},
+    \\ {"ref":2,"role":"button","name":"Cancel"},
+    \\ {"ref":3,"role":"select","name":"Categories"},
+    \\ {"ref":4,"role":"password field","name":"Password","secure":true,"protected":true},
+    \\ {"ref":5,"role":"text field","name":"API Key"},
+    \\ {"ref":6,"role":"text field","name":"One-time code","protected":true},
+    \\ {"ref":7,"role":"button","name":"Sender"}
+    \\]}
+    ;
+}
+
 test "gate allows ordinary actions" {
     var map = try testMap();
     defer map.deinit();
@@ -475,10 +756,14 @@ test "gate allows ordinary actions" {
     try std.testing.expectEqual(Action.allow, evaluate("screen_zoom", "{\"x\":0,\"y\":0,\"w\":10,\"h\":10}", &map).action);
     try std.testing.expectEqual(Action.allow, evaluate("context_digest", "{}", &map).action);
     try std.testing.expectEqual(Action.allow, evaluate("browser_snapshot", "{}", &map).action);
-    try std.testing.expectEqual(Action.allow, evaluate("browser_click", "{\"ref\":1}", &map).action);
-    try std.testing.expectEqual(Action.allow, evaluate("browser_focus", "{\"ref\":1}", &map).action);
-    try std.testing.expectEqual(Action.allow, evaluate("browser_type", "{\"ref\":1,\"text\":\"hi\"}", &map).action);
-    try std.testing.expectEqual(Action.allow, evaluate("browser_select", "{\"ref\":1,\"option\":\"x\"}", &map).action);
+    try std.testing.expectEqual(Action.allow, evaluate("browser_wait", "{\"expect_text\":\"Done\"}", &map).action);
+    try std.testing.expectEqual(Action.allow, evaluate("browser_status", "{}", &map).action);
+    try std.testing.expect(map.updateFromBrowserOutput(browserElements()));
+    try std.testing.expectEqual(Action.allow, evaluate("browser_click", "{\"ref\":2}", &map).action);
+    try std.testing.expectEqual(Action.allow, evaluate("browser_focus", "{\"ref\":2}", &map).action);
+    try std.testing.expectEqual(Action.allow, evaluate("browser_type", "{\"ref\":2,\"text\":\"hi\"}", &map).action);
+    try std.testing.expectEqual(Action.allow, evaluate("browser_type", "{\"text\":\"hi\"}", &map).action);
+    try std.testing.expectEqual(Action.allow, evaluate("browser_select", "{\"ref\":3,\"option\":\"x\"}", &map).action);
     try std.testing.expectEqual(Action.allow, evaluate("browser_scroll", "{}", &map).action);
     try std.testing.expectEqual(Action.allow, evaluate("browser_tabs", "{}", &map).action);
     try std.testing.expectEqual(Action.allow, evaluate("browser_tab_select", "{\"title\":\"x\"}", &map).action);
@@ -487,6 +772,138 @@ test "gate allows ordinary actions" {
     try std.testing.expectEqual(Action.allow, evaluate("mcp_list_tools", "{\"server\":\"calendar\"}", &map).action);
     try std.testing.expectEqual(Action.allow, evaluate("checkpoints_list", "{}", &map).action);
     try std.testing.expectEqual(Action.allow, evaluate("checkpoints_get", "{\"id\":\"x\"}", &map).action);
+    try std.testing.expectEqual(Action.allow, evaluate("skills_get", "{\"name\":\"x\"}", &map).action);
+    try std.testing.expectEqual(Action.allow, evaluate("notes_get", "{}", &map).action);
+    try std.testing.expectEqual(Action.allow, evaluate("skills_run", "{\"name\":\"x\"}", &map).action);
+}
+
+test "gate denies actions it does not know" {
+    var map = try testMap();
+    defer map.deinit();
+    const decision = evaluate("not_a_tool", "{}", &map);
+    try std.testing.expectEqual(Action.deny, decision.action);
+    try std.testing.expect(decision.reason.len > 0);
+    try std.testing.expectEqual(Action.deny, evaluate("", "{}", &map).action);
+}
+
+test "gate covers native controls, files and gestures" {
+    var map = try testMap();
+    defer map.deinit();
+
+    // New control tools follow the labeled-target rules of ui_click/ui_press.
+    try std.testing.expectEqual(Action.allow, evaluate("ui_toggle", "{\"target\":\"#2\",\"on\":true}", &map).action);
+    try std.testing.expectEqual(Action.ask, evaluate("ui_toggle", "{\"target\":\"#1\"}", &map).action);
+    try std.testing.expectEqual(Action.deny, evaluate("ui_toggle", "{}", &map).action);
+    try std.testing.expectEqual(Action.ask, evaluate("ui_toggle", "{\"target\":\"#3\"}", &map).action);
+    try std.testing.expectEqual(Action.allow, evaluate("ui_select", "{\"target\":\"#2\",\"option\":\"Blue\"}", &map).action);
+    try std.testing.expectEqual(Action.allow, evaluate("ui_select", "{\"target\":\"#2\",\"option\":\"Payment history\"}", &map).action);
+    try std.testing.expectEqual(Action.deny, evaluate("ui_select", "{\"option\":\"Blue\"}", &map).action);
+    try std.testing.expectEqual(Action.ask, evaluate("ui_select", "{\"target\":\"#1\",\"option\":\"Blue\"}", &map).action);
+    const delete_option = evaluate("ui_select", "{\"target\":\"#2\",\"option\":\"Delete all\"}", &map);
+    try std.testing.expectEqual(Action.ask, delete_option.action);
+    try std.testing.expectEqualStrings("Select an option that may send, delete or pay", delete_option.reason);
+    try std.testing.expectEqual(Action.ask, evaluate("ui_select", "{\"target\":\"#2\",\"option\":\"Confirm and pay\"}", &map).action);
+    try std.testing.expectEqual(Action.ask, evaluate("ui_select", "{\"target\":\"#2\",\"option\":\"SEND\"}", &map).action);
+    try std.testing.expectEqual(Action.allow, evaluate("ui_expand", "{\"target\":\"#2\"}", &map).action);
+    try std.testing.expectEqual(Action.allow, evaluate("ui_collapse", "{\"target\":\"#2\"}", &map).action);
+    try std.testing.expectEqual(Action.deny, evaluate("ui_expand", "{\"target\":\"#99\"}", &map).action);
+
+    // Every state-aware control needs the same grounded, labeled target as
+    // ui_click/ui_press: coordinates, stale refs and blank labels are denied.
+    for ([_][]const u8{ "ui_toggle", "ui_select", "ui_expand", "ui_collapse" }) |name| {
+        try std.testing.expectEqual(Action.allow, evaluate(name, "{\"target\":\"#2\"}", &map).action);
+        try std.testing.expectEqual(Action.ask, evaluate(name, "{\"target\":\"#1\"}", &map).action);
+        try std.testing.expectEqual(Action.ask, evaluate(name, "{\"target\":\"#3\"}", &map).action);
+        for ([_][]const u8{
+            "{}",
+            "[]",
+            "{\"x\":100,\"y\":200}",
+            "{\"target\":\"#8\"}",
+            "{\"target\":\"#9\"}",
+            "{\"target\":\"#99\"}",
+            "{\"target\":\"2\"}",
+            "{\"target\":2}",
+        }) |args| {
+            try std.testing.expectEqual(Action.deny, evaluate(name, args, &map).action);
+        }
+    }
+    var stale = try testMap();
+    defer stale.deinit();
+    stale.clear();
+    for ([_][]const u8{ "ui_toggle", "ui_select", "ui_expand", "ui_collapse" }) |name| {
+        try std.testing.expectEqual(Action.deny, evaluate(name, "{\"target\":\"#2\"}", &stale).action);
+    }
+
+    // ui_type with enter=true needs an independent decision; draft-only does not.
+    try std.testing.expectEqual(Action.allow, evaluate("ui_type", "{\"text\":\"hi\",\"target\":\"#4\"}", &map).action);
+    try std.testing.expectEqual(Action.allow, evaluate("ui_type", "{\"text\":\"hi\",\"target\":\"#4\",\"enter\":false}", &map).action);
+    try std.testing.expectEqual(Action.ask, evaluate("ui_type", "{\"text\":\"hi\",\"target\":\"#4\",\"enter\":true}", &map).action);
+    try std.testing.expectEqual(Action.ask, evaluate("ui_type", "{\"text\":\"hi\",\"enter\":true}", &map).action);
+    try std.testing.expectEqual(Action.allow, evaluate("ui_set_value", "{\"target\":\"#4\",\"value\":\"x\"}", &map).action);
+
+    // File copy/move always asks; read-only and scope tools are allowed.
+    const copy = evaluate("file_copy", "{\"sources\":[\"/tmp/a\"],\"destination\":\"/tmp/b\",\"mode\":\"copy\"}", &map);
+    try std.testing.expectEqual(Action.ask, copy.action);
+    try std.testing.expectEqualStrings("Copy files", copy.reason);
+    const move = evaluate("file_copy", "{\"sources\":[\"/tmp/a\"],\"destination\":\"/tmp/b\",\"mode\":\"move\"}", &map);
+    try std.testing.expectEqual(Action.ask, move.action);
+    try std.testing.expectEqualStrings("Move files", move.reason);
+    try std.testing.expectEqual(Action.ask, evaluate("file_copy", "{}", &map).action);
+    try std.testing.expectEqual(Action.allow, evaluate("file_scope_set", "{}", &map).action);
+    try std.testing.expectEqual(Action.allow, evaluate("file_list", "{\"path\":\"/tmp\"}", &map).action);
+    try std.testing.expectEqual(Action.allow, evaluate("file_read", "{\"path\":\"/tmp/a\"}", &map).action);
+    try std.testing.expectEqual(Action.allow, evaluate("file_open", "{\"path\":\"/tmp/a\"}", &map).action);
+    try std.testing.expectEqual(Action.allow, evaluate("file_clipboard_set", "{\"paths\":[\"/tmp/a\"]}", &map).action);
+
+    // Apps, windows, gestures and overlay tools are allowed by default.
+    for ([_][]const u8{
+        "app_list",         "app_close",       "window_close",     "window_restore",
+        "ui_drag",          "ui_hold",         "ui_move_relative", "draw_stroke",
+        "ui_select_region", "overlay_numbers", "clear_marks",
+    }) |name| {
+        try std.testing.expectEqual(Action.allow, evaluate(name, "{}", &map).action);
+    }
+    try std.testing.expectEqual(Action.allow, evaluate("app_close", "{\"name\":\"Notes\"}", &map).action);
+    try std.testing.expectEqual(Action.allow, evaluate("window_close", "{\"title\":\"Main\"}", &map).action);
+}
+
+test "gate grounds overlay annotations and asks before removing or copying" {
+    var map = try testMap();
+    defer map.deinit();
+
+    for ([_][]const u8{
+        "{}",
+        "[]",
+        "not json",
+        "{\"action\":5}",
+        "{\"action\":\"\"}",
+        "{\"action\":\"erase\"}",
+        "{\"action\":\"add_text\",\"target\":\"#99\",\"text\":\"hi\"}",
+        "{\"action\":\"add_text\",\"target\":\"#8\",\"text\":\"hi\"}",
+        "{\"action\":\"add_text\",\"target\":\"#9\",\"text\":\"hi\"}",
+        "{\"action\":\"list\",\"target\":\"#99\"}",
+    }) |args| {
+        const denied = evaluate("overlay_annotate", args, &map);
+        try std.testing.expectEqual(Action.deny, denied.action);
+        try std.testing.expect(denied.reason.len > 0);
+    }
+
+    try std.testing.expectEqual(Action.allow, evaluate("overlay_annotate", "{\"action\":\"add_text\",\"target\":\"#2\",\"text\":\"hi\"}", &map).action);
+    try std.testing.expectEqual(Action.allow, evaluate("overlay_annotate", "{\"action\":\"update\",\"id\":\"x\",\"text\":\"hi\"}", &map).action);
+    try std.testing.expectEqual(Action.allow, evaluate("overlay_annotate", "{\"action\":\"select\",\"target\":\"#1\"}", &map).action);
+    try std.testing.expectEqual(Action.allow, evaluate("overlay_annotate", "{\"action\":\"move\",\"ids\":[\"x\"],\"dx\":4,\"dy\":2}", &map).action);
+    try std.testing.expectEqual(Action.allow, evaluate("overlay_annotate", "{\"action\":\"list\"}", &map).action);
+
+    for ([_][]const u8{ "remove", "cut", "copy" }) |op| {
+        const args = try std.fmt.allocPrint(std.testing.allocator, "{{\"action\":\"{s}\",\"target\":\"#1\"}}", .{op});
+        defer std.testing.allocator.free(args);
+        const asked = evaluate("overlay_annotate", args, &map);
+        try std.testing.expectEqual(Action.ask, asked.action);
+        try std.testing.expectEqualStrings("Remove annotations or replace the clipboard?", asked.reason);
+    }
+
+    map.clear();
+    try std.testing.expectEqual(Action.deny, evaluate("overlay_annotate", "{\"action\":\"add_text\",\"target\":\"#2\",\"text\":\"hi\"}", &map).action);
 }
 
 test "gate asks for every mcp_call with a bounded reason" {
@@ -536,6 +953,89 @@ test "gate asks for dangerous buttons and protected fields" {
     try std.testing.expect(!titleHasKeyword("Senders", &ask_click_keywords));
     try std.testing.expect(titleHasKeyword("Passcode", &ask_field_keywords));
     try std.testing.expect(titleHasKeyword("Secret token", &ask_field_keywords));
+}
+
+test "gate asks for dangerous browser controls and protected fields" {
+    var map = try testMap();
+    defer map.deinit();
+    try std.testing.expect(map.updateFromBrowserOutput(browserElements()));
+
+    try std.testing.expectEqual(Action.ask, evaluate("browser_click", "{\"ref\":1}", &map).action); // Send
+    try std.testing.expectEqual(Action.ask, evaluate("browser_select", "{\"ref\":1,\"option\":\"x\"}", &map).action);
+    try std.testing.expectEqual(Action.allow, evaluate("browser_click", "{\"ref\":7}", &map).action); // Sender
+    try std.testing.expectEqual(Action.allow, evaluate("browser_focus", "{\"ref\":1}", &map).action); // focus is not activation
+    try std.testing.expectEqual(Action.ask, evaluate("browser_focus", "{\"ref\":4}", &map).action); // protected field
+    try std.testing.expectEqual(Action.ask, evaluate("browser_click", "{\"ref\":4}", &map).action);
+    try std.testing.expectEqual(Action.ask, evaluate("browser_type", "{\"ref\":4,\"text\":\"x\"}", &map).action);
+    try std.testing.expectEqual(Action.ask, evaluate("browser_type", "{\"ref\":5,\"text\":\"x\"}", &map).action); // API Key by name
+    try std.testing.expectEqual(Action.ask, evaluate("browser_type", "{\"ref\":6,\"text\":\"x\"}", &map).action); // protected flag
+    try std.testing.expectEqual(Action.allow, evaluate("browser_type", "{\"ref\":2,\"text\":\"x\"}", &map).action);
+    try std.testing.expectEqualStrings(
+        "Press a browser control that may send, delete or pay",
+        evaluate("browser_click", "{\"ref\":1}", &map).reason,
+    );
+    try std.testing.expectEqualStrings(
+        "Type into a password or secret field",
+        evaluate("browser_type", "{\"ref\":6,\"text\":\"x\"}", &map).reason,
+    );
+}
+
+test "gate denies browser target actions without a fresh snapshot" {
+    var map = try testMap();
+    defer map.deinit();
+    const denied_arguments = [_][]const u8{
+        "{}",
+        "[]",
+        "{\"ref\":0}",
+        "{\"ref\":\"2\"}",
+        "{\"ref\":2}",
+    };
+    for ([_][]const u8{ "browser_click", "browser_focus", "browser_select" }) |name| {
+        for (denied_arguments) |args| {
+            const decision = evaluate(name, args, &map);
+            try std.testing.expectEqual(Action.deny, decision.action);
+            try std.testing.expect(decision.reason.len > 0);
+        }
+    }
+    for ([_][]const u8{
+        "browser_type", "browser_scroll", "browser_wait", "browser_status",
+    }) |name| {
+        try std.testing.expectEqual(Action.allow, evaluate(name, "{\"text\":\"hi\"}", &map).action);
+    }
+
+    try std.testing.expect(map.updateFromBrowserOutput(browserElements()));
+    try std.testing.expectEqual(Action.allow, evaluate("browser_click", "{\"ref\":2}", &map).action);
+    // Any successful browser action invalidates old refs until the next snapshot.
+    map.clearBrowser();
+    try std.testing.expectEqual(Action.deny, evaluate("browser_click", "{\"ref\":2}", &map).action);
+    try std.testing.expectEqual(Action.deny, evaluate("browser_type", "{\"ref\":2,\"text\":\"x\"}", &map).action);
+    try std.testing.expectEqual(Action.allow, evaluate("browser_type", "{\"text\":\"x\"}", &map).action);
+}
+
+test "browser map updates, clones and clears with screen map" {
+    const gpa = std.testing.allocator;
+    var map = try testMap();
+    defer map.deinit();
+    try std.testing.expect(map.updateFromBrowserOutput(browserElements()));
+    try std.testing.expectEqualStrings("Send", map.browserEntryForRef(1).?.name);
+    try std.testing.expect(map.browserEntryForRef(4).?.protected);
+    try std.testing.expect(map.browserEntryForRef(99) == null);
+
+    var copy = try map.clone(gpa);
+    defer copy.deinit();
+    try std.testing.expectEqualStrings("API Key", copy.browserEntryForRef(5).?.name);
+    try std.testing.expectEqualStrings("Send", copy.titleForTarget("#1").?);
+
+    try std.testing.expect(!map.updateFromBrowserOutput("not json"));
+    try std.testing.expect(map.browserEntryForRef(1) == null);
+    try std.testing.expectEqual(@as(usize, 0), map.browser_entries.items.len);
+    // A malformed browser read must not erase native screen refs.
+    try std.testing.expectEqualStrings("Send", map.titleForTarget("#1").?);
+
+    try std.testing.expect(map.updateFromBrowserOutput(browserElements()));
+    map.clear();
+    try std.testing.expect(map.browserEntryForRef(1) == null);
+    try std.testing.expect(map.titleForTarget("#1") == null);
 }
 
 test "gate denies clicks and presses without a labeled numbered target" {

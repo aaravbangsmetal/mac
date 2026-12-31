@@ -29,6 +29,14 @@ pub const FailureKind = enum {
     network,
     cancelled,
     malformed,
+    /// Local configuration is invalid (bad URL, bad arguments, malformed body).
+    invalid_config,
+    /// The service rejected the credential or the account is not signed in.
+    auth_required,
+    /// The route or endpoint does not offer the requested feature.
+    unsupported,
+    /// The service is reachable but temporarily unavailable (5xx / overloaded).
+    unavailable,
 };
 
 pub const Action = union(enum) {
@@ -48,6 +56,9 @@ pub const RetryPolicy = struct {
     /// Delay before retry 0 and retry 1. Later retries (when `max_retries`
     /// is raised above 2) reuse the last entry.
     backoff_ms: [2]u32 = .{ 200, 400 },
+    /// Upper bound applied to a server-supplied Retry-After delay so a
+    /// hostile or mistaken header cannot stall a turn indefinitely.
+    max_retry_after_ms: u32 = 30_000,
 };
 
 /// Token budget for a single turn before escalating to the smarter model.
@@ -64,11 +75,48 @@ pub fn failureCode(kind: FailureKind) []const u8 {
     return switch (kind) {
         .rate_limited, .server_error, .malformed => "provider_error",
         .timeout => "timeout",
-        .bad_key => "missing_key",
+        .bad_key, .auth_required => "missing_key",
         .context_overflow => "context_overflow",
         .network => "unreachable",
         .cancelled => "cancelled",
+        .invalid_config => "bad_config",
+        .unsupported, .unavailable => "provider_error",
     };
+}
+
+/// Parses a Retry-After header value expressed in whole seconds (`120`).
+/// HTTP-date values and junk return null; the caller keeps its own backoff.
+/// The result is in milliseconds and is clamped to 24 hours so it fits u32.
+pub fn parseRetryAfter(value: []const u8) ?u32 {
+    const trimmed = std.mem.trim(u8, value, " \t\r\n");
+    if (trimmed.len == 0 or trimmed.len > 9) return null;
+    var seconds: u64 = 0;
+    for (trimmed) |c| {
+        if (c < '0' or c > '9') return null;
+        seconds = seconds * 10 + (c - '0');
+    }
+    const ms = std.math.mul(u64, seconds, 1000) catch return 24 * 60 * 60 * 1000;
+    return @intCast(@min(ms, 24 * 60 * 60 * 1000));
+}
+
+/// Decides what to do after a failed attempt, honoring a server supplied
+/// Retry-After delay when the action is a retry. The delay is clamped to
+/// `policy.max_retry_after_ms`.
+pub fn onFailureWithDelay(
+    kind: FailureKind,
+    attempt: u8,
+    emitted_any: bool,
+    fallback_available: bool,
+    policy: RetryPolicy,
+    retry_after_ms: ?u32,
+) Action {
+    const action = onFailure(kind, attempt, emitted_any, fallback_available, policy);
+    if (action == .retry_after_ms) {
+        if (retry_after_ms) |server_ms| {
+            return .{ .retry_after_ms = @min(server_ms, policy.max_retry_after_ms) };
+        }
+    }
+    return action;
 }
 
 fn backoffFor(attempt: u8, policy: RetryPolicy) u32 {
@@ -106,7 +154,7 @@ pub fn onFailure(
     if (emitted_any) return .{ .fail = failureCode(kind) };
 
     return switch (kind) {
-        .rate_limited, .server_error => blk: {
+        .rate_limited, .server_error, .unavailable => blk: {
             if (attempt < policy.max_retries) {
                 break :blk .{ .retry_after_ms = backoffFor(attempt, policy) };
             }
@@ -119,6 +167,9 @@ pub fn onFailure(
             break :blk afterRetries(fallback_available, failureCode(kind));
         },
         .bad_key => .{ .fail = "missing_key" },
+        .auth_required => .{ .fail = "missing_key" },
+        .invalid_config => .{ .fail = "bad_config" },
+        .unsupported => .{ .fail = "provider_error" },
         .context_overflow => if (fallback_available)
             .switch_fallback
         else
@@ -279,4 +330,59 @@ test "effort hint follows request kind" {
     try std.testing.expectEqual(Effort.low, effortFor(.quick_action));
     try std.testing.expectEqual(Effort.medium, effortFor(.standard));
     try std.testing.expectEqual(Effort.high, effortFor(.complex_plan));
+}
+
+test "invalid config, auth, unsupported and unavailable classify distinctly" {
+    const policy: RetryPolicy = .{};
+    try std.testing.expectEqualStrings("bad_config", failureCode(.invalid_config));
+    try std.testing.expectEqualStrings("missing_key", failureCode(.auth_required));
+    try std.testing.expectEqualStrings("provider_error", failureCode(.unsupported));
+    try std.testing.expectEqualStrings("provider_error", failureCode(.unavailable));
+
+    try std.testing.expectEqual(Action{ .fail = "bad_config" }, onFailure(.invalid_config, 0, false, true, policy));
+    try std.testing.expectEqual(Action{ .fail = "missing_key" }, onFailure(.auth_required, 0, false, true, policy));
+    try std.testing.expectEqual(Action{ .fail = "provider_error" }, onFailure(.unsupported, 0, false, true, policy));
+    // Unavailable is retryable like a server error, and honors the budget.
+    try std.testing.expectEqual(Action{ .retry_after_ms = 200 }, onFailure(.unavailable, 0, false, true, policy));
+    try std.testing.expectEqual(Action{ .retry_after_ms = 400 }, onFailure(.unavailable, 1, false, true, policy));
+    try std.testing.expectEqual(Action.switch_fallback, onFailure(.unavailable, 2, false, true, policy));
+    try std.testing.expectEqual(Action{ .fail = "provider_error" }, onFailure(.unavailable, 2, false, false, policy));
+    // Once output was emitted nothing retries or switches.
+    try std.testing.expectEqual(Action{ .fail = "provider_error" }, onFailure(.unavailable, 0, true, true, policy));
+    try std.testing.expectEqual(Action{ .fail = "bad_config" }, onFailure(.invalid_config, 0, true, true, policy));
+}
+
+test "retry-after header parsing and delay clamping" {
+    try std.testing.expectEqual(@as(?u32, 1000), parseRetryAfter("1"));
+    try std.testing.expectEqual(@as(?u32, 0), parseRetryAfter(" 0 "));
+    try std.testing.expectEqual(@as(?u32, 120_000), parseRetryAfter("120"));
+    try std.testing.expect(parseRetryAfter("Wed, 21 Oct 2015 07:28:00 GMT") == null);
+    try std.testing.expect(parseRetryAfter("-1") == null);
+    try std.testing.expect(parseRetryAfter("") == null);
+    try std.testing.expect(parseRetryAfter("1.5") == null);
+
+    const policy: RetryPolicy = .{};
+    try std.testing.expectEqual(
+        Action{ .retry_after_ms = 3000 },
+        onFailureWithDelay(.rate_limited, 0, false, false, policy, 3000),
+    );
+    // A hostile Retry-After is clamped to the policy ceiling.
+    try std.testing.expectEqual(
+        Action{ .retry_after_ms = policy.max_retry_after_ms },
+        onFailureWithDelay(.rate_limited, 0, false, false, policy, 600_000),
+    );
+    // With no header the normal backoff applies.
+    try std.testing.expectEqual(
+        Action{ .retry_after_ms = 200 },
+        onFailureWithDelay(.rate_limited, 0, false, false, policy, null),
+    );
+    // Non-retry actions ignore Retry-After.
+    try std.testing.expectEqual(
+        Action{ .fail = "missing_key" },
+        onFailureWithDelay(.auth_required, 0, false, true, policy, 5000),
+    );
+    try std.testing.expectEqual(
+        Action.switch_fallback,
+        onFailureWithDelay(.rate_limited, 2, false, true, policy, 5000),
+    );
 }

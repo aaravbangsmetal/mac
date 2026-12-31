@@ -23,6 +23,16 @@ struct VoiceSettingsPane: View {
     @State private var speechNoticeKey: L10nKey?
     @State private var speechNoticeIsError = false
 
+    @AppStorage(VoicePreferenceKey.requireWakePhrase) private var requireWakePhrase = false
+    @AppStorage(VoicePreferenceKey.ignoreSideConversation) private var ignoreSideConversation = false
+    @AppStorage(VoicePreferenceKey.inputDeviceUID) private var inputDeviceUID = ""
+    @AppStorage(VoicePreferenceKey.actionFeedback) private var actionFeedback = false
+    @AppStorage(VoicePreferenceKey.speechEngine) private var speechEnginePreference = SpeechBackendPreference.automatic.rawValue
+    @AppStorage(VoicePreferenceKey.speakerFilter) private var speakerFilterEnabled = false
+    @State private var inputDevices: [AudioInputDevices.Device] = []
+    @State private var backendStatus = SpeechBackendStatus()
+    @State private var enroller = VoiceProfileEnroller()
+
     init(store: SettingsStore = .shared) {
         self.store = store
         self.speechInstaller = SpeechModelInstaller()
@@ -39,6 +49,12 @@ struct VoiceSettingsPane: View {
                         store.save()
                     }
                 Text(l10n.t(.settingsSpeakAnswersDescription))
+                    .font(.caption)
+                    .foregroundStyle(DesignTokens.Palette.secondaryLabel)
+                    .fixedSize(horizontal: false, vertical: true)
+                Toggle(l10n.t(.voiceActionFeedback), isOn: $actionFeedback)
+                    .toggleStyle(.switch)
+                Text(l10n.t(.voiceActionFeedbackNote))
                     .font(.caption)
                     .foregroundStyle(DesignTokens.Palette.secondaryLabel)
                     .fixedSize(horizontal: false, vertical: true)
@@ -101,9 +117,11 @@ struct VoiceSettingsPane: View {
                 Text(l10n.t(.voiceSectionStatus))
             }
 
-            speechEngineSection
+            listeningSection(l10n)
+            speechEngineSection(l10n)
             speechPacksSection(l10n)
             speechInstallSection(l10n)
+            speakerFilterSection(l10n)
         }
         .formStyle(.grouped)
         .scrollContentBackground(.hidden)
@@ -116,23 +134,170 @@ struct VoiceSettingsPane: View {
                 await refresh()
             }
         }
+        .onChange(of: requireWakePhrase) { _, _ in
+            VoiceController.shared.preferencesDidChange()
+        }
+        .onChange(of: ignoreSideConversation) { _, _ in
+            VoiceController.shared.preferencesDidChange()
+        }
+        .onChange(of: inputDeviceUID) { _, _ in
+            VoiceController.shared.preferencesDidChange()
+        }
+        .onChange(of: speechEnginePreference) { _, _ in
+            refreshBackendStatus()
+        }
     }
 
-    // MARK: Speech engine and packs
+    // MARK: Listening, speech engine, packs and speaker filter
 
-    private var speechEngineSection: some View {
-        let l10n = L10n.shared
+    private func listeningSection(_ l10n: L10n) -> some View {
+        let voice = VoiceController.shared
+        let knownUIDs = Set(inputDevices.map(\.uid))
+        let extraDevice = !inputDeviceUID.isEmpty && !knownUIDs.contains(inputDeviceUID)
+            ? AudioInputDevices.Device(uid: inputDeviceUID, name: inputDeviceUID, isDefault: false)
+            : nil
         return Section {
-            LabeledContent(l10n.t(.voiceEngineLabel)) {
-                Text(l10n.t(.voiceEngineAppleOnDevice))
+            Toggle(l10n.t(.voiceRequireWakePhrase), isOn: $requireWakePhrase)
+                .toggleStyle(.switch)
+            Text(l10n.t(.voiceRequireWakePhraseNote))
+                .font(.caption)
+                .foregroundStyle(DesignTokens.Palette.secondaryLabel)
+                .fixedSize(horizontal: false, vertical: true)
+            Toggle(l10n.t(.voiceIgnoreSideConversation), isOn: $ignoreSideConversation)
+                .toggleStyle(.switch)
+            Text(l10n.t(.voiceIgnoreSideConversationNote))
+                .font(.caption)
+                .foregroundStyle(DesignTokens.Palette.secondaryLabel)
+                .fixedSize(horizontal: false, vertical: true)
+            Picker(l10n.t(.voiceMicrophone), selection: $inputDeviceUID) {
+                Text(l10n.t(.voiceMicrophoneSystemDefault)).tag("")
+                if let extraDevice {
+                    Text(extraDevice.name).tag(extraDevice.uid)
+                }
+                ForEach(inputDevices) { device in
+                    Text(deviceLabel(device, l10n: l10n)).tag(device.uid)
+                }
+            }
+            .pickerStyle(.menu)
+            if voice.audioDeviceFallback {
+                Text(l10n.t(.voiceMicrophoneFallback))
+                    .font(.caption)
+                    .foregroundStyle(DesignTokens.Palette.warning)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        } header: {
+            Text(l10n.t(.voiceSectionListening))
+        }
+    }
+
+    private func speechEngineSection(_ l10n: L10n) -> some View {
+        let voice = VoiceController.shared
+        let reason = (voice.isListening ? voice.lastBackendIssue : nil) ?? backendStatus.reason
+        return Section {
+            Picker(l10n.t(.voiceEngineLabel), selection: $speechEnginePreference) {
+                Text(l10n.t(.voiceEngineAutomatic)).tag(SpeechBackendPreference.automatic.rawValue)
+                Text(l10n.t(.voiceEngineAppleOnDevice)).tag(SpeechBackendPreference.appleOnDevice.rawValue)
+                Text(l10n.t(.voiceEngineLocalPack)).tag(SpeechBackendPreference.modelPack.rawValue)
+            }
+            .pickerStyle(.menu)
+            Text(l10n.t(.voiceEngineAutomaticNote))
+                .font(.caption)
+                .foregroundStyle(DesignTokens.Palette.secondaryLabel)
+                .fixedSize(horizontal: false, vertical: true)
+            LabeledContent(l10n.t(.voiceEngineStatusInstalled)) {
+                Text("\(backendStatus.installedPackIDs.count)")
                     .foregroundStyle(DesignTokens.Palette.secondaryLabel)
             }
-            Text(l10n.t(.voiceEngineNote))
+            LabeledContent(l10n.t(.voiceEngineStatusCompatible)) {
+                Text("\(backendStatus.compatiblePackIDs.count)")
+                    .foregroundStyle(DesignTokens.Palette.secondaryLabel)
+            }
+            LabeledContent(l10n.t(.voiceEngineStatusLoaded)) {
+                Text(backendName(backendStatus.loadedBackend, l10n: l10n))
+                    .foregroundStyle(DesignTokens.Palette.secondaryLabel)
+            }
+            LabeledContent(l10n.t(.voiceEngineStatusActive)) {
+                Text(backendName(voice.backendStatus.activeBackend ?? backendStatus.activeBackend, l10n: l10n))
+                    .foregroundStyle(DesignTokens.Palette.secondaryLabel)
+            }
+            if let reason {
+                Text(l10n.t(reasonKey(reason)))
+                    .font(.caption)
+                    .foregroundStyle(DesignTokens.Palette.warning)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        } header: {
+            Text(l10n.t(.voiceSectionSpeechEngine))
+        }
+    }
+
+    private func speakerFilterSection(_ l10n: L10n) -> some View {
+        Section {
+            Toggle(l10n.t(.voiceSpeakerFilterEnable), isOn: $speakerFilterEnabled)
+                .toggleStyle(.switch)
+            Text(l10n.t(.voiceSpeakerFilterNote))
+                .font(.caption)
+                .foregroundStyle(DesignTokens.Palette.secondaryLabel)
+                .fixedSize(horizontal: false, vertical: true)
+            HStack(spacing: DesignTokens.Spacing.sm) {
+                Button(l10n.t(enroller.isRecording ? .voiceSpeakerProfileRecording : .voiceSpeakerProfileRecord)) {
+                    enroller.start()
+                }
+                .disabled(enroller.isRecording)
+                if enroller.isRecording {
+                    ProgressView(value: enroller.progress)
+                        .frame(maxWidth: 140)
+                }
+                Button(l10n.t(.voiceSpeakerProfileForget), role: .destructive) {
+                    enroller.forget()
+                }
+                .disabled(enroller.isRecording || !enroller.profileExists)
+            }
+            if enroller.savedProfile != nil {
+                Text(l10n.t(.voiceSpeakerProfileSaved))
+                    .font(.caption)
+                    .foregroundStyle(DesignTokens.Palette.success)
+            } else if enroller.lastError != nil {
+                Text(l10n.t(.voiceSpeakerProfileError))
+                    .font(.caption)
+                    .foregroundStyle(DesignTokens.Palette.danger)
+            } else if !enroller.profileExists {
+                Text(l10n.t(.voiceSpeakerProfileNone))
+                    .font(.caption)
+                    .foregroundStyle(DesignTokens.Palette.secondaryLabel)
+            }
+            Text(l10n.t(.voiceSpeakerProfilePrivacy))
                 .font(.caption)
                 .foregroundStyle(DesignTokens.Palette.secondaryLabel)
                 .fixedSize(horizontal: false, vertical: true)
         } header: {
-            Text(l10n.t(.voiceSectionSpeechEngine))
+            Text(l10n.t(.voiceSectionSpeakerFilter))
+        }
+    }
+
+    private func deviceLabel(_ device: AudioInputDevices.Device, l10n: L10n) -> String {
+        device.isDefault ? "\(device.name) (\(l10n.t(.voiceMicrophoneSystemDefault)))" : device.name
+    }
+
+    private func backendName(_ kind: SpeechEngineKind?, l10n: L10n) -> String {
+        switch kind {
+        case .appleOnDevice, .appleNetwork:
+            l10n.t(.voiceEngineAppleOnDevice)
+        case .modelPack:
+            l10n.t(.voiceEngineLocalPack)
+        case nil:
+            l10n.t(.voiceEngineStatusNone)
+        }
+    }
+
+    private func reasonKey(_ reason: SpeechBackendReason) -> L10nKey {
+        switch reason {
+        case .appleOnDeviceUnavailable: .voiceEngineReasonAppleUnavailable
+        case .noCompatiblePack: .voiceEngineReasonNoCompatiblePack
+        case .packRuntimeMissing: .voiceEngineReasonPackRuntimeMissing
+        case .packRuntimeNotExecutable: .voiceEngineReasonPackNotExecutable
+        case .packUnsupportedProtocol, .packInvalidSampleRate: .voiceEngineReasonPackUnsupported
+        case .unavailable: .voiceEngineReasonUnavailable
         }
     }
 
@@ -270,12 +435,30 @@ struct VoiceSettingsPane: View {
         microphoneState = await PermissionsCenter.state(for: .microphone)
         speechState = await PermissionsCenter.state(for: .speechRecognition)
         languageSupported = VoiceController.isLanguageSupported(store.language)
+        inputDevices = AudioInputDevices.list()
         refreshSpeechPacks()
     }
 
     private func refreshSpeechPacks() {
         installedPacks = speechInstaller.installed()
         totalSpeechBytes = speechInstaller.totalBytesOnDisk()
+        refreshBackendStatus()
+    }
+
+    private func refreshBackendStatus() {
+        let language = store.language
+        let localeID = VoiceController.recognizerLocale(for: language).identifier
+        let appleAvailable = VoiceController.appleOnDeviceAvailable(language: language)
+        let preference = SpeechBackendPreference(rawValue: speechEnginePreference) ?? .automatic
+        let router = SpeechBackendRouter(
+            installer: speechInstaller,
+            preference: preference,
+            locale: localeID,
+            appleOnDeviceAvailable: appleAvailable
+        )
+        var status = router.status()
+        status.activeBackend = VoiceController.shared.backendStatus.activeBackend
+        backendStatus = status
     }
 
     private func requestPermission(_ kind: PermissionsCenter.PermissionKind) {

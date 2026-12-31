@@ -21,25 +21,36 @@ public final class AppCoordinator {
     public private(set) var lastSkillNotice: SkillRunNotice?
 
     private let core = CoreClient()
-    private let tools = ToolRegistry()
+    private let perception: PerceptionHub
+    private let tools: ToolRegistry
     private let voice = VoiceController()
     private let notch = NotchController()
     private let overlay = OverlayController.shared
 
     @ObservationIgnored private let recorder = SkillRecorder()
-    @ObservationIgnored private let perception = PerceptionHub()
+    @ObservationIgnored private let executions = ToolExecutionRegistry()
+    @ObservationIgnored private var approvals = ApprovalStore()
     @ObservationIgnored private var recordingState = SkillRecordingState()
     @ObservationIgnored private var pendingConfirmationIDs: Set<String> = []
     @ObservationIgnored private var perceptionRunning = false
     @ObservationIgnored private var reducer = SessionReducer()
+    @ObservationIgnored private var transcriptGate = VoiceTranscriptGate()
     @ObservationIgnored private var started = false
     @ObservationIgnored private var lineTask: Task<Void, Never>?
     @ObservationIgnored private var scheduledLine: String?
     @ObservationIgnored private var notchHiddenByUser = false
     @ObservationIgnored private var turnCompletedOps: [String] = []
     @ObservationIgnored private var turnFailedOp: String?
+    @ObservationIgnored private var physicalInterruptionTask: Task<Void, Never>?
+    @ObservationIgnored private var physicalInterruptionArmed = false
+    @ObservationIgnored private var physicalInterruptionSuppressedUntil: Double = 0
+    @ObservationIgnored private var preserveOverlaysForPhysicalInterruption = false
 
-    public init() {}
+    public init() {
+        let hub = PerceptionHub()
+        self.perception = hub
+        self.tools = ToolRegistry(hub: hub)
+    }
 
     public var isSessionOpen: Bool { reducer.state.sessionOpen }
     public var isSkillRunning: Bool { activeSkillName != nil }
@@ -57,12 +68,17 @@ public final class AppCoordinator {
 
         wireVoice()
 
+        perception.onObservationChanged = { [weak self] state, change in
+            self?.tools.observationDidChange(state, change: change)
+        }
+
         core.onEvent = { [weak self] message in self?.handle(message) }
         core.start()
 
         sendConfigure()
         SettingsStore.shared.onChange = { [weak self] in self?.sendConfigure() }
 
+        startPhysicalInterruptionWatch()
         publish()
     }
 
@@ -70,12 +86,18 @@ public final class AppCoordinator {
     public func stop() {
         guard started else { return }
         started = false
+        physicalInterruptionTask?.cancel()
+        physicalInterruptionTask = nil
+        physicalInterruptionArmed = false
+        cancelActiveWork(.shutdown)
         lineTask?.cancel()
         lineTask = nil
         scheduledLine = nil
         SettingsStore.shared.onChange = nil
+        perception.onObservationChanged = nil
         stopPerceptionIfNeeded()
         voice.stop()
+        transcriptGate.reset()
         core.stop()
     }
 
@@ -159,6 +181,9 @@ public final class AppCoordinator {
         guard let skill = SkillStore.shared.find(named: trimmed) else { return false }
         guard SkillParameters.isComplete(skill: skill, values: parameters) else { return false }
         ensureSessionStarted()
+        suppressPhysicalInterruption()
+        physicalInterruptionArmed = false
+        preserveOverlaysForPhysicalInterruption = false
         reducer.beginTurn()
         state = reducer.state
         publishNotch()
@@ -282,12 +307,12 @@ public final class AppCoordinator {
     // MARK: - Voice
 
     private func wireVoice() {
-        voice.onPartial = { [weak self] text in
-            guard let self, self.started, self.reducer.state.sessionOpen else { return }
-            self.reducer.notePartial(text)
-            self.state = self.reducer.state
-            self.publishNotch()
-            self.core.send(["type": "user.partial", "text": text])
+        // Transcript events carry the utterance id, revision and stable prefix
+        // the engine uses to drop stale revisions and duplicate finals. The
+        // coordinator gates them once more so a repeated event can never start
+        // a second turn or repeat a final boundary.
+        voice.onTranscript = { [weak self] event in
+            self?.handleTranscript(event)
         }
 
         voice.onSteer = { [weak self] text in
@@ -297,14 +322,9 @@ public final class AppCoordinator {
             self.core.send(["type": "user.partial", "text": text])
         }
 
-        voice.onFinal = { [weak self] text in
-            guard let self, self.started, self.reducer.state.sessionOpen else { return }
-            self.reducer.beginTurn()
-            self.state = self.reducer.state
-            self.publishNotch()
-            self.overlay.hideCursor()
-            self.resetTurnProgress()
-            self.core.send(["type": "user.final", "text": text, "source": "voice"])
+        voice.onStopListening = { [weak self] in
+            guard let self, self.started else { return }
+            self.endSession()
         }
 
         voice.onBargeIn = { [weak self] in
@@ -348,17 +368,41 @@ public final class AppCoordinator {
         }
     }
 
-    /// Runs a local instant command without a model round trip. Errors are
-    /// ignored and nothing about the command is logged.
+    /// Routes one gated transcript event. Partials update the notch preview
+    /// and steer the engine; a final starts a new turn and replaces any
+    /// running tool work. Repeated or stale revisions are ignored.
+    private func handleTranscript(_ event: VoiceTranscriptEvent) {
+        guard started, reducer.state.sessionOpen else { return }
+        guard transcriptGate.accepts(event) else { return }
+        if event.isFinal {
+            // A new request replaces any running turn and its tool work.
+            cancelActiveWork(.newRequest)
+            physicalInterruptionArmed = false
+            preserveOverlaysForPhysicalInterruption = false
+            reducer.beginTurn()
+            state = reducer.state
+            publishNotch()
+            overlay.hideCursor()
+            resetTurnProgress()
+            core.send(VoiceRouting.finalMessage(for: event, source: "voice"))
+        } else {
+            reducer.notePartial(event.text)
+            state = reducer.state
+            publishNotch()
+            core.send(VoiceRouting.partialMessage(for: event))
+        }
+    }
+
+    /// Routes a spoken command to the coordinator's response. No command in
+    /// this path calls a tool directly: commands that would act on the
+    /// desktop are sent to the engine as ordinary requests so its gate and
+    /// tool catalog decide whether anything runs.
     private func handleVoiceCommand(_ command: InstantCommand) {
-        switch VoiceRouting.action(for: command) {
-        case .openApp(let name):
-            let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !trimmed.isEmpty else { return }
-            Task { @MainActor [weak self] in
-                guard let self else { return }
-                _ = await self.tools.execute(name: "app_open", arguments: ["name": trimmed])
-            }
+        let action = VoiceRouting.action(for: command)
+        switch action {
+        case .openApp, .scroll:
+            guard let request = VoiceRouting.requestText(for: action) else { return }
+            sendVoiceCommandRequest(request)
         case .endSession:
             endSession()
         case .interrupt:
@@ -371,17 +415,24 @@ public final class AppCoordinator {
         case .showNotch:
             notchHiddenByUser = false
             publishNotch()
-        case .scroll(let direction):
-            Task { @MainActor [weak self] in
-                guard let self else { return }
-                _ = await self.tools.execute(
-                    name: "ui_scroll",
-                    arguments: ["direction": direction.rawValue]
-                )
-            }
         case .ignore:
             break
         }
+    }
+
+    /// Sends an otherwise-local spoken command as a normal voice request to
+    /// the engine. Nothing runs until the engine's gate emits a `tool.call`.
+    private func sendVoiceCommandRequest(_ text: String) {
+        guard started, reducer.state.sessionOpen else { return }
+        cancelActiveWork(.newRequest)
+        physicalInterruptionArmed = false
+        preserveOverlaysForPhysicalInterruption = false
+        reducer.beginTurn()
+        state = reducer.state
+        publishNotch()
+        overlay.hideCursor()
+        resetTurnProgress()
+        core.send(["type": "user.final", "text": text, "source": "voice", "final": true])
     }
 
     // MARK: - Session actions
@@ -393,8 +444,11 @@ public final class AppCoordinator {
             endSession()
         } else {
             notchHiddenByUser = false
+            suppressPhysicalInterruption()
+            preserveOverlaysForPhysicalInterruption = false
             reducer.markSessionStarted()
             state = reducer.state
+            transcriptGate.reset()
             publishNotch()
             startPerceptionIfNeeded()
             core.send(["type": "session.start"])
@@ -405,6 +459,7 @@ public final class AppCoordinator {
     /// Stops the session, ends voice capture and clears transient overlays.
     /// Screen memory is left as it is; it expires on its own settings.
     public func endSession() {
+        cancelActiveWork(.sessionStop)
         voice.stop()
         notchHiddenByUser = false
         reducer.markSessionStopped()
@@ -412,6 +467,7 @@ public final class AppCoordinator {
         finishSkillTurn(status: "cancelled")
         resetTurnProgress()
         pendingConfirmationIDs.removeAll()
+        transcriptGate.reset()
         stopPerceptionIfNeeded()
         publish()
         overlay.clearEphemeral()
@@ -423,7 +479,11 @@ public final class AppCoordinator {
     public func sendTyped(_ text: String) {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
+        cancelActiveWork(.newRequest)
         ensureSessionStarted()
+        suppressPhysicalInterruption()
+        physicalInterruptionArmed = false
+        preserveOverlaysForPhysicalInterruption = false
         reducer.beginTurn()
         state = reducer.state
         publishNotch()
@@ -432,8 +492,10 @@ public final class AppCoordinator {
         core.send(["type": "user.final", "text": trimmed, "source": "typed"])
     }
 
-    /// Cancels the active turn (Esc, Stop button, or barge-in).
+    /// Cancels the active turn (Esc, Stop button, or barge-in). Running tool
+    /// tasks are cancelled, held input released and approvals invalidated.
     public func interrupt() {
+        cancelActiveWork(.interrupt)
         voice.stopSpeaking()
         reducer.beginInterrupt()
         state = reducer.state
@@ -442,18 +504,41 @@ public final class AppCoordinator {
         core.send(["type": "user.interrupt"])
     }
 
-    /// Answers a gate confirmation shown in the notch and dismisses it.
+    /// Answers a gate confirmation shown in the notch and dismisses it. Late
+    /// decisions after an interrupt are ignored so an obsolete approval cannot
+    /// reach the engine.
     public func confirm(id: String, allow: Bool) {
+        // Clicking the native Allow/Deny button is physical input from the
+        // user answering this prompt, never an interruption of the turn.
+        suppressPhysicalInterruption()
         reducer.clearConfirmation(id: id)
         state = reducer.state
         publishNotch()
+        guard pendingConfirmationIDs.contains(id) else { return }
+        if !allow {
+            approvals.remove(id: id)
+        }
         core.send(["type": "permission.decision", "id": id, "allow": allow])
+    }
+
+    /// One owner for cancellation: cancels executing tool tasks, releases any
+    /// held keys or mouse buttons, invalidates pending approvals and cancels
+    /// transient overlay interactions.
+    private func cancelActiveWork(_ trigger: CancellationTrigger, overlayCleanup: Bool = true) {
+        _ = executions.cancelAll(trigger: trigger)
+        approvals.invalidateAll()
+        pendingConfirmationIDs.removeAll()
+        InputDriver.releaseAllHeldInputs()
+        if overlayCleanup {
+            overlay.cancelTransientInteractions()
+        }
     }
 
     private func ensureSessionStarted() {
         guard !reducer.state.sessionOpen else { return }
         notchHiddenByUser = false
         reducer.markSessionStarted()
+        transcriptGate.reset()
         startPerceptionIfNeeded()
         core.send(["type": "session.start"])
     }
@@ -482,9 +567,25 @@ public final class AppCoordinator {
         guard started else { return }
         if message.type == "confirm", let id = message.dictionary["id"] as? String {
             pendingConfirmationIDs.insert(id)
+            // Bind the approval to the exact call and the target revision the
+            // user saw when the prompt appeared.
+            let name = message.dictionary["name"] as? String ?? ""
+            let arguments = message.dictionary["arguments"] as? [String: Any] ?? [:]
+            let revision = tools.currentRevision()
+            approvals.store(ActionPolicy.makeApproval(
+                id: id,
+                name: name,
+                arguments: arguments,
+                revision: revision
+            ))
         }
         if message.type == "turn.done" {
             pendingConfirmationIDs.removeAll()
+            approvals.invalidateAll()
+            if (message.dictionary["status"] as? String) == "cancelled" {
+                cancelActiveWork(.turnDone)
+            }
+            executions.clearFinished()
         }
         let effects = reducer.apply(message)
         if message.type == "notice" {
@@ -517,42 +618,154 @@ public final class AppCoordinator {
         case .toolCall(let request):
             executeTool(request)
         case .clearEphemeral:
-            overlay.clearEphemeral()
+            if preserveOverlaysForPhysicalInterruption {
+                preserveOverlaysForPhysicalInterruption = false
+            } else {
+                overlay.clearEphemeral()
+            }
         case .turnDone:
-            overlay.finishTurn()
+            // `interruptForUserInput` is already playing the cursor's cancel
+            // feedback and hiding it on its own; leave user annotations alone.
+            if !preserveOverlaysForPhysicalInterruption {
+                overlay.finishTurn()
+            }
         }
     }
 
-    /// Runs one tool call and always answers the engine with a matching
-    /// `tool.result`, even if the registry fails or the turn was cancelled.
+    /// Runs one tool call under the execution registry and answers the engine
+    /// with a matching `tool.result` only while that execution is still
+    /// current. Cancelled or replaced calls are dropped and their state is
+    /// kept as uncertain when they had already started.
     private func executeTool(_ request: ToolCallRequest) {
         let recordingSession = recordingState.session
         let classification: SkillRecorder.Classification =
             pendingConfirmationIDs.remove(request.id) != nil ? .providerConfirmed : .providerAllowed
-        Task { @MainActor [weak self] in
+        let approval = approvals.consume(id: request.id)
+        let context = ToolExecutionContext(actionID: request.id, approval: approval, targetToken: request.targetToken)
+        let token = executions.register(id: request.id, name: request.name)
+        let task = Task { @MainActor [weak self] in
             guard let self else { return }
+            guard self.executions.markRunning(id: request.id, token: token) else {
+                _ = self.executions.finish(id: request.id, token: token)
+                return
+            }
             let result = await ToolTraceRecorder.shared.record {
-                await self.tools.execute(name: request.name, arguments: request.arguments)
+                await self.tools.execute(
+                    name: request.name,
+                    arguments: request.arguments,
+                    context: context
+                )
             }
-            self.recordCompletedTool(
-                request: request,
-                result: result,
-                classification: classification,
-                session: recordingSession
-            )
-            if result.ok {
-                self.turnCompletedOps.append(request.name)
-            } else if result.error != "declined_by_user" {
-                self.turnFailedOp = request.name
-            }
-            var message = result.dictionary
-            message["type"] = "tool.result"
-            message["id"] = request.id
-            self.core.send(message)
-            if request.name == "screen_read", result.ok, result.error == nil {
-                self.captureScreenMemory(from: result.output)
+            switch self.executions.finish(id: request.id, token: token) {
+            case .deliver:
+                self.recordCompletedTool(
+                    request: request,
+                    result: result,
+                    classification: classification,
+                    session: recordingSession
+                )
+                if result.ok {
+                    self.turnCompletedOps.append(request.name)
+                } else if result.error != "declined_by_user" {
+                    self.turnFailedOp = request.name
+                }
+                var message = result.dictionary
+                message["type"] = "tool.result"
+                message["id"] = request.id
+                self.core.send(message)
+                if request.name == "screen_read", result.ok, result.error == nil {
+                    self.captureScreenMemory(from: result.output)
+                }
+            case .cancelled, .uncertain, .stale:
+                // Late result for a cancelled or replaced execution: drop it.
+                return
             }
         }
+        executions.attachTask(id: request.id, token: token, task: task)
+    }
+
+    // MARK: - Physical input interruption
+
+    /// Polls the shared input owner while assistant work is in flight. A real
+    /// user key, click or pointer move after Mac's own synthetic input ends
+    /// the session and cancels every task instead of competing with the user.
+    /// No polling happens while idle, so an idle app never reacts to input.
+    private func startPhysicalInterruptionWatch() {
+        physicalInterruptionTask?.cancel()
+        physicalInterruptionTask = Task { @MainActor [weak self] in
+            while !Task.isCancelled {
+                do {
+                    try await Task.sleep(for: .milliseconds(60))
+                } catch {
+                    return
+                }
+                guard let self, self.started else { return }
+                self.checkPhysicalInterruption()
+            }
+        }
+    }
+
+    /// Physical input is ignored for a short window after the user clicks or
+    /// types in the app's own UI (send, Allow/Deny, run a skill), so that
+    /// gesture is never mistaken for an interruption of the turn it started.
+    private func suppressPhysicalInterruption(for seconds: Double = 0.75) {
+        physicalInterruptionSuppressedUntil = max(
+            physicalInterruptionSuppressedUntil,
+            ProcessInfo.processInfo.systemUptime + seconds
+        )
+    }
+
+    private func checkPhysicalInterruption() {
+        let active = reducer.state.sessionOpen
+            && (VoiceRouting.isTurnActive(reducer.state.phase) || !executions.activeIDs.isEmpty)
+        guard active else {
+            physicalInterruptionArmed = false
+            return
+        }
+        let detected = InputDriver.userInterruptionDetected()
+        // Arm only once the shared input owner is quiet, so input from before
+        // this turn can never cancel it.
+        if !physicalInterruptionArmed {
+            if !detected { physicalInterruptionArmed = true }
+            return
+        }
+        let now = ProcessInfo.processInfo.systemUptime
+        guard PhysicalInputInterruption.shouldCancel(
+            sessionOpen: reducer.state.sessionOpen,
+            phase: reducer.state.phase,
+            hasConfirmation: reducer.state.confirmation != nil,
+            hasActiveExecutions: !executions.activeIDs.isEmpty,
+            suppressed: now < physicalInterruptionSuppressedUntil,
+            armed: physicalInterruptionArmed,
+            detected: detected
+        ) else { return }
+        physicalInputInterrupted()
+    }
+
+    /// Ends the session, cancels every running tool task, invalidates
+    /// approvals and releases held inputs. Cursor feedback is delegated to the
+    /// overlay: a brief cancel dip, then hide, with transient marks cleared.
+    /// User annotations stay, including an active editor, because the same
+    /// physical input may be the user working with them. The engine receives
+    /// `session.stop`, never a local action.
+    private func physicalInputInterrupted() {
+        physicalInterruptionArmed = false
+        suppressPhysicalInterruption()
+        preserveOverlaysForPhysicalInterruption = true
+        voice.stopSpeaking()
+        cancelActiveWork(.interrupt, overlayCleanup: false)
+        overlay.interruptForUserInput()
+        voice.stop()
+        notchHiddenByUser = false
+        reducer.markSessionStopped()
+        state = reducer.state
+        finishSkillTurn(status: "cancelled")
+        resetTurnProgress()
+        pendingConfirmationIDs.removeAll()
+        transcriptGate.reset()
+        stopPerceptionIfNeeded()
+        publish()
+        core.send(["type": "session.stop"])
     }
 
     /// Screen memory is opt-in inside the manager, which rejects disabled

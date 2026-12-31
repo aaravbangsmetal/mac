@@ -410,8 +410,8 @@ enum ShellChecks {
             try expectEqual(multi, CGRect(x: -1920, y: 0, width: 3360, height: 1080), "union with a left display")
             try expectEqual(
                 OverlayGeometry.appKitPoint(fromTopLeft: .zero, desktopFrame: multi),
-                CGPoint(x: -1920, y: 1080),
-                "negative-origin conversion"
+                CGPoint(x: 0, y: 1080),
+                "absolute global x is unchanged on a left display"
             )
         }
     }

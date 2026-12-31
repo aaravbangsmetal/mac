@@ -22,17 +22,27 @@ public struct CapturedImage {
 public enum ScreenCaptureFailure: Error, Equatable {
     case permissionDenied
     case noDisplay
+    case blocked
     case failed(String)
 }
 
-/// ScreenCaptureKit capture of one display, excluding Mac's own windows.
-/// Pixel dimensions are points × scale; the cursor is never captured.
+/// ScreenCaptureKit capture of one display, excluding Mac's own windows and
+/// any app the user excluded from observation. Pixel dimensions are points ×
+/// scale; the cursor is never captured.
 @MainActor
 public enum ScreenCapture {
     public static func capture(
         region: CGRect?,
-        promptIfDenied: Bool = true
+        promptIfDenied: Bool = true,
+        exclusions: PrivacyExclusions = PrivacyExclusions()
     ) async -> Result<CapturedImage, ScreenCaptureFailure> {
+        if InputDriver.isSecureEventInputEnabled {
+            return .failure(.blocked)
+        }
+        if region == nil, let front = AppResolver.frontmostOtherApp(),
+           exclusions.isExcluded(appName: front.localizedName, bundleID: front.bundleIdentifier) {
+            return .failure(.blocked)
+        }
         if !CGPreflightScreenCaptureAccess() {
             if promptIfDenied {
                 _ = CGRequestScreenCaptureAccess()
@@ -44,16 +54,22 @@ public enum ScreenCapture {
         }
 
         do {
-            let content = try await SCShareableContent.current
+            let content = try await SCShareableContent.excludingDesktopWindows(
+                false,
+                onScreenWindowsOnly: true
+            )
             guard let scDisplay = content.displays.first(where: { $0.displayID == display.displayID })
                 ?? content.displays.first else {
                 return .failure(.noDisplay)
             }
             let ownPID = getpid()
-            let ownApplications = content.applications.filter { $0.processID == ownPID }
+            let excludedApplications = content.applications.filter { app in
+                app.processID == ownPID
+                    || exclusions.isExcluded(appName: app.applicationName, bundleID: app.bundleIdentifier)
+            }
             let filter = SCContentFilter(
                 display: scDisplay,
-                excludingApplications: ownApplications,
+                excludingApplications: excludedApplications,
                 exceptingWindows: []
             )
             let filterScale = CGFloat(filter.pointPixelScale)
@@ -101,9 +117,14 @@ public enum ScreenCapture {
 
     /// Captures the resolved window alone. A display crop can contain
     /// unrelated windows covering the target, so ambiguity leaves AX as the fallback.
-    static func captureWindow(_ target: AXTarget) async -> (image: CGImage, frame: CGRect)? {
+    static func captureWindow(
+        _ target: AXTarget,
+        exclusions: PrivacyExclusions = PrivacyExclusions()
+    ) async -> (image: CGImage, frame: CGRect)? {
         guard target.pid != getpid(), let frame = target.windowFrame,
               !frame.isEmpty, CGPreflightScreenCaptureAccess(),
+              !InputDriver.isSecureEventInputEnabled,
+              !exclusions.isExcluded(appName: target.appName, bundleID: target.app.bundleIdentifier),
               !AX.focusedElementIsSecure(pid: target.pid),
               let content = try? await SCShareableContent.excludingDesktopWindows(
                   true, onScreenWindowsOnly: true
@@ -133,6 +154,7 @@ public enum ScreenCapture {
         guard let image = try? await SCScreenshotManager.captureImage(
             contentFilter: filter, configuration: configuration
         ), AX.frame(of: target.window) == frame,
+           !InputDriver.isSecureEventInputEnabled,
            !AX.focusedElementIsSecure(pid: target.pid) else { return nil }
         return (image, frame)
     }

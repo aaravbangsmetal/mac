@@ -38,6 +38,19 @@ public final class ElementStore {
         /// Process that owns the element; copies the read's pid when an entry
         /// does not carry one of its own.
         public let pid: pid_t?
+        /// Compact structural state such as `checked`, `selected`, `expanded`
+        /// or `disabled` read from Accessibility. Never screen content.
+        public let state: String
+        /// AX actions reported by AXUIElementCopyActionNames for this element.
+        public let actions: [String]
+        /// AXSelected when the element reports it; nil when unsupported.
+        public let selected: Bool?
+        /// AXExpanded (or disclosure level for disclosure controls); nil when unsupported.
+        public let expanded: Bool?
+        /// AXChecked when derivable from AXMenuItemMarkChar or checkbox/radio value.
+        public let checked: Bool?
+        /// The current AXValue as text; empty when absent or secure.
+        public var currentValue: String { value }
 
         public init(
             id: Int,
@@ -49,7 +62,12 @@ public final class ElementStore {
             frame: CGRect,
             isSecure: Bool,
             window: AXUIElement?,
-            pid: pid_t? = nil
+            pid: pid_t? = nil,
+            state: String = "",
+            actions: [String] = [],
+            selected: Bool? = nil,
+            expanded: Bool? = nil,
+            checked: Bool? = nil
         ) {
             self.id = id
             self.element = element
@@ -61,6 +79,11 @@ public final class ElementStore {
             self.isSecure = isSecure
             self.window = window
             self.pid = pid
+            self.state = state
+            self.actions = actions
+            self.selected = selected
+            self.expanded = expanded
+            self.checked = checked
         }
     }
 
@@ -73,6 +96,12 @@ public final class ElementStore {
     public private(set) var windowTitle: String?
     public private(set) var window: AXUIElement?
     public private(set) var isPopulated = false
+    /// Observation generation this table was read at. A different generation
+    /// after a window, app, display or scale change invalidates all entries.
+    public private(set) var generation: UInt64 = 0
+    /// Target binding issued by the most recent successful read. Cleared on
+    /// every failed read and replaced by the next successful read.
+    public private(set) var issuedTargetToken: IssuedTargetToken?
 
     public init() {}
 
@@ -85,12 +114,18 @@ public final class ElementStore {
         isPopulated ? pid : nil
     }
 
+    public func isCurrent(generation: UInt64) -> Bool {
+        isPopulated && self.generation == generation
+    }
+
     public func replace(
         entries: [Entry],
         pid: pid_t,
         appName: String,
         windowTitle: String,
-        window: AXUIElement?
+        window: AXUIElement?,
+        generation: UInt64 = 0,
+        issuedTargetToken: IssuedTargetToken? = nil
     ) {
         let limited = Array(entries.prefix(Self.maxEntries))
         let reindexed = limited.enumerated().map { index, entry in
@@ -104,7 +139,12 @@ public final class ElementStore {
                 frame: entry.frame,
                 isSecure: entry.isSecure,
                 window: entry.window ?? window,
-                pid: entry.pid ?? pid
+                pid: entry.pid ?? pid,
+                state: entry.state,
+                actions: entry.actions,
+                selected: entry.selected,
+                expanded: entry.expanded,
+                checked: entry.checked
             )
         }
         self.entries = reindexed
@@ -113,6 +153,8 @@ public final class ElementStore {
         self.appName = appName
         self.windowTitle = windowTitle
         self.window = window
+        self.generation = generation
+        self.issuedTargetToken = issuedTargetToken
         self.isPopulated = true
     }
 
@@ -123,7 +165,37 @@ public final class ElementStore {
         appName = nil
         windowTitle = nil
         window = nil
+        generation = 0
+        issuedTargetToken = nil
         isPopulated = false
+    }
+
+    /// Opaque identity of the window for the current successful read, if any.
+    public var windowIdentity: String? {
+        isPopulated ? issuedTargetToken?.windowIdentity : nil
+    }
+
+    /// Opaque target token for the current successful read, if any.
+    public var targetToken: String? {
+        isPopulated ? issuedTargetToken?.token : nil
+    }
+
+    /// True only for the token issued by the latest successful read, and only
+    /// while any supplied live facts still agree with that read's binding.
+    public func validateTargetToken(
+        _ token: String?,
+        pid: pid_t? = nil,
+        windowIdentity: String? = nil,
+        generation: UInt64? = nil
+    ) -> Bool {
+        guard isPopulated, let token else { return false }
+        return TargetTokenPolicy.matches(
+            issuedTargetToken,
+            token: token,
+            processID: pid,
+            windowIdentity: windowIdentity,
+            observationGeneration: generation
+        )
     }
 
     public func resolve(_ reference: String) -> Entry? {

@@ -9,13 +9,52 @@ const std = @import("std");
 
 pub const WaitOutcome = enum { satisfied, timed_out, cancelled };
 
-pub const WaitKind = enum { text_present, text_absent, settle, fixed };
+/// Full wait status shared with the app: a timeout, a target change and an
+/// unavailable observation are all distinct from a satisfied condition.
+pub const WaitStatus = enum { satisfied, timed_out, target_changed, cancelled, unavailable };
+
+pub const WaitKind = enum {
+    text_present,
+    text_absent,
+    settle,
+    fixed,
+    text_gone,
+    focused,
+    field_state,
+    new_window,
+    stable_region,
+};
 
 pub const WaitSpec = struct {
     kind: WaitKind,
     text: ?[]const u8 = null,
     timeout_ms: u32 = default_timeout_ms,
     poll_ms: u32 = default_poll_ms,
+    stable_ms: u32 = 0,
+    expect_role: ?[]const u8 = null,
+    expect_title: ?[]const u8 = null,
+    expect_focus: ?[]const u8 = null,
+    field: ?[]const u8 = null,
+    expect_value: ?[]const u8 = null,
+    expect_window: ?[]const u8 = null,
+    expect_app: ?[]const u8 = null,
+};
+
+/// Condition inputs for `parseConditionSpec`. Null fields are absent.
+pub const WaitArgs = struct {
+    expect_text: ?[]const u8 = null,
+    gone_text: ?[]const u8 = null,
+    expect_role: ?[]const u8 = null,
+    expect_title: ?[]const u8 = null,
+    expect_focus: ?[]const u8 = null,
+    field: ?[]const u8 = null,
+    expect_value: ?[]const u8 = null,
+    expect_window: ?[]const u8 = null,
+    expect_app: ?[]const u8 = null,
+    stable_ms: ?u32 = null,
+    timeout_ms: ?u32 = null,
+    waited_ms: ?u32 = null,
+    poll_ms: ?u32 = null,
 };
 
 pub const default_timeout_ms: u32 = 3000;
@@ -24,6 +63,8 @@ pub const max_timeout_ms: u32 = 15000;
 pub const default_poll_ms: u32 = 200;
 pub const min_poll_ms: u32 = 50;
 pub const max_poll_ms: u32 = 1000;
+pub const min_stable_ms: u32 = 100;
+pub const max_stable_ms: u32 = 10000;
 /// The poll backoff never exceeds this multiple of the base poll interval.
 pub const max_backoff_multiplier: u32 = 2;
 
@@ -66,6 +107,120 @@ pub fn parseSpec(expect_text: ?[]const u8, timeout_ms: ?u32, waited_ms: ?u32) Wa
         .timeout_ms = timeout,
         .poll_ms = poll_ms,
     };
+}
+
+fn nonBlank(raw: ?[]const u8) ?[]const u8 {
+    const value = raw orelse return null;
+    if (std.mem.trim(u8, value, " \t\r\n").len == 0) return null;
+    return value;
+}
+
+/// Builds a wait specification from the full condition set.
+///
+/// Selection priority: `expect_text` (text present), `gone_text` (text gone),
+/// `expect_role`/`expect_title`/`expect_focus` (focused element), `field`
+/// (field state), `expect_window`/`expect_app` (new window), `stable_ms`
+/// (stable region), otherwise `fixed` with `waited_ms`/`ms`.
+///
+/// Timeout defaults to 3000 ms for condition waits and is clamped to
+/// 100..15000 ms; a fixed wait without `timeout_ms` uses `waited_ms` clamped
+/// the same way. Poll interval comes from `poll_ms`, then `waited_ms`, then
+/// 200 ms, clamped to 50..1000 ms. `stable_ms` is clamped to 100..10000 ms.
+pub fn parseConditionSpec(args: WaitArgs) WaitSpec {
+    const expect_text = nonBlank(args.expect_text);
+    const gone_text = nonBlank(args.gone_text);
+    const expect_role = nonBlank(args.expect_role);
+    const expect_title = nonBlank(args.expect_title);
+    const expect_focus = nonBlank(args.expect_focus);
+    const field = nonBlank(args.field);
+    const expect_window = nonBlank(args.expect_window);
+    const expect_app = nonBlank(args.expect_app);
+
+    var kind: WaitKind = .fixed;
+    var text: ?[]const u8 = null;
+    if (expect_text) |value| {
+        kind = .text_present;
+        text = value;
+    } else if (gone_text) |value| {
+        kind = .text_gone;
+        text = value;
+    } else if (expect_role != null or expect_title != null or expect_focus != null) {
+        kind = .focused;
+    } else if (field != null) {
+        kind = .field_state;
+    } else if (expect_window != null or expect_app != null) {
+        kind = .new_window;
+    } else if (args.stable_ms != null) {
+        kind = .stable_region;
+    }
+
+    const poll_source = args.poll_ms orelse args.waited_ms orelse default_poll_ms;
+    const poll_ms = clampU32(poll_source, min_poll_ms, max_poll_ms);
+
+    const timeout: u32 = if (kind == .fixed)
+        (if (args.timeout_ms) |explicit|
+            clampU32(explicit, min_timeout_ms, max_timeout_ms)
+        else if (args.waited_ms) |base|
+            clampU32(base, min_timeout_ms, max_timeout_ms)
+        else
+            default_timeout_ms)
+    else if (args.timeout_ms) |explicit|
+        clampU32(explicit, min_timeout_ms, max_timeout_ms)
+    else
+        default_timeout_ms;
+
+    return .{
+        .kind = kind,
+        .text = text,
+        .timeout_ms = timeout,
+        .poll_ms = poll_ms,
+        .stable_ms = if (args.stable_ms) |ms| clampU32(ms, min_stable_ms, max_stable_ms) else 0,
+        .expect_role = if (kind == .focused) expect_role else null,
+        .expect_title = if (kind == .focused) expect_title else null,
+        .expect_focus = if (kind == .focused) expect_focus else null,
+        .field = if (kind == .field_state) field else null,
+        .expect_value = if (kind == .field_state) args.expect_value else null,
+        .expect_window = if (kind == .new_window) expect_window else null,
+        .expect_app = if (kind == .new_window) expect_app else null,
+    };
+}
+
+/// Stable protocol string for a wait status.
+pub fn statusString(status: WaitStatus) []const u8 {
+    return switch (status) {
+        .satisfied => "satisfied",
+        .timed_out => "timed_out",
+        .target_changed => "target_changed",
+        .cancelled => "cancelled",
+        .unavailable => "unavailable",
+    };
+}
+
+/// Full status classification for a finished wait. A condition is satisfied
+/// only when `matched == true`; hitting the deadline without a match is
+/// `timed_out`, never satisfied. Target change, cancellation and unavailable
+/// observations take priority over timeout.
+pub fn classifyResult(
+    elapsed_ms: u32,
+    timeout_ms: u32,
+    matched: ?bool,
+    target_changed: bool,
+    cancelled: bool,
+    unavailable: bool,
+) WaitStatus {
+    if (target_changed) return .target_changed;
+    if (cancelled) return .cancelled;
+    if (unavailable) return .unavailable;
+    if (matched) |m| {
+        if (m) return .satisfied;
+        return if (elapsed_ms >= timeout_ms) .timed_out else .cancelled;
+    }
+    return if (elapsed_ms >= timeout_ms) .satisfied else .cancelled;
+}
+
+/// True only for a satisfied wait. Callers must never treat timeout as match.
+pub fn isMatched(status: WaitStatus) bool {
+    return status == .satisfied;
 }
 
 /// Delay before the next poll: `poll_ms` until the first poll interval has
@@ -199,6 +354,104 @@ test "wait: nextDelay backoff 1x then 2x capped at 2x poll" {
     const huge = std.math.maxInt(u32);
     try testing.expectEqual(huge, nextDelay(500, huge));
     try testing.expectEqual(@as(u32, 4), nextDelay(300, 2));
+}
+
+test "wait: parseConditionSpec selects every condition kind" {
+    const present = parseConditionSpec(.{ .expect_text = "Done" });
+    try testing.expectEqual(WaitKind.text_present, present.kind);
+    try testing.expectEqualStrings("Done", present.text.?);
+    try testing.expectEqual(@as(u32, 3000), present.timeout_ms);
+    try testing.expectEqual(@as(u32, 200), present.poll_ms);
+
+    const gone = parseConditionSpec(.{ .gone_text = "Loading", .timeout_ms = 800, .poll_ms = 120 });
+    try testing.expectEqual(WaitKind.text_gone, gone.kind);
+    try testing.expectEqualStrings("Loading", gone.text.?);
+    try testing.expectEqual(@as(u32, 800), gone.timeout_ms);
+    try testing.expectEqual(@as(u32, 120), gone.poll_ms);
+
+    const focused = parseConditionSpec(.{ .expect_role = "AXTextField", .expect_title = "Search" });
+    try testing.expectEqual(WaitKind.focused, focused.kind);
+    try testing.expectEqualStrings("AXTextField", focused.expect_role.?);
+    try testing.expectEqualStrings("Search", focused.expect_title.?);
+    try testing.expect(focused.expect_focus == null);
+
+    const focus_hint = parseConditionSpec(.{ .expect_focus = "Send" });
+    try testing.expectEqual(WaitKind.focused, focus_hint.kind);
+    try testing.expectEqualStrings("Send", focus_hint.expect_focus.?);
+
+    const field = parseConditionSpec(.{ .field = "#3", .expect_value = "done" });
+    try testing.expectEqual(WaitKind.field_state, field.kind);
+    try testing.expectEqualStrings("#3", field.field.?);
+    try testing.expectEqualStrings("done", field.expect_value.?);
+
+    const window = parseConditionSpec(.{ .expect_window = "Saved", .expect_app = "Editor" });
+    try testing.expectEqual(WaitKind.new_window, window.kind);
+    try testing.expectEqualStrings("Saved", window.expect_window.?);
+    try testing.expectEqualStrings("Editor", window.expect_app.?);
+
+    const stable = parseConditionSpec(.{ .stable_ms = 400, .timeout_ms = 2000 });
+    try testing.expectEqual(WaitKind.stable_region, stable.kind);
+    try testing.expectEqual(@as(u32, 400), stable.stable_ms);
+    try testing.expectEqual(@as(u32, 2000), stable.timeout_ms);
+
+    // Priority order: earlier conditions win; blank strings are absent.
+    const priority = parseConditionSpec(.{
+        .expect_text = "   ",
+        .gone_text = "Spinner",
+        .expect_role = "AXButton",
+    });
+    try testing.expectEqual(WaitKind.text_gone, priority.kind);
+    try testing.expectEqualStrings("Spinner", priority.text.?);
+    try testing.expect(priority.expect_role == null);
+
+    const fixed = parseConditionSpec(.{ .waited_ms = 500 });
+    try testing.expectEqual(WaitKind.fixed, fixed.kind);
+    try testing.expectEqual(@as(u32, 500), fixed.timeout_ms);
+    try testing.expectEqual(@as(u32, 500), fixed.poll_ms);
+
+    // Clamps apply to each field independently.
+    const clamped = parseConditionSpec(.{
+        .stable_ms = 99_999,
+        .timeout_ms = 5,
+        .poll_ms = 1,
+    });
+    try testing.expectEqual(WaitKind.stable_region, clamped.kind);
+    try testing.expectEqual(@as(u32, 10000), clamped.stable_ms);
+    try testing.expectEqual(@as(u32, 100), clamped.timeout_ms);
+    try testing.expectEqual(@as(u32, 50), clamped.poll_ms);
+
+    const low_stable = parseConditionSpec(.{ .stable_ms = 1 });
+    try testing.expectEqual(@as(u32, 100), low_stable.stable_ms);
+
+    // A field-only wait with no value still selects field_state.
+    const field_only = parseConditionSpec(.{ .field = "#2" });
+    try testing.expectEqual(WaitKind.field_state, field_only.kind);
+    try testing.expect(field_only.expect_value == null);
+}
+
+test "wait: status classification never treats timeout as match" {
+    try testing.expectEqual(WaitStatus.satisfied, classifyResult(10, 3000, true, false, false, false));
+    try testing.expectEqual(WaitStatus.satisfied, classifyResult(5000, 3000, true, false, false, false));
+    try testing.expectEqual(WaitStatus.timed_out, classifyResult(3000, 3000, false, false, false, false));
+    try testing.expectEqual(WaitStatus.timed_out, classifyResult(4000, 3000, false, false, false, false));
+    try testing.expectEqual(WaitStatus.timed_out, classifyResult(0, 0, false, false, false, false));
+    try testing.expectEqual(WaitStatus.cancelled, classifyResult(100, 3000, false, false, true, false));
+    try testing.expectEqual(WaitStatus.cancelled, classifyResult(3000, 3000, null, false, true, false));
+    try testing.expectEqual(WaitStatus.target_changed, classifyResult(1200, 3000, false, true, false, false));
+    try testing.expectEqual(WaitStatus.target_changed, classifyResult(3000, 3000, true, true, false, false));
+    try testing.expectEqual(WaitStatus.unavailable, classifyResult(0, 3000, false, false, false, true));
+    try testing.expectEqual(WaitStatus.target_changed, classifyResult(0, 3000, false, true, true, true));
+
+    try testing.expectEqualStrings("satisfied", statusString(.satisfied));
+    try testing.expectEqualStrings("timed_out", statusString(.timed_out));
+    try testing.expectEqualStrings("target_changed", statusString(.target_changed));
+    try testing.expectEqualStrings("cancelled", statusString(.cancelled));
+    try testing.expectEqualStrings("unavailable", statusString(.unavailable));
+    try testing.expect(isMatched(.satisfied));
+    try testing.expect(!isMatched(.timed_out));
+    try testing.expect(!isMatched(.target_changed));
+    try testing.expect(!isMatched(.cancelled));
+    try testing.expect(!isMatched(.unavailable));
 }
 
 test "wait: outcome classification" {

@@ -498,12 +498,35 @@ fn parseTrigger(
     return null;
 }
 
+/// Returns the remainder after a correction cue at the start of `text`, or
+/// null when the phrase is not a correction. Early actions are suppressed on
+/// corrections so an utterance like "actually open the other window" never
+/// launches an app before the correction is interpreted.
+pub fn correctionCue(text: []const u8) ?[]const u8 {
+    const trimmed = std.mem.trim(u8, text, " \t\r\n\"'(");
+    if (trimmed.len == 0) return null;
+    const cues = [_][]const u8{
+        "actually",          "instead", "wait, actually", "wait actually", "no, actually",
+        "on second thought", "i meant", "make that",      "change that",
+    };
+    for (cues) |cue| {
+        if (!std.ascii.startsWithIgnoreCase(trimmed, cue)) continue;
+        if (trimmed.len > cue.len) {
+            const next = trimmed[cue.len];
+            if (isWordByte(next)) continue;
+        }
+        return std.mem.trim(u8, trimmed[cue.len..], " \t\r\n,.;:!?");
+    }
+    return null;
+}
+
 /// Appends early actions parsed from `text` to `out`. Strings borrow `text`.
 /// `alloc` is used only for temporary token storage and any growth of `out`;
 /// the caller owns `out` and must call `out.deinit(alloc)`.
 pub fn parseEarlyActions(text: []const u8, out: *std.ArrayList(EarlyAction), alloc: Allocator) !void {
     if (text.len == 0) return;
     if (isHypothetical(text)) return;
+    if (correctionCue(text) != null) return;
 
     var tokens: std.ArrayList(Token) = .empty;
     defer tokens.deinit(alloc);
@@ -860,6 +883,20 @@ test "early: queueFollowUp prefixes" {
     try testing.expect(queueFollowUp("queued task") == null);
     try testing.expect(queueFollowUp("thence open Notes") == null);
     try testing.expect(queueFollowUp("after thatx open Notes") == null);
+}
+
+test "early: correction cues suppress early actions" {
+    try testing.expectEqualStrings("the other window", correctionCue("actually the other window").?);
+    try testing.expectEqualStrings("open Notes", correctionCue("Instead, open Notes").?);
+    try testing.expect(correctionCue("actually") != null);
+    try testing.expect(correctionCue("open the file actually") == null);
+    try testing.expect(correctionCue("actuallyplay") == null);
+
+    const empty: []const EarlyAction = &.{};
+    try expectActions("actually open Safari", empty);
+    try expectActions("instead open Notes", empty);
+    try expectActions("wait, actually open Safari", empty);
+    try expectActions("actually the other window", empty);
 }
 
 test "early: TurnGeneration" {

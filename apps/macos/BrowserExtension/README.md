@@ -5,6 +5,12 @@ of the active tab and act on page elements by reference. It talks only to the
 Mac app through Chrome native messaging; there is no local server and no
 network code in the extension.
 
+Every snapshot carries an opaque `tabId`, `documentId` and `snapshotId`. Actions
+must include the identity they were planned against, and the content script
+rechecks the element before acting. After any action the snapshot version is
+bumped and old refs stop working, so the app takes a fresh snapshot. Password
+and one-time-code fields are marked protected and are never read or acted on.
+
 ## Load unpacked (development)
 
 1. Open `chrome://extensions` in a Chromium-based browser.
@@ -15,7 +21,8 @@ network code in the extension.
 
 After changing `content.js`, click the reload icon on the extension card and
 reload any page you are testing, because content scripts for already-open tabs
-keep running the old copy until the tab reloads.
+keep running the old copy until the tab reloads. Reload only the top-level frame;
+additional frames are not injected.
 
 ## Native messaging host
 
@@ -51,12 +58,22 @@ that already exist under `~/Library/Application Support`.
 
 ## What it can do
 
-- `snapshot`: element list (refs, roles, names, values with password values
-  omitted, viewport rects, visibility), viewport metrics, selection and compact
-  visible text.
-- `click`, `focus`, `type`, `select`, `scroll`: small, bounded actions on the
-  active tab's top-level document.
-- `status`: answered locally by the service worker.
+- `snapshot`: table identity (`tabId`, `documentId`, `snapshotId`), element list
+  (refs, roles, names, values with protected values omitted, viewport rects,
+  visibility, enabled, secure/protected), viewport metrics, selection and
+  compact visible text.
+- `click`, `focus`, `type`, `select`, `scroll`: bounded actions on the active
+  tab's top-level document. Each requires `expected` with the tab, document and
+  snapshot identity (and ref where applicable) and returns an observation with
+  `changed`, the new `snapshotId`, `documentId` and `tabId`.
+- `wait`: page-bound wait for text to appear or disappear, a URL substring or a
+  stable page. Returns `satisfied`, `timed_out`, `page_changed` or `cancelled`
+  with `waited_ms`.
+- `status`: answered by the service worker. Reports the host, extension
+  version, active tab, whether the top-level page responds with a document
+  identity, and (when available) the active tab's window id and whether the
+  browser reports that window as focused.
 
-Passwords and other secure fields are never read or typed into. The extension
-does not evaluate page text and never logs page content.
+Passwords, one-time codes and other protected fields are never read or acted
+on. The extension does not evaluate page text and never logs page content.
+Additional frames are not injected; cross-origin iframes stay out of reach.

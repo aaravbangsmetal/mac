@@ -13,9 +13,11 @@ public enum OverlayGeometry {
     }
 
     /// Global top-left screen point -> AppKit global point.
+    /// Screens left of the primary display have negative x in both spaces, so
+    /// x is the same global value; only y flips about the desktop top edge.
     public static func appKitPoint(fromTopLeft point: CGPoint, desktopFrame: CGRect) -> CGPoint {
         CGPoint(
-            x: desktopFrame.minX + point.x,
+            x: point.x,
             y: desktopFrame.maxY - point.y
         )
     }
@@ -23,7 +25,7 @@ public enum OverlayGeometry {
     /// AppKit global point -> global top-left screen point.
     public static func topLeftPoint(fromAppKit point: CGPoint, desktopFrame: CGRect) -> CGPoint {
         CGPoint(
-            x: point.x - desktopFrame.minX,
+            x: point.x,
             y: desktopFrame.maxY - point.y
         )
     }
@@ -31,11 +33,34 @@ public enum OverlayGeometry {
     /// Global top-left rect -> AppKit global rect.
     public static func appKitRect(fromTopLeft rect: CGRect, desktopFrame: CGRect) -> CGRect {
         CGRect(
-            x: desktopFrame.minX + rect.minX,
+            x: rect.minX,
             y: desktopFrame.maxY - rect.maxY,
             width: rect.width,
             height: rect.height
         )
+    }
+
+    /// AppKit global rect -> global top-left rect.
+    public static func topLeftRect(fromAppKit rect: CGRect, desktopFrame: CGRect) -> CGRect {
+        CGRect(
+            x: rect.minX,
+            y: desktopFrame.maxY - rect.maxY,
+            width: rect.width,
+            height: rect.height
+        )
+    }
+
+    /// Normalized global top-left selection rectangle between two AppKit
+    /// screen points (a drag in either direction).
+    public static func selectionRect(from start: CGPoint, to end: CGPoint, desktopFrame: CGRect) -> CGRect {
+        let a = topLeftPoint(fromAppKit: start, desktopFrame: desktopFrame)
+        let b = topLeftPoint(fromAppKit: end, desktopFrame: desktopFrame)
+        return CGRect(
+            x: min(a.x, b.x),
+            y: min(a.y, b.y),
+            width: abs(b.x - a.x),
+            height: abs(b.y - a.y)
+        ).integral
     }
 
     /// AppKit origin for a panel of `size` centered horizontally at the top

@@ -51,8 +51,8 @@ cat > "$app/Contents/Info.plist" <<EOF
 </plist>
 EOF
 
-identity="${MAC_SIGN_IDENTITY:--}"
-if [ "$identity" = "-" ]; then
+identity="${MAC_SIGN_IDENTITY:-}"
+if [ -z "$identity" ] || [ "$identity" = "-" ]; then
   codesign --force --deep --sign - "$app" >/dev/null 2>&1 || {
     echo "bundle: ad-hoc signing failed" >&2
     exit 1

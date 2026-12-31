@@ -96,9 +96,9 @@ enum PerceptionChecks {
 
         check("perception.ocr.text") {
             let lines = [
-                OCRLine(text: "right", x: 50, y: 10, w: 40, h: 12, confidence: 0.9),
-                OCRLine(text: "below", x: 10, y: 60, w: 40, h: 12, confidence: 0.9),
-                OCRLine(text: "left", x: 10, y: 10, w: 30, h: 12, confidence: 0.9),
+                PerceptionOCRLine(text: "right", x: 50, y: 10, w: 40, h: 12, confidence: 0.9),
+                PerceptionOCRLine(text: "below", x: 10, y: 60, w: 40, h: 12, confidence: 0.9),
+                PerceptionOCRLine(text: "left", x: 10, y: 10, w: 30, h: 12, confidence: 0.9),
             ]
             try expectEqual(OCRBridge.sorted(lines).map(\.text), ["left", "right", "below"], "sorted order")
             try expectEqual(OCRBridge.text(from: lines), "left\nright\nbelow", "sorted and joined text")
@@ -106,28 +106,28 @@ enum PerceptionChecks {
         }
 
         check("perception.zoom.geometry") {
-            let clamped = ScreenGeometry.pixelRect(
+            let clamped = PerceptionGeometry.pixelRect(
                 for: CGRect(x: -10, y: -10, width: 100, height: 100),
                 scale: 2,
                 imageSize: CGSize(width: 200, height: 160)
             )
             try expectRect(clamped, CGRect(x: 0, y: 0, width: 180, height: 160), accuracy: 0.001, "clamp negative origin")
 
-            let clipped = ScreenGeometry.pixelRect(
+            let clipped = PerceptionGeometry.pixelRect(
                 for: CGRect(x: 80, y: 60, width: 100, height: 100),
                 scale: 2,
                 imageSize: CGSize(width: 200, height: 160)
             )
             try expectRect(clipped, CGRect(x: 160, y: 120, width: 40, height: 40), accuracy: 0.001, "clamp far edge")
 
-            let outside = ScreenGeometry.pixelRect(
+            let outside = PerceptionGeometry.pixelRect(
                 for: CGRect(x: 500, y: 500, width: 20, height: 20),
                 scale: 2,
                 imageSize: CGSize(width: 200, height: 160)
             )
             try expectRect(outside, .zero, accuracy: 0.001, "outside yields zero")
 
-            let invalid = ScreenGeometry.pixelRect(
+            let invalid = PerceptionGeometry.pixelRect(
                 for: CGRect(x: 0, y: 0, width: 10, height: 10),
                 scale: 0,
                 imageSize: CGSize(width: 200, height: 160)
@@ -138,7 +138,7 @@ enum PerceptionChecks {
                 throw CheckFailure("could not build synthetic RGB image")
             }
 
-            guard let cropped = ScreenGeometry.crop(
+            guard let cropped = PerceptionGeometry.crop(
                 image,
                 regionInPoints: CGRect(x: 5, y: 2, width: 10, height: 6),
                 scale: 2
@@ -148,7 +148,7 @@ enum PerceptionChecks {
             try expectEqual(cropped.width, 20, "crop pixel width")
             try expectEqual(cropped.height, 12, "crop pixel height")
             try expect(
-                ScreenGeometry.crop(
+                PerceptionGeometry.crop(
                     image,
                     regionInPoints: CGRect(x: 100, y: 100, width: 5, height: 5),
                     scale: 2
@@ -156,23 +156,23 @@ enum PerceptionChecks {
                 "outside crop returns nil"
             )
 
-            guard let zoomed = ScreenGeometry.zoom(image, factor: 2) else {
+            guard let zoomed = PerceptionGeometry.zoom(image, factor: 2) else {
                 throw CheckFailure("zoom returned nil")
             }
             try expectEqual(zoomed.width, 80, "zoom width")
             try expectEqual(zoomed.height, 40, "zoom height")
 
-            guard let maxZoom = ScreenGeometry.zoom(image, factor: 9) else {
+            guard let maxZoom = PerceptionGeometry.zoom(image, factor: 9) else {
                 throw CheckFailure("max zoom returned nil")
             }
             try expectEqual(maxZoom.width, 160, "zoom clamps to factor 4")
 
-            guard let minZoom = ScreenGeometry.zoom(image, factor: 0) else {
+            guard let minZoom = PerceptionGeometry.zoom(image, factor: 0) else {
                 throw CheckFailure("min zoom returned nil")
             }
             try expectEqual(minZoom.width, 40, "zoom clamps to factor 1")
 
-            guard let jpeg = ScreenGeometry.jpegData(image, quality: 0.75) else {
+            guard let jpeg = PerceptionGeometry.jpegData(image, quality: 0.75) else {
                 throw CheckFailure("jpeg encoding returned nil")
             }
             try expect(jpeg.count > 4, "jpeg has bytes")

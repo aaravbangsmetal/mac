@@ -3,7 +3,7 @@ import CoreGraphics
 import ImageIO
 
 /// Pure pixel/point geometry and image transforms for screen zoom and crops.
-public enum ScreenGeometry {
+public enum PerceptionGeometry {
     /// Converts a region in image-local top-left points to a clamped pixel
     /// rectangle for an image of `imageSize` pixels at `scale` pixels per point.
     public static func pixelRect(
@@ -122,7 +122,7 @@ public struct Filmstrip {
         let canvasWidth = max(1, min(maxWidth, Int((naturalTotal * factor).rounded())))
         let contentHeight = targetHeight * factor
         let canvasHeight = max(1, Int(contentHeight.rounded()))
-        guard let context = ScreenGeometry.makeRGBContext(width: canvasWidth, height: canvasHeight) else {
+        guard let context = PerceptionGeometry.makeRGBContext(width: canvasWidth, height: canvasHeight) else {
             return nil
         }
 

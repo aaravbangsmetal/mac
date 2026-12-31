@@ -137,11 +137,11 @@ public final class PerceptionHub {
             width: region.width,
             height: region.height
         )
-        guard let cropped = ScreenGeometry.crop(image, regionInPoints: localRegion, scale: scale) else {
+        guard let cropped = PerceptionGeometry.crop(image, regionInPoints: localRegion, scale: scale) else {
             return nil
         }
-        guard let zoomed = ScreenGeometry.zoom(cropped, factor: 2) else { return nil }
-        return ScreenGeometry.jpegData(zoomed, quality: 0.75)
+        guard let zoomed = PerceptionGeometry.zoom(cropped, factor: 2) else { return nil }
+        return PerceptionGeometry.jpegData(zoomed, quality: 0.75)
     }
 
     // MARK: - Events

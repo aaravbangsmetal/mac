@@ -3,7 +3,7 @@ import CoreGraphics
 import Vision
 
 /// One recognized text line in global top-left screen points.
-public struct OCRLine: Equatable, Sendable {
+public struct PerceptionOCRLine: Equatable, Sendable {
     public let text: String
     public let x: Double
     public let y: Double
@@ -57,7 +57,7 @@ public enum OCRBridge {
         in cgImage: CGImage,
         scale: Double,
         imageOrigin: CGPoint = .zero
-    ) async -> [OCRLine] {
+    ) async -> [PerceptionOCRLine] {
         guard scale > 0, scale.isFinite, cgImage.width > 0, cgImage.height > 0 else {
             return []
         }
@@ -80,7 +80,7 @@ public enum OCRBridge {
                 }
 
                 let observations = request.results ?? []
-                var lines: [OCRLine] = []
+                var lines: [PerceptionOCRLine] = []
                 lines.reserveCapacity(observations.count)
                 for observation in observations {
                     guard let candidate = observation.topCandidates(1).first else { continue }
@@ -92,7 +92,7 @@ public enum OCRBridge {
                         imageOrigin: imageOrigin
                     )
                     lines.append(
-                        OCRLine(
+                        PerceptionOCRLine(
                             text: candidate.string,
                             x: Double(rect.origin.x),
                             y: Double(rect.origin.y),
@@ -108,7 +108,7 @@ public enum OCRBridge {
     }
 
     /// Top-to-bottom, then left-to-right, with a deterministic title tiebreak.
-    public static func sorted(_ lines: [OCRLine]) -> [OCRLine] {
+    public static func sorted(_ lines: [PerceptionOCRLine]) -> [PerceptionOCRLine] {
         lines.sorted { a, b in
             if a.y != b.y { return a.y < b.y }
             if a.x != b.x { return a.x < b.x }
@@ -117,7 +117,7 @@ public enum OCRBridge {
     }
 
     /// Joins recognized lines in reading order with newlines.
-    public static func text(from lines: [OCRLine]) -> String {
+    public static func text(from lines: [PerceptionOCRLine]) -> String {
         sorted(lines)
             .map(\.text)
             .filter { !$0.isEmpty }

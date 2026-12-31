@@ -1,0 +1,81 @@
+import CoreGraphics
+
+/// Coordinate conversion between protocol/Quartz top-left screen points and
+/// AppKit bottom-left window coordinates. Conversions use the full desktop
+/// frame (the union of all screen frames) so multi-display setups round-trip.
+public enum ScreenGeometry {
+    public static func desktopFrame(_ frames: [CGRect]) -> CGRect {
+        guard var union = frames.first else { return .zero }
+        for frame in frames.dropFirst() {
+            union = union.union(frame)
+        }
+        return union
+    }
+
+    /// Global top-left screen point -> AppKit global point.
+    public static func appKitPoint(fromTopLeft point: CGPoint, desktopFrame: CGRect) -> CGPoint {
+        CGPoint(
+            x: desktopFrame.minX + point.x,
+            y: desktopFrame.maxY - point.y
+        )
+    }
+
+    /// AppKit global point -> global top-left screen point.
+    public static func topLeftPoint(fromAppKit point: CGPoint, desktopFrame: CGRect) -> CGPoint {
+        CGPoint(
+            x: point.x - desktopFrame.minX,
+            y: desktopFrame.maxY - point.y
+        )
+    }
+
+    /// Global top-left rect -> AppKit global rect.
+    public static func appKitRect(fromTopLeft rect: CGRect, desktopFrame: CGRect) -> CGRect {
+        CGRect(
+            x: desktopFrame.minX + rect.minX,
+            y: desktopFrame.maxY - rect.maxY,
+            width: rect.width,
+            height: rect.height
+        )
+    }
+
+    /// AppKit origin for a panel of `size` centered horizontally at the top
+    /// edge of `screenFrame` (full frame, not visibleFrame).
+    public static func panelOriginTopCenter(screenFrame: CGRect, size: CGSize) -> CGPoint {
+        CGPoint(
+            x: screenFrame.midX - size.width / 2,
+            y: screenFrame.maxY - size.height
+        )
+    }
+
+    /// AppKit frame origin for a cursor panel whose `hotspot` should land on
+    /// the given global top-left screen point. `hotspot` is measured from the
+    /// panel's top-left corner (the same space as the panel's drawing), so the
+    /// y offset subtracts from the panel height in AppKit's bottom-left space.
+    public static func cursorPanelOrigin(
+        topLeft point: CGPoint,
+        desktopFrame: CGRect,
+        panelSize: CGSize,
+        hotspot: CGPoint
+    ) -> CGPoint {
+        let appKit = appKitPoint(fromTopLeft: point, desktopFrame: desktopFrame)
+        return CGPoint(
+            x: appKit.x - hotspot.x,
+            y: appKit.y - (panelSize.height - hotspot.y)
+        )
+    }
+
+    /// AppKit frame for the answer card, tucked under the menu bar on the
+    /// top-right of the screen.
+    public static func answerCardOrigin(
+        screenFrame: CGRect,
+        visibleFrame: CGRect,
+        size: CGSize,
+        margin: CGFloat = 16,
+        topGap: CGFloat = 8
+    ) -> CGPoint {
+        CGPoint(
+            x: screenFrame.maxX - size.width - margin,
+            y: visibleFrame.maxY - size.height - topGap
+        )
+    }
+}

@@ -1,0 +1,301 @@
+import AppKit
+import Carbon
+import MacKit
+
+/// Carbon hot-key callback. It runs on an arbitrary thread, so it only hops
+/// to the main actor and never touches UI state directly.
+private func macHotKeyCallback(
+    _ nextHandler: EventHandlerCallRef?,
+    _ event: EventRef?,
+    _ userData: UnsafeMutableRawPointer?
+) -> OSStatus {
+    guard let userData else { return OSStatus(eventNotHandledErr) }
+    let delegate = Unmanaged<AppDelegate>.fromOpaque(userData).takeUnretainedValue()
+    Task { @MainActor in
+        delegate.handleHotKey()
+    }
+    return noErr
+}
+
+/// Menu-bar app delegate: single instance, status item, global hotkey,
+/// onboarding on first launch and the coordinator that owns the notch.
+@MainActor
+final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
+    private var coordinator: AppCoordinator?
+    private var statusItem: NSStatusItem?
+    private var sessionMenuItem: NSMenuItem?
+    private let statusMenu = NSMenu()
+    private var typedInput: TypedInputPanel?
+    private var hotKeyRef: EventHotKeyRef?
+    private var hotKeyHandlerRef: EventHandlerRef?
+
+    // MARK: - Launch and termination
+
+    func applicationWillFinishLaunching(_ notification: Notification) {
+        NSApp.setActivationPolicy(.accessory)
+    }
+
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        if activateExistingInstanceAndTerminate() { return }
+
+        let coordinator = AppCoordinator()
+        self.coordinator = coordinator
+        coordinator.start()
+
+        installMainMenu()
+        installStatusItem()
+        installHotKey()
+
+        if !UserDefaults.standard.bool(forKey: "didOnboard") {
+            OnboardingController.show()
+        }
+    }
+
+    func applicationWillTerminate(_ notification: Notification) {
+        removeHotKey()
+        coordinator?.stop()
+    }
+
+    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
+        false
+    }
+
+    /// Returns true when another copy is already running; that copy is brought
+    /// forward and this process terminates.
+    private func activateExistingInstanceAndTerminate() -> Bool {
+        guard let bundleID = Bundle.main.bundleIdentifier, !bundleID.isEmpty else {
+            return false
+        }
+        let currentPID = ProcessInfo.processInfo.processIdentifier
+        let others = NSRunningApplication.runningApplications(withBundleIdentifier: bundleID)
+            .filter { $0.processIdentifier != currentPID }
+        guard let existing = others.first else { return false }
+        existing.activate(options: [.activateAllWindows])
+        NSApp.terminate(nil)
+        return true
+    }
+
+    // MARK: - Status item and menu
+
+    private func installStatusItem() {
+        let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
+        if let button = item.button {
+            let image = NSImage(systemSymbolName: "sparkles", accessibilityDescription: "Mac")
+            image?.isTemplate = true
+            button.image = image
+            button.toolTip = "Mac"
+            button.target = self
+            button.action = #selector(statusItemClicked(_:))
+            button.sendAction(on: [.leftMouseUp, .rightMouseUp])
+        }
+        statusItem = item
+        buildStatusMenu()
+    }
+
+    private func buildStatusMenu() {
+        statusMenu.autoenablesItems = false
+        statusMenu.delegate = self
+
+        let session = NSMenuItem(
+            title: "Start Session",
+            action: #selector(toggleSessionFromMenu(_:)),
+            keyEquivalent: ""
+        )
+        session.target = self
+        statusMenu.addItem(session)
+        sessionMenuItem = session
+
+        statusMenu.addItem(.separator())
+
+        let type = NSMenuItem(
+            title: "Type to Mac…",
+            action: #selector(showTypedInput(_:)),
+            keyEquivalent: ""
+        )
+        type.target = self
+        statusMenu.addItem(type)
+
+        let settings = NSMenuItem(
+            title: "Settings…",
+            action: #selector(openSettings(_:)),
+            keyEquivalent: ","
+        )
+        settings.keyEquivalentModifierMask = [.command]
+        settings.target = self
+        statusMenu.addItem(settings)
+
+        let welcome = NSMenuItem(
+            title: "Welcome…",
+            action: #selector(openWelcome(_:)),
+            keyEquivalent: ""
+        )
+        welcome.target = self
+        statusMenu.addItem(welcome)
+
+        statusMenu.addItem(.separator())
+
+        let quit = NSMenuItem(
+            title: "Quit Mac",
+            action: #selector(quitMac(_:)),
+            keyEquivalent: "q"
+        )
+        quit.keyEquivalentModifierMask = [.command]
+        quit.target = self
+        statusMenu.addItem(quit)
+
+        updateSessionMenuItem()
+    }
+
+    private func updateSessionMenuItem() {
+        let open = coordinator?.isSessionOpen ?? false
+        sessionMenuItem?.title = open ? "Stop Session" : "Start Session"
+    }
+
+    func menuWillOpen(_ menu: NSMenu) {
+        if menu === statusMenu {
+            updateSessionMenuItem()
+        }
+    }
+
+    @objc private func statusItemClicked(_ sender: Any?) {
+        let event = NSApp.currentEvent
+        let secondary = event?.type == .rightMouseUp
+            || event?.modifierFlags.contains(.control) == true
+        if secondary {
+            showStatusMenu()
+        } else {
+            coordinator?.toggleSession()
+            updateSessionMenuItem()
+        }
+    }
+
+    /// Pops the status menu for right-click without leaving it permanently
+    /// attached, so left-click can keep toggling the session.
+    private func showStatusMenu() {
+        updateSessionMenuItem()
+        statusItem?.menu = statusMenu
+        statusItem?.button?.performClick(nil)
+        statusItem?.menu = nil
+    }
+
+    @objc private func toggleSessionFromMenu(_ sender: Any?) {
+        coordinator?.toggleSession()
+        updateSessionMenuItem()
+    }
+
+    @objc private func showTypedInput(_ sender: Any?) {
+        guard let coordinator else { return }
+        if typedInput == nil {
+            typedInput = TypedInputPanel(coordinator: coordinator)
+        }
+        typedInput?.show()
+    }
+
+    @objc private func openSettings(_ sender: Any?) {
+        NSApp.activate(ignoringOtherApps: true)
+        SettingsWindowController.show()
+    }
+
+    @objc private func openWelcome(_ sender: Any?) {
+        NSApp.activate(ignoringOtherApps: true)
+        OnboardingController.show()
+    }
+
+    @objc private func quitMac(_ sender: Any?) {
+        NSApp.terminate(nil)
+    }
+
+    // MARK: - Main menu (key equivalents while one of our windows is key)
+
+    private func installMainMenu() {
+        let mainMenu = NSMenu()
+
+        let appItem = NSMenuItem()
+        mainMenu.addItem(appItem)
+        let appMenu = NSMenu(title: "Mac")
+        let settingsItem = NSMenuItem(
+            title: "Settings…",
+            action: #selector(openSettings(_:)),
+            keyEquivalent: ","
+        )
+        settingsItem.target = self
+        appMenu.addItem(settingsItem)
+        appMenu.addItem(.separator())
+        let quitItem = NSMenuItem(
+            title: "Quit Mac",
+            action: #selector(NSApplication.terminate(_:)),
+            keyEquivalent: "q"
+        )
+        appMenu.addItem(quitItem)
+        appItem.submenu = appMenu
+
+        let editItem = NSMenuItem()
+        mainMenu.addItem(editItem)
+        let editMenu = NSMenu(title: "Edit")
+        editMenu.addItem(withTitle: "Undo", action: Selector(("undo:")), keyEquivalent: "z")
+        let redo = editMenu.addItem(withTitle: "Redo", action: Selector(("redo:")), keyEquivalent: "z")
+        redo.keyEquivalentModifierMask = [.command, .shift]
+        editMenu.addItem(.separator())
+        editMenu.addItem(withTitle: "Cut", action: #selector(NSText.cut(_:)), keyEquivalent: "x")
+        editMenu.addItem(withTitle: "Copy", action: #selector(NSText.copy(_:)), keyEquivalent: "c")
+        editMenu.addItem(withTitle: "Paste", action: #selector(NSText.paste(_:)), keyEquivalent: "v")
+        editMenu.addItem(withTitle: "Select All", action: #selector(NSText.selectAll(_:)), keyEquivalent: "a")
+        editItem.submenu = editMenu
+
+        NSApp.mainMenu = mainMenu
+    }
+
+    // MARK: - Global hotkey (Control + Option + Space)
+
+    private func installHotKey() {
+        var eventType = EventTypeSpec(
+            eventClass: OSType(kEventClassKeyboard),
+            eventKind: UInt32(kEventHotKeyPressed)
+        )
+        var handler: EventHandlerRef?
+        let userData = Unmanaged.passUnretained(self).toOpaque()
+        let installStatus = InstallEventHandler(
+            GetApplicationEventTarget(),
+            macHotKeyCallback,
+            1,
+            &eventType,
+            userData,
+            &handler
+        )
+        guard installStatus == noErr, let handler else { return }
+        hotKeyHandlerRef = handler
+
+        var hotKey: EventHotKeyRef?
+        let hotKeyID = EventHotKeyID(signature: OSType(0x4D414350), id: 1)
+        let registerStatus = RegisterEventHotKey(
+            UInt32(kVK_Space),
+            UInt32(controlKey | optionKey),
+            hotKeyID,
+            GetApplicationEventTarget(),
+            0,
+            &hotKey
+        )
+        if registerStatus == noErr, let hotKey {
+            hotKeyRef = hotKey
+        } else {
+            RemoveEventHandler(handler)
+            hotKeyHandlerRef = nil
+        }
+    }
+
+    private func removeHotKey() {
+        if let hotKeyRef {
+            UnregisterEventHotKey(hotKeyRef)
+            self.hotKeyRef = nil
+        }
+        if let hotKeyHandlerRef {
+            RemoveEventHandler(hotKeyHandlerRef)
+            self.hotKeyHandlerRef = nil
+        }
+    }
+
+    func handleHotKey() {
+        coordinator?.toggleSession()
+        updateSessionMenuItem()
+    }
+}

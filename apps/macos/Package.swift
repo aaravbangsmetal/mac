@@ -15,6 +15,9 @@ let package = Package(
         .executable(name: "MacApp", targets: ["MacApp"]),
         .executable(name: "mac-app-test", targets: ["MacAppTest"]),
     ],
+    dependencies: [
+        .package(url: "https://github.com/sparkle-project/Sparkle", from: "2.11.1"),
+    ],
     targets: [
         .target(
             name: "CMacCore",
@@ -27,7 +30,10 @@ let package = Package(
         ),
         .target(
             name: "MacKit",
-            dependencies: ["CMacCore"],
+            dependencies: [
+                "CMacCore",
+                .product(name: "Sparkle", package: "Sparkle"),
+            ],
             path: "Sources/MacKit"
         ),
         .executableTarget(

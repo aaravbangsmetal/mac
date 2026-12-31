@@ -87,3 +87,16 @@ public struct ProviderSettings: Equatable, Sendable {
         self.speakAnswers = speakAnswers
     }
 }
+
+/// Presentation bridge from tool calls (`cursor_point`, `draw_text`, `draw_mark`)
+/// to the overlay controller owned by the native shell.
+@MainActor
+public final class OverlayBridge {
+    public static let shared = OverlayBridge()
+
+    public var pointHandler: ((_ x: Double, _ y: Double, _ label: String?) -> Void)?
+    public var textHandler: ((_ text: String, _ x: Double?, _ y: Double?) -> Void)?
+    public var markHandler: ((_ arguments: [String: Any]) -> Void)?
+
+    private init() {}
+}

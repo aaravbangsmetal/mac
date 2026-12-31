@@ -14,6 +14,10 @@ case "${1:-}" in
     ;;
 esac
 
+echo "== docs"
+scripts/check-docs
+echo "ok"
+
 echo "== header sync"
 cmp -s include/mac_core.h apps/macos/Sources/CMacCore/include/mac_core.h || {
   echo "check: include/mac_core.h and apps/macos/Sources/CMacCore/include/mac_core.h differ" >&2

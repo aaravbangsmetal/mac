@@ -31,6 +31,7 @@ public final class AppCoordinator {
     @ObservationIgnored private var started = false
     @ObservationIgnored private var lineTask: Task<Void, Never>?
     @ObservationIgnored private var scheduledLine: String?
+    @ObservationIgnored private var notchHiddenByUser = false
 
     public init() {}
 
@@ -149,6 +150,13 @@ public final class AppCoordinator {
             self.core.send(["type": "user.partial", "text": text])
         }
 
+        voice.onSteer = { [weak self] text in
+            guard let self, self.started else { return }
+            let state = self.reducer.state
+            guard VoiceRouting.shouldSteer(phase: state.phase, sessionOpen: state.sessionOpen) else { return }
+            self.core.send(["type": "user.partial", "text": text])
+        }
+
         voice.onFinal = { [weak self] text in
             guard let self, self.started, self.reducer.state.sessionOpen else { return }
             self.reducer.beginTurn()
@@ -156,6 +164,23 @@ public final class AppCoordinator {
             self.publishNotch()
             self.overlay.hideCursor()
             self.core.send(["type": "user.final", "text": text, "source": "voice"])
+        }
+
+        voice.onBargeIn = { [weak self] in
+            guard let self, self.started else { return }
+            let state = self.reducer.state
+            guard VoiceRouting.shouldInterrupt(phase: state.phase, sessionOpen: state.sessionOpen) else { return }
+            self.interrupt()
+        }
+
+        voice.onCommand = { [weak self] command in
+            guard let self, self.started else { return }
+            self.handleVoiceCommand(command)
+        }
+
+        voice.onWake = { [weak self] in
+            guard let self, self.started, self.reducer.state.sessionOpen else { return }
+            self.publishNotch()
         }
 
         voice.onLevel = { [weak self] level in
@@ -182,6 +207,42 @@ public final class AppCoordinator {
         }
     }
 
+    /// Runs a local instant command without a model round trip. Errors are
+    /// ignored and nothing about the command is logged.
+    private func handleVoiceCommand(_ command: InstantCommand) {
+        switch VoiceRouting.action(for: command) {
+        case .openApp(let name):
+            let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { return }
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                _ = await self.tools.execute(name: "app_open", arguments: ["name": trimmed])
+            }
+        case .endSession:
+            endSession()
+        case .interrupt:
+            let state = reducer.state
+            guard VoiceRouting.shouldInterrupt(phase: state.phase, sessionOpen: state.sessionOpen) else { return }
+            interrupt()
+        case .hideNotch:
+            notchHiddenByUser = true
+            publishNotch()
+        case .showNotch:
+            notchHiddenByUser = false
+            publishNotch()
+        case .scroll(let direction):
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                _ = await self.tools.execute(
+                    name: "ui_scroll",
+                    arguments: ["direction": direction.rawValue]
+                )
+            }
+        case .ignore:
+            break
+        }
+    }
+
     // MARK: - Session actions
 
     /// Starts or stops a listening session.
@@ -190,6 +251,7 @@ public final class AppCoordinator {
         if reducer.state.sessionOpen {
             endSession()
         } else {
+            notchHiddenByUser = false
             reducer.markSessionStarted()
             state = reducer.state
             publishNotch()
@@ -203,6 +265,7 @@ public final class AppCoordinator {
     /// Screen memory is left as it is; it expires on its own settings.
     public func endSession() {
         voice.stop()
+        notchHiddenByUser = false
         reducer.markSessionStopped()
         state = reducer.state
         pendingConfirmationIDs.removeAll()
@@ -227,6 +290,7 @@ public final class AppCoordinator {
 
     /// Cancels the active turn (Esc, Stop button, or barge-in).
     public func interrupt() {
+        voice.stopSpeaking()
         reducer.beginInterrupt()
         state = reducer.state
         publishNotch()
@@ -244,6 +308,7 @@ public final class AppCoordinator {
 
     private func ensureSessionStarted() {
         guard !reducer.state.sessionOpen else { return }
+        notchHiddenByUser = false
         reducer.markSessionStarted()
         startPerceptionIfNeeded()
         core.send(["type": "session.start"])
@@ -379,6 +444,10 @@ public final class AppCoordinator {
 
     private func publishNotch() {
         scheduleLineClearIfNeeded()
+        if notchHiddenByUser {
+            notch.hide()
+            return
+        }
         if reducer.state.phase == .idle && !reducer.state.sessionOpen {
             notch.hide()
         } else {

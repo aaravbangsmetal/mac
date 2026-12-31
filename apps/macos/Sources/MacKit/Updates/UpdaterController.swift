@@ -106,3 +106,49 @@ extension UpdaterController {
         lastError = error.map { Self.outcomeCode(for: $0) }
     }
 }
+
+/// Pure mapping from updater state to the localized status shown in
+/// Settings › About. Kept separate from Sparkle so it can be checked without
+/// starting an updater.
+public enum UpdatePresentation {
+    public struct Status: Equatable, Sendable {
+        public let key: L10nKey
+        public let argument: String?
+
+        public init(key: L10nKey, argument: String? = nil) {
+            self.key = key
+            self.argument = argument
+        }
+    }
+
+    /// A manual check needs a validated feed URL; release builds configure one.
+    public static func canCheck(feedURL: URL?) -> Bool {
+        feedURL != nil
+    }
+
+    /// The status line to show, or nil before a configured updater has run.
+    public static func status(
+        feedURL: URL?,
+        lastCheckedAt: Date?,
+        lastError: String?,
+        availableUpdateVersion: String?,
+        lastCheckBlocked: Bool
+    ) -> Status? {
+        guard feedURL != nil else {
+            return Status(key: .aboutUpdatesUnavailable)
+        }
+        if lastCheckBlocked {
+            return Status(key: .aboutUpdatesBlocked)
+        }
+        if let lastError, !lastError.isEmpty {
+            return Status(key: .aboutUpdatesError, argument: lastError)
+        }
+        if let availableUpdateVersion, !availableUpdateVersion.isEmpty {
+            return Status(key: .aboutUpdatesAvailable, argument: availableUpdateVersion)
+        }
+        if lastCheckedAt != nil {
+            return Status(key: .aboutUpdatesUpToDate)
+        }
+        return nil
+    }
+}

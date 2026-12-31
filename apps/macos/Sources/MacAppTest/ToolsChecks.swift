@@ -488,6 +488,16 @@ enum ToolsChecks {
             ("browser_select", ["ref": 1]),
             ("browser_select", ["option": "x"]),
             ("browser_scroll", ["dy": "down"]),
+            ("browser_wait", [:]),
+            ("browser_wait", ["timeout_ms": 0, "expect_text": "Done"]),
+            ("browser_wait", ["timeout_ms": 20000, "expect_text": "Done"]),
+            ("browser_wait", ["timeout_ms": "soon", "expect_text": "Done"]),
+            ("browser_wait", ["expect_text": 5]),
+            ("browser_wait", ["expect_text": ""]),
+            ("browser_wait", ["gone_text": ""]),
+            ("browser_wait", ["expect_url_contains": ""]),
+            ("browser_wait", ["stable_ms": -1]),
+            ("browser_wait", ["stable_ms": 20000]),
             ("browser_tab_select", [:]),
             ("browser_tab_select", ["title": ""]),
             ("browser_tab_select", ["title": "Example", "app": 5]),
@@ -640,6 +650,36 @@ enum ToolsChecks {
         )
         try expectEqual(request.code, "browser_request_failed", "request failure code")
         try expect(!request.message.contains("private page text"), "request failure hides browser text")
+        try expectEqual(
+            BrowserErrorMapping.message(forCode: "page_changed"),
+            "The page changed. Take a fresh browser snapshot.",
+            "page_changed message"
+        )
+        try expectEqual(
+            BrowserErrorMapping.message(forCode: "stale_ref"),
+            "These references are from an older snapshot. Take a fresh browser snapshot.",
+            "stale_ref message"
+        )
+        try expectEqual(
+            BrowserErrorMapping.message(forCode: "protected_field"),
+            "Protected fields cannot be changed.",
+            "protected_field message"
+        )
+        try expectEqual(
+            BrowserErrorMapping.message(forCode: "element_hidden"),
+            "The element is not visible.",
+            "element_hidden message"
+        )
+        try expectEqual(
+            BrowserErrorMapping.message(forCode: "element_disabled"),
+            "The element is disabled.",
+            "element_disabled message"
+        )
+        try expectEqual(
+            BrowserErrorMapping.message(forCode: "snapshot_required"),
+            "Take a browser_snapshot before acting on the page.",
+            "snapshot_required message"
+        )
         for error in [BrowserBridgeError.encodingFailed, .invalidResponse, .decodingFailed] {
             let mapped = BrowserErrorMapping.failure(for: error)
             try expectEqual(mapped.code, "browser_request_failed", "browser bridge error code")
@@ -686,5 +726,17 @@ enum ToolsChecks {
         let scroll = await registry.execute(name: "browser_scroll", arguments: [:])
         try expect(!scroll.ok, "browser_scroll fails without a bridge")
         try expectEqual(scroll.error, "browser_bridge_unavailable", "scroll bridge error code")
+        let wait = await registry.execute(
+            name: "browser_wait",
+            arguments: ["expect_text": "Done", "timeout_ms": 500]
+        )
+        try expect(!wait.ok, "browser_wait fails without a bridge")
+        try expectEqual(wait.error, "browser_bridge_unavailable", "wait bridge error code")
+        let status = await registry.execute(name: "browser_status", arguments: [:])
+        try expect(status.ok, "browser_status always reports structured status")
+        try expectEqual(status.output["hostRunning"] as? Bool, false, "host not running without a bridge")
+        try expectEqual(status.output["connected"] as? Bool, false, "extension not connected without a bridge")
+        try expectEqual(status.output["activePage"] as? Bool, false, "no active page without a bridge")
+        try expectEqual(status.output["error"] as? String, "transport_unavailable", "status error code")
     }
 }

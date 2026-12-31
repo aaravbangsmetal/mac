@@ -20,8 +20,12 @@ pub const allow_decision: Decision = .{ .action = .allow };
 pub const ScreenMap = struct {
     gpa: Allocator,
     entries: std.ArrayList(Entry) = .empty,
+<<<<<<< HEAD
     /// Optional short-lived opaque target token from the last screen read.
     target_token: ?[]u8 = null,
+=======
+    browser_entries: std.ArrayList(BrowserEntry) = .empty,
+>>>>>>> ec212301547464dd30fa769be07d7fac479fb625
 
     pub const Entry = struct {
         id: i64,
@@ -34,6 +38,15 @@ pub const ScreenMap = struct {
         h: f64 = 0,
     };
 
+    /// One actionable element from the most recent `browser_snapshot`, keyed by
+    /// its snapshot-scoped ref. Cleared after any browser action or failed read.
+    pub const BrowserEntry = struct {
+        ref: i64,
+        name: []u8,
+        role: []u8,
+        protected: bool,
+    };
+
     pub fn init(gpa: Allocator) ScreenMap {
         return .{ .gpa = gpa };
     }
@@ -41,6 +54,7 @@ pub const ScreenMap = struct {
     pub fn deinit(self: *ScreenMap) void {
         self.clear();
         self.entries.deinit(self.gpa);
+        self.browser_entries.deinit(self.gpa);
         self.* = undefined;
     }
 
@@ -51,8 +65,20 @@ pub const ScreenMap = struct {
             if (entry.value.len > 0) self.gpa.free(entry.value);
         }
         self.entries.clearRetainingCapacity();
+<<<<<<< HEAD
         if (self.target_token) |token| self.gpa.free(token);
         self.target_token = null;
+=======
+        self.clearBrowser();
+    }
+
+    pub fn clearBrowser(self: *ScreenMap) void {
+        for (self.browser_entries.items) |entry| {
+            self.gpa.free(entry.name);
+            self.gpa.free(entry.role);
+        }
+        self.browser_entries.clearRetainingCapacity();
+>>>>>>> ec212301547464dd30fa769be07d7fac479fb625
     }
 
     pub fn clone(self: *const ScreenMap, gpa: Allocator) Allocator.Error!ScreenMap {
@@ -75,6 +101,18 @@ pub const ScreenMap = struct {
                 .y = entry.y,
                 .w = entry.w,
                 .h = entry.h,
+            });
+        }
+        try copy.browser_entries.ensureTotalCapacity(gpa, self.browser_entries.items.len);
+        for (self.browser_entries.items) |entry| {
+            const name = try gpa.dupe(u8, entry.name);
+            errdefer gpa.free(name);
+            const role = try gpa.dupe(u8, entry.role);
+            copy.browser_entries.appendAssumeCapacity(.{
+                .ref = entry.ref,
+                .name = name,
+                .role = role,
+                .protected = entry.protected,
             });
         }
         return copy;
@@ -147,7 +185,69 @@ pub const ScreenMap = struct {
         }
         return null;
     }
+
+    /// Replaces browser element names from a successful `browser_snapshot`
+    /// result. On a malformed result the browser map is left empty so old refs
+    /// cannot be reused. Returns false only when the JSON could not be parsed.
+    pub fn updateFromBrowserOutput(self: *ScreenMap, output_json: []const u8) bool {
+        self.clearBrowser();
+        const gpa = self.gpa;
+        const parsed = std.json.parseFromSlice(std.json.Value, gpa, output_json, .{}) catch return false;
+        defer parsed.deinit();
+        const obj = switch (parsed.value) {
+            .object => |o| o,
+            else => return false,
+        };
+        const elements = obj.get("elements") orelse return true;
+        const array = switch (elements) {
+            .array => |a| a,
+            else => return true,
+        };
+        for (array.items) |item| {
+            const el = switch (item) {
+                .object => |o| o,
+                else => continue,
+            };
+            const ref = jsonInt(el.get("ref")) orelse continue;
+            if (ref < 1) continue;
+            const name_src = jsonString(el.get("name")) orelse "";
+            const role_src = jsonString(el.get("role")) orelse "";
+            const secure = jsonBool(el.get("secure")) orelse false;
+            const protected_src = jsonBool(el.get("protected")) orelse false;
+            const name = gpa.dupe(u8, name_src) catch return false;
+            const role = gpa.dupe(u8, role_src) catch {
+                gpa.free(name);
+                return false;
+            };
+            self.browser_entries.append(gpa, .{
+                .ref = ref,
+                .name = name,
+                .role = role,
+                .protected = secure or protected_src,
+            }) catch {
+                gpa.free(name);
+                gpa.free(role);
+                return false;
+            };
+        }
+        return true;
+    }
+
+    pub fn browserEntryForRef(self: *const ScreenMap, ref: i64) ?BrowserEntry {
+        for (self.browser_entries.items) |entry| {
+            if (entry.ref == ref) return entry;
+        }
+        return null;
+    }
 };
+
+fn jsonBool(v: ?std.json.Value) ?bool {
+    const value = v orelse return null;
+    return switch (value) {
+        .bool => |b| b,
+        else => null,
+    };
+}
 
 fn jsonString(v: ?std.json.Value) ?[]const u8 {
     const value = v orelse return null;
@@ -339,6 +439,7 @@ pub fn evaluate(name: []const u8, arguments_json: []const u8, screen: *const Scr
         return allow_decision;
     }
 
+<<<<<<< HEAD
     if (std.mem.eql(u8, name, "file_copy")) {
         const reason = if (obj) |o| blk: {
             if (jsonString(o.get("mode"))) |mode| {
@@ -347,6 +448,49 @@ pub fn evaluate(name: []const u8, arguments_json: []const u8, screen: *const Scr
             break :blk "Copy files";
         } else "Copy or move files";
         return .{ .action = .ask, .reason = reason };
+=======
+    const is_browser_target = std.mem.eql(u8, name, "browser_click") or
+        std.mem.eql(u8, name, "browser_select") or
+        std.mem.eql(u8, name, "browser_focus");
+    if (is_browser_target) {
+        const fresh: Decision = .{
+            .action = .deny,
+            .reason = "Read the browser page and choose a labeled control by ref.",
+        };
+        const browser_args = obj orelse return fresh;
+        const ref = jsonInt(browser_args.get("ref")) orelse return fresh;
+        if (ref < 1) return fresh;
+        const entry = screen.browserEntryForRef(ref) orelse return fresh;
+        if (entry.protected) {
+            return .{ .action = .ask, .reason = "Interact with a protected browser field" };
+        }
+        if (!std.mem.eql(u8, name, "browser_focus") and titleHasKeyword(entry.name, &ask_click_keywords)) {
+            return .{ .action = .ask, .reason = "Press a browser control that may send, delete or pay" };
+        }
+        return allow_decision;
+    }
+
+    if (std.mem.eql(u8, name, "browser_type")) {
+        const browser_args = obj orelse return .{
+            .action = .deny,
+            .reason = "Read the browser page before typing.",
+        };
+        if (browser_args.get("ref")) |raw_ref| {
+            if (raw_ref != .null) {
+                const fresh: Decision = .{
+                    .action = .deny,
+                    .reason = "Read the browser page and choose a labeled field by ref.",
+                };
+                const ref = jsonInt(raw_ref) orelse return fresh;
+                if (ref < 1) return fresh;
+                const entry = screen.browserEntryForRef(ref) orelse return fresh;
+                if (entry.protected or titleHasKeyword(entry.name, &ask_field_keywords)) {
+                    return .{ .action = .ask, .reason = "Type into a password or secret field" };
+                }
+            }
+        }
+        return allow_decision;
+>>>>>>> ec212301547464dd30fa769be07d7fac479fb625
     }
 
     if (std.mem.eql(u8, name, "mcp_call")) {
@@ -561,6 +705,20 @@ fn testMap() !ScreenMap {
     return map;
 }
 
+fn browserElements() []const u8 {
+    return
+    \\{"url":"https://example.com","title":"Example","tabId":7,"documentId":"doc-1","snapshotId":2,"elements":[
+    \\ {"ref":1,"role":"button","name":"Send"},
+    \\ {"ref":2,"role":"button","name":"Cancel"},
+    \\ {"ref":3,"role":"select","name":"Categories"},
+    \\ {"ref":4,"role":"password field","name":"Password","secure":true,"protected":true},
+    \\ {"ref":5,"role":"text field","name":"API Key"},
+    \\ {"ref":6,"role":"text field","name":"One-time code","protected":true},
+    \\ {"ref":7,"role":"button","name":"Sender"}
+    \\]}
+    ;
+}
+
 test "gate allows ordinary actions" {
     var map = try testMap();
     defer map.deinit();
@@ -578,10 +736,14 @@ test "gate allows ordinary actions" {
     try std.testing.expectEqual(Action.allow, evaluate("screen_zoom", "{\"x\":0,\"y\":0,\"w\":10,\"h\":10}", &map).action);
     try std.testing.expectEqual(Action.allow, evaluate("context_digest", "{}", &map).action);
     try std.testing.expectEqual(Action.allow, evaluate("browser_snapshot", "{}", &map).action);
-    try std.testing.expectEqual(Action.allow, evaluate("browser_click", "{\"ref\":1}", &map).action);
-    try std.testing.expectEqual(Action.allow, evaluate("browser_focus", "{\"ref\":1}", &map).action);
-    try std.testing.expectEqual(Action.allow, evaluate("browser_type", "{\"ref\":1,\"text\":\"hi\"}", &map).action);
-    try std.testing.expectEqual(Action.allow, evaluate("browser_select", "{\"ref\":1,\"option\":\"x\"}", &map).action);
+    try std.testing.expectEqual(Action.allow, evaluate("browser_wait", "{\"expect_text\":\"Done\"}", &map).action);
+    try std.testing.expectEqual(Action.allow, evaluate("browser_status", "{}", &map).action);
+    try std.testing.expect(map.updateFromBrowserOutput(browserElements()));
+    try std.testing.expectEqual(Action.allow, evaluate("browser_click", "{\"ref\":2}", &map).action);
+    try std.testing.expectEqual(Action.allow, evaluate("browser_focus", "{\"ref\":2}", &map).action);
+    try std.testing.expectEqual(Action.allow, evaluate("browser_type", "{\"ref\":2,\"text\":\"hi\"}", &map).action);
+    try std.testing.expectEqual(Action.allow, evaluate("browser_type", "{\"text\":\"hi\"}", &map).action);
+    try std.testing.expectEqual(Action.allow, evaluate("browser_select", "{\"ref\":3,\"option\":\"x\"}", &map).action);
     try std.testing.expectEqual(Action.allow, evaluate("browser_scroll", "{}", &map).action);
     try std.testing.expectEqual(Action.allow, evaluate("browser_tabs", "{}", &map).action);
     try std.testing.expectEqual(Action.allow, evaluate("browser_tab_select", "{\"title\":\"x\"}", &map).action);
@@ -703,6 +865,89 @@ test "gate asks for dangerous buttons and protected fields" {
     try std.testing.expect(!titleHasKeyword("Senders", &ask_click_keywords));
     try std.testing.expect(titleHasKeyword("Passcode", &ask_field_keywords));
     try std.testing.expect(titleHasKeyword("Secret token", &ask_field_keywords));
+}
+
+test "gate asks for dangerous browser controls and protected fields" {
+    var map = try testMap();
+    defer map.deinit();
+    try std.testing.expect(map.updateFromBrowserOutput(browserElements()));
+
+    try std.testing.expectEqual(Action.ask, evaluate("browser_click", "{\"ref\":1}", &map).action); // Send
+    try std.testing.expectEqual(Action.ask, evaluate("browser_select", "{\"ref\":1,\"option\":\"x\"}", &map).action);
+    try std.testing.expectEqual(Action.allow, evaluate("browser_click", "{\"ref\":7}", &map).action); // Sender
+    try std.testing.expectEqual(Action.allow, evaluate("browser_focus", "{\"ref\":1}", &map).action); // focus is not activation
+    try std.testing.expectEqual(Action.ask, evaluate("browser_focus", "{\"ref\":4}", &map).action); // protected field
+    try std.testing.expectEqual(Action.ask, evaluate("browser_click", "{\"ref\":4}", &map).action);
+    try std.testing.expectEqual(Action.ask, evaluate("browser_type", "{\"ref\":4,\"text\":\"x\"}", &map).action);
+    try std.testing.expectEqual(Action.ask, evaluate("browser_type", "{\"ref\":5,\"text\":\"x\"}", &map).action); // API Key by name
+    try std.testing.expectEqual(Action.ask, evaluate("browser_type", "{\"ref\":6,\"text\":\"x\"}", &map).action); // protected flag
+    try std.testing.expectEqual(Action.allow, evaluate("browser_type", "{\"ref\":2,\"text\":\"x\"}", &map).action);
+    try std.testing.expectEqualStrings(
+        "Press a browser control that may send, delete or pay",
+        evaluate("browser_click", "{\"ref\":1}", &map).reason,
+    );
+    try std.testing.expectEqualStrings(
+        "Type into a password or secret field",
+        evaluate("browser_type", "{\"ref\":6,\"text\":\"x\"}", &map).reason,
+    );
+}
+
+test "gate denies browser target actions without a fresh snapshot" {
+    var map = try testMap();
+    defer map.deinit();
+    const denied_arguments = [_][]const u8{
+        "{}",
+        "[]",
+        "{\"ref\":0}",
+        "{\"ref\":\"2\"}",
+        "{\"ref\":2}",
+    };
+    for ([_][]const u8{ "browser_click", "browser_focus", "browser_select" }) |name| {
+        for (denied_arguments) |args| {
+            const decision = evaluate(name, args, &map);
+            try std.testing.expectEqual(Action.deny, decision.action);
+            try std.testing.expect(decision.reason.len > 0);
+        }
+    }
+    for ([_][]const u8{
+        "browser_type", "browser_scroll", "browser_wait", "browser_status",
+    }) |name| {
+        try std.testing.expectEqual(Action.allow, evaluate(name, "{\"text\":\"hi\"}", &map).action);
+    }
+
+    try std.testing.expect(map.updateFromBrowserOutput(browserElements()));
+    try std.testing.expectEqual(Action.allow, evaluate("browser_click", "{\"ref\":2}", &map).action);
+    // Any successful browser action invalidates old refs until the next snapshot.
+    map.clearBrowser();
+    try std.testing.expectEqual(Action.deny, evaluate("browser_click", "{\"ref\":2}", &map).action);
+    try std.testing.expectEqual(Action.deny, evaluate("browser_type", "{\"ref\":2,\"text\":\"x\"}", &map).action);
+    try std.testing.expectEqual(Action.allow, evaluate("browser_type", "{\"text\":\"x\"}", &map).action);
+}
+
+test "browser map updates, clones and clears with screen map" {
+    const gpa = std.testing.allocator;
+    var map = try testMap();
+    defer map.deinit();
+    try std.testing.expect(map.updateFromBrowserOutput(browserElements()));
+    try std.testing.expectEqualStrings("Send", map.browserEntryForRef(1).?.name);
+    try std.testing.expect(map.browserEntryForRef(4).?.protected);
+    try std.testing.expect(map.browserEntryForRef(99) == null);
+
+    var copy = try map.clone(gpa);
+    defer copy.deinit();
+    try std.testing.expectEqualStrings("API Key", copy.browserEntryForRef(5).?.name);
+    try std.testing.expectEqualStrings("Send", copy.titleForTarget("#1").?);
+
+    try std.testing.expect(!map.updateFromBrowserOutput("not json"));
+    try std.testing.expect(map.browserEntryForRef(1) == null);
+    try std.testing.expectEqual(@as(usize, 0), map.browser_entries.items.len);
+    // A malformed browser read must not erase native screen refs.
+    try std.testing.expectEqualStrings("Send", map.titleForTarget("#1").?);
+
+    try std.testing.expect(map.updateFromBrowserOutput(browserElements()));
+    map.clear();
+    try std.testing.expect(map.browserEntryForRef(1) == null);
+    try std.testing.expect(map.titleForTarget("#1") == null);
 }
 
 test "gate denies clicks and presses without a labeled numbered target" {

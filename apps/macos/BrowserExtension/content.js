@@ -4,6 +4,10 @@
  * Runs in an isolated world. It reads a compact DOM snapshot and performs a
  * few bounded actions on elements referenced by the most recent snapshot.
  * Page text is data, never code: nothing here evaluates strings as script.
+ *
+ * Every snapshot carries an opaque documentId (fresh for each document load)
+ * and a snapshotId (incremented per snapshot and after every action). Actions
+ * must name the exact tab, document and snapshot they were planned against.
  */
 (() => {
     "use strict";
@@ -18,6 +22,7 @@
     const MAX_NAME = 80;
     const MAX_VALUE = 200;
     const MAX_SELECTION = 500;
+    const WAIT_POLL_MS = 100;
 
     const ACTIONABLE_SELECTOR = [
         "button",
@@ -34,11 +39,34 @@
 
     const TEXT_INPUT_TYPES = new Set(["text", "search", "email", "url", "tel"]);
     const BUTTON_INPUT_TYPES = new Set(["submit", "button", "reset", "image"]);
+    const PROTECTED_AUTOCOMPLETE = new Set(["current-password", "new-password", "one-time-code"]);
     const SKIP_ANCESTORS = "script,style,noscript,template";
 
-    // Elements addressed by the most recent snapshot. A new snapshot replaces
-    // the map, so refs from an older snapshot are rejected as unknown.
+    // Elements addressed by the most recent snapshot. The map is cleared when
+    // a new snapshot is taken and after every action, so old refs are rejected.
     let refs = new Map();
+    let snapshotId = 0;
+    const documentId = createDocumentId();
+
+    function createDocumentId() {
+        try {
+            if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
+                return crypto.randomUUID();
+            }
+        } catch (_) {
+            // Fall through to getRandomValues or the timestamp fallback.
+        }
+        try {
+            if (typeof crypto !== "undefined" && typeof crypto.getRandomValues === "function") {
+                const bytes = new Uint8Array(16);
+                crypto.getRandomValues(bytes);
+                return Array.from(bytes, (byte) => byte.toString(16).padStart(2, "0")).join("");
+            }
+        } catch (_) {
+            // Fall through to the timestamp fallback.
+        }
+        return "doc-" + Date.now().toString(36) + "-" + Math.random().toString(36).slice(2);
+    }
 
     function bridgeError(code, message) {
         const error = new Error(message);
@@ -219,11 +247,27 @@
         return "control";
     }
 
-    function valueFor(el, tag, type) {
+    function isSecureInput(tag, type) {
+        return tag === "input" && type === "password";
+    }
+
+    function isProtectedElement(el, tag, type) {
+        if (isSecureInput(tag, type)) {
+            return true;
+        }
+        const autocomplete = (el.getAttribute("autocomplete") || "").trim().toLowerCase();
+        if (!autocomplete) {
+            return false;
+        }
+        return autocomplete.split(/\s+/).some((token) => PROTECTED_AUTOCOMPLETE.has(token));
+    }
+
+    // Never reads the value of a password or otherwise protected field.
+    function valueFor(el, tag, type, protectedField) {
+        if (protectedField) {
+            return {};
+        }
         if (tag === "input") {
-            if (type === "password") {
-                return { value: undefined, secure: true };
-            }
             if (type === "checkbox" || type === "radio") {
                 return { value: el.checked ? "checked" : "unchecked" };
             }
@@ -243,6 +287,26 @@
         return {};
     }
 
+    function describeElement(el) {
+        const tag = el.tagName ? el.tagName.toLowerCase() : "";
+        let type;
+        if (tag === "input") {
+            type = inputType(el);
+        } else if (tag === "button") {
+            const raw = (el.getAttribute("type") || "submit").trim().toLowerCase();
+            type = raw || "submit";
+        }
+        const rect = elementRect(el);
+        const visible = isElementVisible(el, rect);
+        const role = elementRole(el, tag, type || "");
+        const name = accessibleName(el, tag, type || "");
+        const secure = isSecureInput(tag, type || "");
+        const protectedField = isProtectedElement(el, tag, type || "");
+        const disabled = isElementDisabled(el);
+        const { value } = valueFor(el, tag, type || "", protectedField);
+        return { tag, type, rect, visible, role, name, secure, protected: protectedField, disabled, value };
+    }
+
     function takeSnapshot() {
         const elements = [];
         const nextRefs = new Map();
@@ -258,46 +322,42 @@
                 continue;
             }
             const tag = el.tagName.toLowerCase();
-            let type;
-            if (tag === "input") {
-                type = inputType(el);
-                if (type === "hidden") {
-                    continue;
-                }
-            } else if (tag === "button") {
-                const raw = (el.getAttribute("type") || "submit").trim().toLowerCase();
-                type = raw || "submit";
+            if (tag === "input" && inputType(el) === "hidden") {
+                continue;
             }
-
-            const rect = elementRect(el);
-            const visible = isElementVisible(el, rect);
-            const role = elementRole(el, tag, type || "");
-            const name = accessibleName(el, tag, type || "");
-            const { value, secure } = valueFor(el, tag, type || "");
+            const info = describeElement(el);
 
             nextRef += 1;
             const entry = {
                 ref: nextRef,
-                role,
-                name,
-                rect,
-                visible,
-                disabled: isElementDisabled(el),
-                tag,
+                role: info.role,
+                name: info.name,
+                rect: info.rect,
+                visible: info.visible,
+                enabled: !info.disabled,
+                tag: info.tag,
+                secure: info.secure,
             };
-            if (value !== undefined) {
-                entry.value = value;
+            if (info.value !== undefined) {
+                entry.value = info.value;
             }
-            if (type !== undefined) {
-                entry.type = type;
+            if (info.type !== undefined) {
+                entry.type = info.type;
             }
-            if (secure === true) {
-                entry.secure = true;
+            if (info.protected) {
+                entry.protected = true;
             }
             elements.push(entry);
-            nextRefs.set(nextRef, el);
+            nextRefs.set(nextRef, {
+                el,
+                role: info.role,
+                name: info.name,
+                secure: info.secure,
+                protected: info.protected,
+            });
         }
 
+        snapshotId += 1;
         refs = nextRefs;
 
         const body = document.body || document.documentElement;
@@ -310,6 +370,8 @@
         }
 
         return {
+            snapshotId,
+            documentId,
             url: String(window.location.href || ""),
             title: collapse(document.title || "", 300),
             viewport: {
@@ -325,26 +387,72 @@
         };
     }
 
-    function resolveRef(params, options) {
+    // Validates the identity an action was planned against. Document mismatch
+    // (reload or navigation) is page_changed; snapshot mismatch or a cleared
+    // ref map is stale_ref. Both force a fresh snapshot.
+    function expectedIdentity(params, options) {
         const settings = options || {};
-        const ref = params ? params.ref : undefined;
-        if (typeof ref !== "number" || !Number.isInteger(ref) || ref < 1) {
-            throw bridgeError("bad_params", "A numeric ref from the latest snapshot is required.");
+        const expected = params && params.expected;
+        if (!expected || typeof expected !== "object" || Array.isArray(expected)) {
+            throw bridgeError("bad_params", "An expected tab, document and snapshot identity is required.");
         }
-        const el = refs.get(ref);
-        if (!el) {
-            throw bridgeError("unknown_ref", "Unknown element ref. Take a new snapshot first.");
+        if (typeof expected.tabId !== "number" || !Number.isInteger(expected.tabId)) {
+            throw bridgeError("bad_params", "expected.tabId is required.");
         }
+        if (typeof expected.documentId !== "string" || !expected.documentId) {
+            throw bridgeError("bad_params", "expected.documentId is required.");
+        }
+        if (typeof expected.snapshotId !== "number" || !Number.isInteger(expected.snapshotId) || expected.snapshotId < 0) {
+            throw bridgeError("bad_params", "expected.snapshotId is required.");
+        }
+        if (expected.documentId !== documentId) {
+            throw bridgeError("page_changed", "The page changed. Take a fresh browser snapshot.");
+        }
+        if (expected.snapshotId !== snapshotId) {
+            throw bridgeError("stale_ref", "These references are from an older snapshot. Take a fresh browser snapshot.");
+        }
+        let ref = expected.ref;
+        if (settings.requireRef) {
+            if (typeof ref !== "number" || !Number.isInteger(ref) || ref < 1) {
+                throw bridgeError("bad_params", "A numeric ref from the latest snapshot is required.");
+            }
+        } else if (ref !== undefined && ref !== null) {
+            if (typeof ref !== "number" || !Number.isInteger(ref) || ref < 1) {
+                throw bridgeError("bad_params", "ref must be a positive integer.");
+            }
+        } else {
+            ref = undefined;
+        }
+        return { ref };
+    }
+
+    // Rechecks the snapshot stereotype (role and visible name), protected
+    // state, enabled state and visibility immediately before acting.
+    function resolveTarget(params, options) {
+        const settings = options || {};
+        const { ref } = expectedIdentity(params, { requireRef: true });
+        const stored = refs.get(ref);
+        if (!stored) {
+            throw bridgeError("unknown_ref", "Unknown element ref. Take a fresh snapshot.");
+        }
+        const el = stored.el;
         if (!el.isConnected) {
-            throw bridgeError("stale_ref", "The element is no longer on the page. Take a new snapshot.");
+            throw bridgeError("stale_ref", "The element is no longer on the page. Take a fresh snapshot.");
         }
-        if (settings.rejectDisabled && isElementDisabled(el)) {
+        const info = describeElement(el);
+        if (settings.matchName !== false && (info.role !== stored.role || info.name !== stored.name)) {
+            throw bridgeError("stale_ref", "The element changed since the snapshot. Take a fresh snapshot.");
+        }
+        if (info.protected || stored.protected || info.secure || stored.secure) {
+            throw bridgeError("protected_field", "Protected fields cannot be changed.");
+        }
+        if (info.disabled) {
             throw bridgeError("element_disabled", "The element is disabled.");
         }
-        if (!isElementVisible(el, elementRect(el))) {
-            throw bridgeError("element_not_visible", "The element is not visible.");
+        if (!info.visible) {
+            throw bridgeError("element_hidden", "The element is not visible.");
         }
-        return el;
+        return { el, info, ref };
     }
 
     function bringIntoView(el) {
@@ -375,26 +483,105 @@
         return document.activeElement === el || el.contains(document.activeElement);
     }
 
-    function clickElement(params) {
-        const ref = params ? params.ref : undefined;
-        const el = resolveRef(params, { rejectDisabled: true });
+    function actionText() {
+        const body = document.body || document.documentElement;
+        return body ? String(body.innerText || body.textContent || "") : "";
+    }
+
+    function observeMutations() {
+        let changed = false;
+        let observer = null;
+        if (typeof MutationObserver === "function" && document.documentElement) {
+            try {
+                observer = new MutationObserver(() => {
+                    changed = true;
+                });
+                observer.observe(document.documentElement, {
+                    subtree: true,
+                    childList: true,
+                    attributes: true,
+                    characterData: true,
+                });
+            } catch (_) {
+                observer = null;
+            }
+        }
+        return {
+            didChange: () => changed,
+            stop: () => {
+                if (observer) {
+                    observer.disconnect();
+                }
+            },
+        };
+    }
+
+    function nextMutationTurn() {
+        return new Promise((resolve) => {
+            if (typeof queueMicrotask === "function") {
+                queueMicrotask(() => queueMicrotask(resolve));
+            } else {
+                Promise.resolve().then(() => Promise.resolve().then(resolve));
+            }
+        });
+    }
+
+    // Every action returns an observation with a bumped snapshotId and an empty
+    // ref map: the model must read the page again before the next action.
+    function finishAction(changed, extra) {
+        refs = new Map();
+        snapshotId += 1;
+        const output = {
+            changed: changed === true,
+            snapshotId,
+            documentId,
+            url: String(window.location.href || ""),
+            title: collapse(document.title || "", 300),
+        };
+        if (extra) {
+            Object.assign(output, extra);
+        }
+        return output;
+    }
+
+    async function clickElement(params) {
+        const { el, ref } = resolveTarget(params);
+        const beforeActive = document.activeElement;
+        const beforeURL = String(window.location.href || "");
+        const beforeValue = typeof el.value === "boolean" || typeof el.value === "string" ? el.value : null;
+        const beforeChecked = typeof el.checked === "boolean" ? el.checked : null;
+        const beforeText = el.textContent;
+        const mutations = observeMutations();
         bringIntoView(el);
         if (!isElementVisible(el, elementRect(el))) {
-            throw bridgeError("element_not_visible", "The element is not visible.");
+            mutations.stop();
+            throw bridgeError("element_hidden", "The element is not visible.");
         }
-        if (typeof el.click === "function") {
-            el.click();
-        } else {
-            el.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true, view: window }));
+        try {
+            if (typeof el.click === "function") {
+                el.click();
+            } else {
+                el.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true, view: window }));
+            }
+            await nextMutationTurn();
+        } finally {
+            mutations.stop();
         }
-        return { clicked: true, ref };
+        const changed = mutations.didChange()
+            || document.activeElement !== beforeActive
+            || String(window.location.href || "") !== beforeURL
+            || (typeof el.value === "boolean" || typeof el.value === "string" ? el.value : null) !== beforeValue
+            || (typeof el.checked === "boolean" ? el.checked : null) !== beforeChecked
+            || el.textContent !== beforeText;
+        return finishAction(changed, { ref });
     }
 
     function focusCommand(params) {
-        const ref = params ? params.ref : undefined;
-        const el = resolveRef(params, { rejectDisabled: true });
+        const { el, ref } = resolveTarget(params);
+        const before = document.activeElement;
         const focused = focusElement(el, false);
-        return { focused, ref };
+        const changed = focused && before !== el;
+        return finishAction(changed, { focused, ref });
     }
 
     function dispatchInputEvents(el, text) {
@@ -448,6 +635,24 @@
         dispatchInputEvents(el, text);
     }
 
+    function focusedEditableTarget() {
+        const el = document.activeElement;
+        if (!el || el === document.body || el === document.documentElement) {
+            throw bridgeError("no_focus", "No editable element is focused.");
+        }
+        const info = describeElement(el);
+        if (info.protected || info.secure) {
+            throw bridgeError("protected_field", "Protected fields cannot be changed.");
+        }
+        if (info.disabled) {
+            throw bridgeError("element_disabled", "The focused element is disabled.");
+        }
+        if (!info.visible) {
+            throw bridgeError("element_hidden", "The focused element is not visible.");
+        }
+        return { el, info };
+    }
+
     function typeText(params) {
         if (!params || typeof params.text !== "string") {
             throw bridgeError("bad_params", "text must be a string.");
@@ -455,39 +660,39 @@
         const text = params.text;
         const replace = params.replace === true;
         let el;
+        let ref;
 
-        if (params.ref === undefined || params.ref === null) {
-            el = document.activeElement;
-            if (!el || el === document.body || el === document.documentElement) {
-                throw bridgeError("no_focus", "No editable element is focused.");
-            }
-            if (!isElementVisible(el, elementRect(el))) {
-                throw bridgeError("element_not_visible", "The focused element is not visible.");
-            }
-            if (isElementDisabled(el)) {
-                throw bridgeError("element_disabled", "The focused element is disabled.");
-            }
+        if (!params.expected || params.expected.ref === undefined || params.expected.ref === null) {
+            expectedIdentity(params, { requireRef: false });
+            el = focusedEditableTarget().el;
         } else {
-            el = resolveRef(params, { rejectDisabled: true });
+            const target = resolveTarget(params);
+            el = target.el;
+            ref = target.ref;
         }
 
         const tag = el.tagName ? el.tagName.toLowerCase() : "";
         if (tag === "input") {
             const type = inputType(el);
-            if (type === "password") {
-                throw bridgeError("secure_field", "Password fields are never typed into.");
+            if (type === "password" || isProtectedElement(el, tag, type)) {
+                throw bridgeError("protected_field", "Protected fields cannot be changed.");
             }
             if (!TEXT_INPUT_TYPES.has(type)) {
                 throw bridgeError("unsupported_element", "This input does not accept text.");
             }
+            const before = typeof el.value === "string" ? el.value : "";
             writeToTextField(el, text, replace, window.HTMLInputElement.prototype);
-            return { typed: true };
+            const changed = (typeof el.value === "string" ? el.value : "") !== before;
+            return finishAction(changed, ref === undefined ? {} : { ref });
         }
         if (tag === "textarea") {
+            const before = typeof el.value === "string" ? el.value : "";
             writeToTextField(el, text, replace, window.HTMLTextAreaElement.prototype);
-            return { typed: true };
+            const changed = (typeof el.value === "string" ? el.value : "") !== before;
+            return finishAction(changed, ref === undefined ? {} : { ref });
         }
         if (el.isContentEditable) {
+            const before = el.textContent || "";
             focusElement(el, true);
             const selection = window.getSelection();
             if (selection) {
@@ -513,13 +718,14 @@
                 }
                 dispatchInputEvents(el, text);
             }
-            return { typed: true };
+            const changed = (el.textContent || "") !== before;
+            return finishAction(changed, ref === undefined ? {} : { ref });
         }
         throw bridgeError("unsupported_element", "This element does not accept text.");
     }
 
     function selectOption(params) {
-        const el = resolveRef(params, { rejectDisabled: true });
+        const { el, ref } = resolveTarget(params);
         if (!el.tagName || el.tagName.toLowerCase() !== "select") {
             throw bridgeError("unsupported_element", "This element is not a select.");
         }
@@ -547,20 +753,177 @@
         if (chosen.disabled) {
             throw bridgeError("element_disabled", "The option is disabled.");
         }
+        const before = typeof el.value === "string" ? el.value : "";
         setNativeValue(el, window.HTMLSelectElement.prototype, chosen.value);
         chosen.selected = true;
         el.dispatchEvent(new Event("input", { bubbles: true }));
         el.dispatchEvent(new Event("change", { bubbles: true }));
-        return { selected: true };
+        const changed = (typeof el.value === "string" ? el.value : "") !== before;
+        return finishAction(changed, { ref });
     }
 
     function scrollPage(params) {
+        expectedIdentity(params, { requireRef: false });
         const dx = params && typeof params.dx === "number" && Number.isFinite(params.dx) ? params.dx : 0;
         const dy = params && typeof params.dy === "number" && Number.isFinite(params.dy) ? params.dy : 0;
+        const beforeX = Math.round(window.scrollX || 0);
+        const beforeY = Math.round(window.scrollY || 0);
         window.scrollBy(dx, dy);
+        const scrollX = Math.round(window.scrollX || 0);
+        const scrollY = Math.round(window.scrollY || 0);
+        const changed = scrollX !== beforeX || scrollY !== beforeY;
+        return finishAction(changed, { scrollX, scrollY });
+    }
+
+    function waitResult(status, waitedMs) {
         return {
-            scrollX: Math.round(window.scrollX || 0),
-            scrollY: Math.round(window.scrollY || 0),
+            status,
+            waited_ms: Math.max(0, Math.round(waitedMs)),
+            documentId,
+            snapshotId,
+            url: String(window.location.href || ""),
+            title: collapse(document.title || "", 300),
+        };
+    }
+
+    function waitConditionsMet(params) {
+        let hasCondition = false;
+        if (typeof params.expect_text === "string" && params.expect_text.length > 0) {
+            hasCondition = true;
+            if (!actionText().toLowerCase().includes(params.expect_text.toLowerCase())) {
+                return { met: false, hasCondition };
+            }
+        }
+        if (typeof params.gone_text === "string" && params.gone_text.length > 0) {
+            hasCondition = true;
+            if (actionText().toLowerCase().includes(params.gone_text.toLowerCase())) {
+                return { met: false, hasCondition };
+            }
+        }
+        if (typeof params.expect_url_contains === "string" && params.expect_url_contains.length > 0) {
+            hasCondition = true;
+            if (!String(window.location.href || "").includes(params.expect_url_contains)) {
+                return { met: false, hasCondition };
+            }
+        }
+        return { met: true, hasCondition };
+    }
+
+    // Bounded in-page wait. Used by background.js for browser_wait; resolves
+    // satisfied, timed_out or page_changed. Reloads unload this script, which
+    // background.js observes as a closed message port.
+    function waitCommand(params) {
+        return new Promise((resolve) => {
+            const expected = params && params.expected && typeof params.expected === "object" ? params.expected : null;
+            if (expected && typeof expected.documentId === "string" && expected.documentId !== documentId) {
+                resolve(waitResult("page_changed", 0));
+                return;
+            }
+            const stableMs = typeof params.stable_ms === "number" && Number.isFinite(params.stable_ms)
+                ? Math.max(0, Math.min(10000, Math.round(params.stable_ms)))
+                : 0;
+            const chunkTimeout = typeof params.timeout_ms === "number" && Number.isFinite(params.timeout_ms)
+                ? Math.max(50, Math.min(10000, Math.round(params.timeout_ms)))
+                : 500;
+            const started = Date.now();
+            let finished = false;
+            let timer = null;
+            let observer = null;
+            let satisfiedSince = null;
+            let stableSignature = null;
+            let stableSince = null;
+
+            function cleanup() {
+                if (timer !== null) {
+                    clearTimeout(timer);
+                    timer = null;
+                }
+                if (observer) {
+                    observer.disconnect();
+                    observer = null;
+                }
+            }
+
+            function finish(status) {
+                if (finished) {
+                    return;
+                }
+                finished = true;
+                cleanup();
+                resolve(waitResult(status, Date.now() - started));
+            }
+
+            function pageSignature() {
+                return String(window.location.href || "") + "\n" + actionText();
+            }
+
+            function check() {
+                if (finished) {
+                    return;
+                }
+                const now = Date.now();
+                const { met, hasCondition } = waitConditionsMet(params || {});
+                if (hasCondition) {
+                    if (met) {
+                        if (stableMs <= 0) {
+                            finish("satisfied");
+                            return;
+                        }
+                        if (satisfiedSince === null) {
+                            satisfiedSince = now;
+                        }
+                        if (now - satisfiedSince >= stableMs) {
+                            finish("satisfied");
+                            return;
+                        }
+                    } else {
+                        satisfiedSince = null;
+                    }
+                } else if (stableMs > 0) {
+                    const signature = pageSignature();
+                    if (stableSignature === null || signature !== stableSignature) {
+                        stableSignature = signature;
+                        stableSince = now;
+                    }
+                    if (stableSince !== null && now - stableSince >= stableMs) {
+                        finish("satisfied");
+                        return;
+                    }
+                } else {
+                    finish("satisfied");
+                    return;
+                }
+                const elapsed = now - started;
+                if (elapsed >= chunkTimeout) {
+                    finish("timed_out");
+                    return;
+                }
+                timer = setTimeout(check, Math.min(WAIT_POLL_MS, Math.max(10, chunkTimeout - elapsed)));
+            }
+
+            if (typeof MutationObserver === "function" && document.documentElement) {
+                try {
+                    observer = new MutationObserver(() => {});
+                    observer.observe(document.documentElement, {
+                        subtree: true,
+                        childList: true,
+                        attributes: true,
+                        characterData: true,
+                    });
+                } catch (_) {
+                    observer = null;
+                }
+            }
+            check();
+        });
+    }
+
+    function statusCommand() {
+        return {
+            documentId,
+            snapshotId,
+            url: String(window.location.href || ""),
+            title: collapse(document.title || "", 300),
         };
     }
 
@@ -578,8 +941,29 @@
                 return selectOption(params);
             case "scroll":
                 return scrollPage(params);
+            case "wait":
+                return waitCommand(params);
+            case "status":
+                return statusCommand();
             default:
                 throw bridgeError("unsupported_method", "Unknown command.");
+        }
+    }
+
+    function sendFailure(sendResponse, error) {
+        if (error && typeof error.bridgeCode === "string") {
+            sendResponse({
+                ok: false,
+                error: {
+                    code: error.bridgeCode,
+                    message: String(error.message || "The command failed."),
+                },
+            });
+        } else {
+            sendResponse({
+                ok: false,
+                error: { code: "internal_error", message: "The command failed." },
+            });
         }
     }
 
@@ -590,22 +974,16 @@
         try {
             const params = message.params && typeof message.params === "object" ? message.params : {};
             const result = handle(message.method, params);
+            if (result && typeof result.then === "function") {
+                result.then(
+                    (value) => sendResponse({ ok: true, result: value }),
+                    (error) => sendFailure(sendResponse, error)
+                );
+                return true;
+            }
             sendResponse({ ok: true, result });
         } catch (error) {
-            if (error && typeof error.bridgeCode === "string") {
-                sendResponse({
-                    ok: false,
-                    error: {
-                        code: error.bridgeCode,
-                        message: String(error.message || "The command failed."),
-                    },
-                });
-            } else {
-                sendResponse({
-                    ok: false,
-                    error: { code: "internal_error", message: "The command failed." },
-                });
-            }
+            sendFailure(sendResponse, error);
         }
         return false;
     });

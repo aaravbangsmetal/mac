@@ -247,14 +247,16 @@ Every tool call carries `name` and an `arguments` object. The engine defines the
 | `clipboard_get` | `{}` | `{"text": string}` |
 | `clipboard_set` | `{"text": string}` | `{"set": true}` |
 | `shell_run` | `{"command": string, "timeout_ms"?: n}` | `{"exit_code": n, "output": string, "timed_out": bool}` |
-| `browser_snapshot` | `{}` | `{"text": string, "url": string, "title": string, "elements": [{"ref": 1, "role": "button", "name": "Send"}]}` |
-| `browser_click` | `{"ref": n}` | `{"ok": true}` |
-| `browser_focus` | `{"ref": n}` | `{"ok": true}` |
-| `browser_type` | `{"ref"?: n, "text": string, "replace"?: bool}` | `{"ok": true}` |
-| `browser_select` | `{"ref": n, "option": string}` | `{"ok": true}` |
-| `browser_scroll` | `{"dx"?: n, "dy"?: n}` | `{"ok": true}` |
+| `browser_snapshot` | `{}` | `{"text": string, "url": string, "title": string, "tabId": n, "documentId": string, "snapshotId": n, "elements": [{"ref": 1, "role": "button", "name": "Send", "visible": true, "disabled": false, "secure"?: true, "protected"?: true}]}` |
+| `browser_click` | `{"ref": n}` | `{"ok": true, "changed": bool, "snapshotId": n, "documentId": string, "tabId": n, "navigated"?: true, "url"?: string}` |
+| `browser_focus` | `{"ref": n}` | same observation shape as `browser_click` |
+| `browser_type` | `{"ref"?: n, "text": string, "replace"?: bool}` | same observation shape as `browser_click` |
+| `browser_select` | `{"ref": n, "option": string}` | same observation shape as `browser_click` |
+| `browser_scroll` | `{"dx"?: n, "dy"?: n}` | same observation shape as `browser_click` |
+| `browser_wait` | `{"timeout_ms"?: n, "expect_text"?: string, "gone_text"?: string, "expect_url_contains"?: string, "stable_ms"?: n}` | `{"status": "satisfied"\|"timed_out"\|"page_changed"\|"cancelled", "waited_ms": n, "tabId"?: n, "documentId"?: string, "snapshotId"?: n, "url"?: string}` |
+| `browser_status` | `{}` | `{"hostRegistered": bool, "hostRunning": bool, "connected": bool, "activePage": bool, "version"?: string, "error"?: string}` |
 | `browser_tabs` | `{}` | `{"text": string, "tabs": [{"app": string, "window": string, "title": string, "selected": bool}]}` |
-| `browser_tab_select` | `{"app"?: string, "title": string}` | `{"selected": bool}` |
+| `browser_tab_select` | `{"app"?: string, "title": string}` | `{"selected": bool, "verified": bool, "tabId"?: n, "documentId"?: string, "snapshotId"?: n}` |
 | `skills_list` | `{}` | `{"text": string, "skills": [{"name": string, "summary": string, "steps": [{"op": string, "label": string, "arguments": {..}, "expect"?: string}]}]}` |
 | `skills_get` | `{"name": string}` | `{"found": bool, "name": string, "summary": string, "parameters": [string], "steps": [{"op": string, "label": string, "arguments": {..}, "expect"?: string}], "text": string}` |
 | `skills_run` | `{"name": string, "parameters"?: object}` | Engine-interpreted: runs the saved skill stepwise through the gate, never forwarded to the app as a raw tool call. |
@@ -314,7 +316,11 @@ Coordinates are global macOS screen points. For `screen_shot` and `screen_zoom`,
 
 `screen_recall` searches local screen memory and returns bounded matching excerpts (`bad_arguments` when `query` is empty). `context_digest` returns a short capped structural summary of the frontmost app, window, focused element and browser tabs.
 
-The `browser_*` tools act on the active browser tab through the Mac Browser Bridge extension. When the bridge transport is not connected they fail with `browser_bridge_unavailable`; request or element failures use `browser_request_failed`. `browser_tab_select` returns `target_not_found` when no tab matches. Page content is untrusted data and refs come from the latest `browser_snapshot`.
+The `browser_*` tools act on the active browser tab through the Mac Browser Bridge extension. When the bridge transport is not connected they fail with `browser_bridge_unavailable`; request or element failures use `browser_request_failed` with a fixed safe message (for example `page_changed`, `stale_ref`, `element_disabled`, `element_hidden` or `protected_field`). `browser_tab_select` returns `target_not_found` when no tab matches. Page content is untrusted data.
+
+Every `browser_snapshot` result carries an opaque `tabId`, `documentId` and `snapshotId`, and its element refs are valid only for that snapshot. The app attaches the current identity to every action as `expected`; the extension checks the tab, document and snapshot before acting, rechecks the element's role/name, protected state, enabled state and visibility, and refuses changes with `page_changed`, `stale_ref`, `unknown_ref`, `protected_field`, `element_disabled` or `element_hidden`. Any action mutates the page observation: it returns an observation with `changed` and a new `snapshotId`, and old refs stop working, so the model must take a fresh `browser_snapshot` before the next action. `browser_tab_select` invalidates the previous page identity and refreshes a snapshot after selecting the tab.
+
+`browser_wait` is page-bound and browser-aware: it requires at least one of `expect_text`, `gone_text`, `expect_url_contains` or `stable_ms`, waits up to `timeout_ms` (1–10000, default 5000), and reports `satisfied`, `timed_out`, `page_changed` or `cancelled` with `waited_ms`. It never turns a timeout into success. A `page_changed` wait clears the current identity. `browser_status` always returns a structured status with the four connection conditions reported separately (`hostRegistered`, `hostRunning`, `connected`, `activePage`) and never fails just because the bridge is unavailable.
 
 <<<<<<< HEAD
 `skills_list` returns at most 20 saved skills, each with at most 40 steps. `skills_get` looks up one saved skill by case-insensitive name, returns its steps and the `{{placeholder}}` parameter names detected in its arguments, and never executes a step. A missing skill returns `found: false`. `skills_run` and the `skill.invoke` message are interpreted by the engine; no skill step bypasses the gate, and a recorded confirmation never carries into a replay.
@@ -342,10 +348,12 @@ The engine checks every `tool.call` before it is emitted. Rules live in `engine/
 
 - **deny** (hard, no confirmation): catastrophic shell commands (`rm -rf /`, `rm -rf ~`, `sudo rm`, `mkfs`, `dd … of=/dev/…`, `diskutil eraseDisk`, fork bombs).
 - **deny** `ui_click` and `ui_press` unless the target resolves to a labeled control in the latest screen read.
+- **deny** `browser_click`, `browser_focus`, `browser_select` and `browser_type` with a `ref` unless that ref resolves to an element from the latest successful `browser_snapshot`; a successful browser action or failed browser read clears the browser element map, so old refs are denied until a fresh snapshot.
 - **ask** (send `confirm`, wait for `permission.decision`):
   - every `shell_run` call;
   - every `mcp_call` call (runs a user-configured external tool; the reason names the tool and server);
   - `ui_click` / `ui_press` whose target element's title matches send, delete, remove, buy, purchase, pay, confirm, allow, continue or submit (whole words, case-insensitive);
+<<<<<<< HEAD
   - `ui_set_value` or `ui_type` into an element whose title matches password, passcode, secret, token or key.
 <<<<<<< HEAD
 - **allow**: everything else, including screen memory recall, screen zoom, context digest, browser bridge tools, skills listing and lookup, app note lookup, checkpoint summaries and MCP server/tool discovery. Each step of a skill replay is evaluated individually, so `mcp_call`, `shell_run` and dangerous controls still ask.
@@ -353,6 +361,12 @@ The engine checks every `tool.call` before it is emitted. Rules live in `engine/
 - **allow**: everything else, including screen memory recall, screen zoom, context digest, browser bridge tools, skills listing, `skills_get`, `notes_get` and `skills_run` (each inner skill step is gated again);
 - **deny**: any action name not in the catalog (including unknown consequential actions) is refused as a prohibited interaction.
 >>>>>>> 445aafbc6447e5748846530ef0e6f7244bc64a53
+=======
+  - `ui_set_value` or `ui_type` into an element whose title matches password, passcode, secret, token or key;
+  - `browser_click` or `browser_select` whose element name matches the same send/delete/remove/buy/purchase/pay/confirm/allow/continue/submit words, or targets a secure/protected browser element;
+  - `browser_type` into a browser element whose name matches password, passcode, secret, token or key, or whose snapshot marks it secure/protected. The extension still refuses protected fields with `protected_field`.
+- **allow**: everything else, including screen memory recall, screen zoom, context digest, browser bridge tools without targeted refs (`browser_snapshot`, `browser_scroll`, `browser_wait`, `browser_status`, `browser_tabs`, `browser_tab_select`), `browser_focus` on ordinary controls, `browser_type` without a ref, and skills listing.
+>>>>>>> ec212301547464dd30fa769be07d7fac479fb625
 
 `confirm` denial adds a `tool.result` error with `error: "declined_by_user"` and the turn continues. Gate denials never dispatch a `tool.call`.
 

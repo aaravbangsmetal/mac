@@ -101,9 +101,17 @@ public final class ToolRegistry: ToolExecuting {
                 await ExtraTools.browserSelect(args)
             }
         case "browser_scroll":
+<<<<<<< HEAD
             return await browserCall(name: name, arguments: arguments, observation: observation, context: context) {
                 await ExtraTools.browserScroll(args)
             }
+=======
+            return await ExtraTools.browserScroll(args)
+        case "browser_wait":
+            return await ExtraTools.browserWait(args)
+        case "browser_status":
+            return await ExtraTools.browserStatus()
+>>>>>>> ec212301547464dd30fa769be07d7fac479fb625
         case "browser_tabs":
             return await browserCall(name: name, arguments: arguments, observation: observation, context: context) {
                 ExtraTools.browserTabs()

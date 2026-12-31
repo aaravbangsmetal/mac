@@ -13,11 +13,51 @@ public enum BrowserErrorMapping {
         switch error {
         case .transportUnavailable:
             return ToolFailure(ToolErrorCode.browserBridgeUnavailable, bridgeUnavailableMessage)
-        case .requestFailed(_, _), .encodingFailed, .invalidResponse, .decodingFailed:
-            return ToolFailure(
-                ToolErrorCode.browserRequestFailed,
-                "The browser request failed. Take a fresh browser snapshot and try again."
-            )
+        case .requestFailed(let code, _):
+            return ToolFailure(ToolErrorCode.browserRequestFailed, message(forCode: code))
+        case .encodingFailed, .invalidResponse, .decodingFailed:
+            return ToolFailure(ToolErrorCode.browserRequestFailed, message(forCode: "invalid_response"))
+        }
+    }
+
+    /// Maps a structural bridge code to a safe message. Extension messages are
+    /// never forwarded verbatim, so no page content can reach the model here.
+    public static func message(forCode code: String) -> String {
+        switch code {
+        case "page_changed":
+            return "The page changed. Take a fresh browser snapshot."
+        case "stale_ref":
+            return "These references are from an older snapshot. Take a fresh browser snapshot."
+        case "unknown_ref":
+            return "Unknown element ref. Take a fresh browser snapshot."
+        case "snapshot_required":
+            return "Take a browser_snapshot before acting on the page."
+        case "element_disabled":
+            return "The element is disabled."
+        case "element_hidden", "element_not_visible":
+            return "The element is not visible."
+        case "protected_field", "secure_field":
+            return "Protected fields cannot be changed."
+        case "no_focus":
+            return "No editable element is focused. Take a fresh snapshot and target an element by ref."
+        case "option_not_found":
+            return "No option matches that value or label."
+        case "unsupported_element":
+            return "That element does not support this action."
+        case "unsupported_page":
+            return "This page does not allow extension scripts."
+        case "no_active_tab":
+            return "No active browser tab."
+        case "content_unavailable":
+            return "The page did not respond. Reload the tab and try again."
+        case "unsupported_method":
+            return "The browser bridge does not support this action."
+        case "bridge_timeout":
+            return "The browser did not respond in time."
+        case "bad_params", "bad_request":
+            return "The browser rejected the request arguments."
+        default:
+            return "The browser request failed. Take a fresh browser snapshot and try again."
         }
     }
 }
@@ -389,26 +429,38 @@ public enum ExtraTools {
 
     public static func browserSnapshot() async -> ToolResult {
         do {
-            let text = try await BrowserBridgeService.shared.snapshotFormatted()
-            guard let snapshot = BrowserBridgeService.shared.latestSnapshot else {
-                return ToolResults.failure(
-                    ToolErrorCode.browserRequestFailed,
-                    "The browser did not return a snapshot."
-                )
-            }
+            let snapshot = try await BrowserBridgeService.shared.refreshSnapshot()
+            let text = DOMFormatter.format(snapshot)
             let elements: [[String: Any]] = snapshot.elements.map { element in
-                [
+                var item: [String: Any] = [
                     "ref": element.ref,
                     "role": element.role,
                     "name": element.name,
+                    "visible": element.visible,
+                    "disabled": element.disabled,
                 ]
+                if element.secure == true {
+                    item["secure"] = true
+                }
+                if element.protectedField == true {
+                    item["protected"] = true
+                }
+                return item
             }
-            return ToolResults.success([
+            var output: [String: Any] = [
                 "text": text,
                 "url": snapshot.url,
                 "title": snapshot.title,
+                "snapshotId": snapshot.snapshotId,
                 "elements": elements,
-            ])
+            ]
+            if let tabId = snapshot.tabId {
+                output["tabId"] = tabId
+            }
+            if let documentId = snapshot.documentId {
+                output["documentId"] = documentId
+            }
+            return ToolResults.success(output)
         } catch let error as BrowserBridgeError {
             let failure = BrowserErrorMapping.failure(for: error)
             return ToolResults.failure(failure.code, failure.message)
@@ -421,7 +473,9 @@ public enum ExtraTools {
     public static func browserClick(_ args: ToolArguments) async -> ToolResult {
         do {
             let ref = try requiredRef(args, key: "ref")
-            return await browserCommand(.click(ref: ref))
+            return await browserAction { identity in
+                .click(BrowserExpected(identity: identity, ref: ref))
+            }
         } catch let failure as ToolFailure {
             return ToolResults.failure(failure.code, failure.message)
         } catch {
@@ -432,7 +486,9 @@ public enum ExtraTools {
     public static func browserFocus(_ args: ToolArguments) async -> ToolResult {
         do {
             let ref = try requiredRef(args, key: "ref")
-            return await browserCommand(.focus(ref: ref))
+            return await browserAction { identity in
+                .focus(BrowserExpected(identity: identity, ref: ref))
+            }
         } catch let failure as ToolFailure {
             return ToolResults.failure(failure.code, failure.message)
         } catch {
@@ -453,7 +509,9 @@ public enum ExtraTools {
                 }
                 replace = value
             }
-            return await browserCommand(.type(ref: ref, text: text, replace: replace))
+            return await browserAction { identity in
+                .type(BrowserExpected(identity: identity, ref: ref), text: text, replace: replace)
+            }
         } catch let failure as ToolFailure {
             return ToolResults.failure(failure.code, failure.message)
         } catch {
@@ -465,7 +523,9 @@ public enum ExtraTools {
         do {
             let ref = try requiredRef(args, key: "ref")
             let option = try args.requiredString("option")
-            return await browserCommand(.select(ref: ref, option: option))
+            return await browserAction { identity in
+                .select(BrowserExpected(identity: identity, ref: ref), option: option)
+            }
         } catch let failure as ToolFailure {
             return ToolResults.failure(failure.code, failure.message)
         } catch {
@@ -477,12 +537,108 @@ public enum ExtraTools {
         do {
             let dx = try args.optionalNumber("dx") ?? 0
             let dy = try args.optionalNumber("dy") ?? 400
-            return await browserCommand(.scroll(dx: dx, dy: dy))
+            return await browserAction { identity in
+                .scroll(expected: BrowserExpected(identity: identity), dx: dx, dy: dy)
+            }
         } catch let failure as ToolFailure {
             return ToolResults.failure(failure.code, failure.message)
         } catch {
             return ToolResults.failure(ToolErrorCode.badArguments, "Invalid arguments for browser_scroll.")
         }
+    }
+
+    public static func browserWait(_ args: ToolArguments) async -> ToolResult {
+        do {
+            var timeoutMs: Int?
+            if args.has("timeout_ms") {
+                guard let value = args.number("timeout_ms"),
+                      value >= 1, value <= 10000, value == value.rounded() else {
+                    throw ToolFailure(
+                        ToolErrorCode.badArguments,
+                        "'timeout_ms' must be a whole number from 1 to 10000."
+                    )
+                }
+                timeoutMs = Int(value)
+            }
+            var stableMs: Int?
+            if args.has("stable_ms") {
+                guard let value = args.number("stable_ms"),
+                      value >= 0, value <= 10000, value == value.rounded() else {
+                    throw ToolFailure(
+                        ToolErrorCode.badArguments,
+                        "'stable_ms' must be a whole number from 0 to 10000."
+                    )
+                }
+                stableMs = Int(value)
+            }
+            func optionalText(_ key: String) throws -> String? {
+                guard args.has(key) else { return nil }
+                guard let value = args.string(key), !value.isEmpty else {
+                    throw ToolFailure(ToolErrorCode.badArguments, "'\(key)' must be a non-empty string.")
+                }
+                return value
+            }
+            let expectText = try optionalText("expect_text")
+            let goneText = try optionalText("gone_text")
+            let expectURL = try optionalText("expect_url_contains")
+            let request = BrowserWaitRequest(
+                expected: BrowserBridgeService.shared.currentIdentity,
+                timeoutMs: timeoutMs,
+                expectText: expectText,
+                goneText: goneText,
+                expectURLContains: expectURL,
+                stableMs: stableMs
+            )
+            guard request.hasCondition else {
+                throw ToolFailure(
+                    ToolErrorCode.badArguments,
+                    "'browser_wait' needs expect_text, gone_text, expect_url_contains or stable_ms."
+                )
+            }
+            let result = try await BrowserBridgeService.shared.performWait(request)
+            var output: [String: Any] = [
+                "status": result.status,
+                "waited_ms": result.waitedMs,
+            ]
+            if let tabId = result.tabId {
+                output["tabId"] = tabId
+            }
+            if let documentId = result.documentId {
+                output["documentId"] = documentId
+            }
+            if let snapshotId = result.snapshotId {
+                output["snapshotId"] = snapshotId
+            }
+            if let url = result.url {
+                output["url"] = url
+            }
+            return ToolResults.success(output)
+        } catch let failure as ToolFailure {
+            return ToolResults.failure(failure.code, failure.message)
+        } catch let error as BrowserBridgeError {
+            let failure = BrowserErrorMapping.failure(for: error)
+            return ToolResults.failure(failure.code, failure.message)
+        } catch {
+            let failure = BrowserErrorMapping.failure(for: .invalidResponse)
+            return ToolResults.failure(failure.code, failure.message)
+        }
+    }
+
+    public static func browserStatus() async -> ToolResult {
+        let status = await BrowserBridgeService.shared.status()
+        var output: [String: Any] = [
+            "hostRegistered": status.hostRegistered,
+            "hostRunning": status.hostRunning,
+            "connected": status.connected,
+            "activePage": status.activePage,
+        ]
+        if let version = status.version {
+            output["version"] = version
+        }
+        if let error = status.error {
+            output["error"] = error
+        }
+        return ToolResults.success(output)
     }
 
     public static func browserTabs() -> ToolResult {
@@ -510,7 +666,20 @@ public enum ExtraTools {
                     "No browser tab matched that title. List the tabs and try again."
                 )
             }
-            return ToolResults.success(["selected": true])
+            let service = BrowserBridgeService.shared
+            service.invalidateForTabChange()
+            var output: [String: Any] = ["selected": true, "verified": false]
+            if let snapshot = try? await service.refreshSnapshot() {
+                output["verified"] = true
+                if let tabId = snapshot.tabId {
+                    output["tabId"] = tabId
+                }
+                if let documentId = snapshot.documentId {
+                    output["documentId"] = documentId
+                }
+                output["snapshotId"] = snapshot.snapshotId
+            }
+            return ToolResults.success(output)
         } catch let failure as ToolFailure {
             return ToolResults.failure(failure.code, failure.message)
         } catch {
@@ -518,16 +687,38 @@ public enum ExtraTools {
         }
     }
 
-    private static func browserCommand(_ command: DOMCommand) async -> ToolResult {
+    /// Sends an action bound to the current snapshot identity. Without a
+    /// snapshot this checks the bridge first so an unavailable bridge still
+    /// reports `browser_bridge_unavailable` rather than a snapshot error.
+    private static func browserAction(_ make: (BrowserIdentity) -> DOMCommand) async -> ToolResult {
+        let service = BrowserBridgeService.shared
         do {
-            let response = try await BrowserBridgeService.shared.command(command)
-            guard response.ok else {
+            guard let identity = service.currentIdentity else {
+                let status = await service.status(hostRegistered: false)
+                if !status.hostRunning || !status.connected {
+                    let failure = BrowserErrorMapping.failure(for: .transportUnavailable)
+                    return ToolResults.failure(failure.code, failure.message)
+                }
                 return ToolResults.failure(
                     ToolErrorCode.browserRequestFailed,
-                    "The browser could not complete the request. Take a fresh snapshot and try again."
+                    "Take a browser_snapshot before acting on the page."
                 )
             }
-            return ToolResults.success(["ok": true])
+            let observation = try await service.performAction(make(identity))
+            var output: [String: Any] = [
+                "ok": true,
+                "changed": observation.changed,
+                "snapshotId": observation.snapshotId,
+                "documentId": observation.documentId,
+                "tabId": observation.tabId ?? identity.tabId,
+            ]
+            if observation.navigated == true {
+                output["navigated"] = true
+            }
+            if let url = observation.url {
+                output["url"] = url
+            }
+            return ToolResults.success(output)
         } catch let error as BrowserBridgeError {
             let failure = BrowserErrorMapping.failure(for: error)
             return ToolResults.failure(failure.code, failure.message)

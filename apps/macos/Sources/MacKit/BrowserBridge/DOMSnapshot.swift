@@ -34,6 +34,8 @@ public struct DOMElement: Codable, Equatable, Sendable {
     public var type: String?
     /// Set for fields whose value must never be read or typed into (passwords).
     public var secure: Bool?
+    /// Set for password, one-time-code and other fields actions must not touch.
+    public var protectedField: Bool?
 
     public init(
         ref: Int,
@@ -48,7 +50,8 @@ public struct DOMElement: Codable, Equatable, Sendable {
         disabled: Bool = false,
         tag: String = "",
         type: String? = nil,
-        secure: Bool? = nil
+        secure: Bool? = nil,
+        protectedField: Bool? = nil
     ) {
         self.ref = ref
         self.role = role
@@ -63,6 +66,12 @@ public struct DOMElement: Codable, Equatable, Sendable {
         self.tag = tag
         self.type = type
         self.secure = secure
+        self.protectedField = protectedField
+    }
+
+    /// True when the field must never be read or acted on by a page action.
+    public var isProtected: Bool {
+        secure == true || protectedField == true
     }
 
     public var rect: DOMRect {
@@ -84,6 +93,8 @@ public struct DOMElement: Codable, Equatable, Sendable {
         case tag
         case type
         case secure
+        case protectedField = "protected"
+        case enabled
     }
 
     private enum RectKeys: String, CodingKey {
@@ -100,10 +111,17 @@ public struct DOMElement: Codable, Equatable, Sendable {
         name = try container.decodeIfPresent(String.self, forKey: .name) ?? ""
         value = try container.decodeIfPresent(String.self, forKey: .value)
         visible = try container.decodeIfPresent(Bool.self, forKey: .visible) ?? true
-        disabled = try container.decodeIfPresent(Bool.self, forKey: .disabled) ?? false
+        if let rawDisabled = try container.decodeIfPresent(Bool.self, forKey: .disabled) {
+            disabled = rawDisabled
+        } else if let enabled = try container.decodeIfPresent(Bool.self, forKey: .enabled) {
+            disabled = !enabled
+        } else {
+            disabled = false
+        }
         tag = try container.decodeIfPresent(String.self, forKey: .tag) ?? ""
         type = try container.decodeIfPresent(String.self, forKey: .type)
         secure = try container.decodeIfPresent(Bool.self, forKey: .secure)
+        protectedField = try container.decodeIfPresent(Bool.self, forKey: .protectedField)
         if let nested = try? container.nestedContainer(keyedBy: RectKeys.self, forKey: .rect) {
             x = try nested.decodeIfPresent(Double.self, forKey: .x) ?? 0
             y = try nested.decodeIfPresent(Double.self, forKey: .y) ?? 0
@@ -132,6 +150,7 @@ public struct DOMElement: Codable, Equatable, Sendable {
         try container.encode(tag, forKey: .tag)
         try container.encodeIfPresent(type, forKey: .type)
         try container.encodeIfPresent(secure, forKey: .secure)
+        try container.encodeIfPresent(protectedField, forKey: .protectedField)
     }
 }
 
@@ -150,6 +169,12 @@ public struct DOMSnapshot: Codable, Equatable, Sendable {
     public var selection: String
     public var elements: [DOMElement]
     public var text: String
+    /// Opaque identity of the tab this snapshot was taken on.
+    public var tabId: Int?
+    /// Opaque identity of the document load this snapshot came from.
+    public var documentId: String?
+    /// Increments per snapshot and after every action; refs belong to one value.
+    public var snapshotId: Int
 
     public init(
         url: String = "",
@@ -161,7 +186,10 @@ public struct DOMSnapshot: Codable, Equatable, Sendable {
         dpr: Double = 1,
         selection: String = "",
         elements: [DOMElement] = [],
-        text: String = ""
+        text: String = "",
+        tabId: Int? = nil,
+        documentId: String? = nil,
+        snapshotId: Int = 0
     ) {
         self.url = url
         self.title = title
@@ -173,6 +201,16 @@ public struct DOMSnapshot: Codable, Equatable, Sendable {
         self.selection = selection
         self.elements = elements
         self.text = text
+        self.tabId = tabId
+        self.documentId = documentId
+        self.snapshotId = snapshotId
+    }
+
+    /// Identity usable for actions, present when the extension sent tab and
+    /// document ids with the snapshot.
+    public var identity: BrowserIdentity? {
+        guard let tabId, let documentId, !documentId.isEmpty else { return nil }
+        return BrowserIdentity(tabId: tabId, documentId: documentId, snapshotId: snapshotId)
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -187,6 +225,9 @@ public struct DOMSnapshot: Codable, Equatable, Sendable {
         case selection
         case elements
         case text
+        case tabId
+        case documentId
+        case snapshotId
     }
 
     private enum ViewportKeys: String, CodingKey {
@@ -217,6 +258,12 @@ public struct DOMSnapshot: Codable, Equatable, Sendable {
         selection = try container.decodeIfPresent(String.self, forKey: .selection) ?? ""
         elements = try container.decodeIfPresent([DOMElement].self, forKey: .elements) ?? []
         text = try container.decodeIfPresent(String.self, forKey: .text) ?? ""
+        tabId = try container.decodeIfPresent(Int.self, forKey: .tabId)
+        documentId = try container.decodeIfPresent(String.self, forKey: .documentId)
+        if let id = documentId, id.isEmpty {
+            documentId = nil
+        }
+        snapshotId = try container.decodeIfPresent(Int.self, forKey: .snapshotId) ?? 0
     }
 
     public func encode(to encoder: Encoder) throws {
@@ -231,6 +278,9 @@ public struct DOMSnapshot: Codable, Equatable, Sendable {
         try container.encode(selection, forKey: .selection)
         try container.encode(elements, forKey: .elements)
         try container.encode(text, forKey: .text)
+        try container.encodeIfPresent(tabId, forKey: .tabId)
+        try container.encodeIfPresent(documentId, forKey: .documentId)
+        try container.encode(snapshotId, forKey: .snapshotId)
     }
 }
 
@@ -280,8 +330,8 @@ public enum DOMFormatter {
         if !name.isEmpty {
             line += " \"\(escaped(name))\""
         }
-        if element.secure == true {
-            line += " (secure, value hidden)"
+        if element.isProtected {
+            line += element.secure == true ? " (secure, value hidden)" : " (protected, value hidden)"
         } else if let value = element.value {
             let shown = singleLine(value, limit: 120)
             line += " value \"\(escaped(shown))\""

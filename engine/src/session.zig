@@ -1443,9 +1443,20 @@ fn runTurn(job: *TurnJob) void {
                 return;
             }) orelse return;
 
-            if (!outcome.ok and std.mem.eql(u8, call.name, "screen_read")) {
-                // A failed read invalidates old #N references.
-                job.screen_map.clear();
+            const is_browser_action = std.mem.eql(u8, call.name, "browser_click") or
+                std.mem.eql(u8, call.name, "browser_focus") or
+                std.mem.eql(u8, call.name, "browser_type") or
+                std.mem.eql(u8, call.name, "browser_select") or
+                std.mem.eql(u8, call.name, "browser_scroll") or
+                std.mem.eql(u8, call.name, "browser_wait") or
+                std.mem.eql(u8, call.name, "browser_tab_select");
+            if (!outcome.ok) {
+                // A failed read invalidates old #N references; a failed or
+                // changed browser page invalidates browser refs.
+                if (std.mem.eql(u8, call.name, "screen_read")) job.screen_map.clear();
+                if (std.mem.eql(u8, call.name, "browser_snapshot") or is_browser_action) {
+                    job.screen_map.clearBrowser();
+                }
             }
 
             if (outcome.ok) {
@@ -1473,6 +1484,12 @@ fn runTurn(job: *TurnJob) void {
                         return;
                     }
                 } else {
+                    if (std.mem.eql(u8, call.name, "browser_snapshot")) {
+                        _ = job.screen_map.updateFromBrowserOutput(outcome.output_json);
+                    } else if (is_browser_action) {
+                        // Actions bump the snapshot version and clear refs.
+                        job.screen_map.clearBrowser();
+                    }
                     if (!appendToolMessage(job, call.id, call.name, true, outcome.output_json, null)) {
                         failTurn(job, oom_notice.code, oom_notice.message, null);
                         return;

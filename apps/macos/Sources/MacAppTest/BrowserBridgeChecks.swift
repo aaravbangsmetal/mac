@@ -130,37 +130,75 @@ enum BrowserBridgeChecks {
             try expectEqual(snapshot["method"] as? String, "snapshot", "snapshot method")
             try expectEqual((snapshot["params"] as? [String: Any])?.isEmpty, true, "snapshot empty params")
 
-            let click = DOMCommand.click(ref: 4).jsonObject(id: 1)
-            try expectEqual((click["params"] as? [String: Any])?["ref"] as? Int, 4, "click ref")
+            let status = DOMCommand.status.jsonObject(id: 2)
+            try expectEqual(status["method"] as? String, "status", "status method")
+            try expectEqual((status["params"] as? [String: Any])?.isEmpty, true, "status empty params")
 
-            let focus = DOMCommand.focus(ref: 2).jsonObject(id: 1)
-            try expectEqual((focus["params"] as? [String: Any])?["ref"] as? Int, 2, "focus ref")
+            let identity = BrowserIdentity(tabId: 7, documentId: "doc-1", snapshotId: 3)
+            let expectedRef = BrowserExpected(identity: identity, ref: 4)
+            let click = DOMCommand.click(expectedRef).jsonObject(id: 1)
+            let clickParams = click["params"] as? [String: Any]
+            let clickExpected = clickParams?["expected"] as? [String: Any]
+            try expectEqual(clickExpected?["tabId"] as? Int, 7, "click expected tabId")
+            try expectEqual(clickExpected?["documentId"] as? String, "doc-1", "click expected documentId")
+            try expectEqual(clickExpected?["snapshotId"] as? Int, 3, "click expected snapshotId")
+            try expectEqual(clickExpected?["ref"] as? Int, 4, "click expected ref")
 
-            let typeWithRef = DOMCommand.type(ref: 2, text: "hello", replace: true).jsonObject(id: 1)
+            let focus = DOMCommand.focus(BrowserExpected(identity: identity, ref: 2)).jsonObject(id: 1)
+            let focusExpected = (focus["params"] as? [String: Any])?["expected"] as? [String: Any]
+            try expectEqual(focusExpected?["ref"] as? Int, 2, "focus ref")
+
+            let typeWithRef = DOMCommand.type(
+                BrowserExpected(identity: identity, ref: 2),
+                text: "hello",
+                replace: true
+            ).jsonObject(id: 1)
             let typeParams = typeWithRef["params"] as? [String: Any]
-            try expectEqual(typeParams?["ref"] as? Int, 2, "type ref")
+            let typeExpected = typeParams?["expected"] as? [String: Any]
+            try expectEqual(typeExpected?["ref"] as? Int, 2, "type ref")
             try expectEqual(typeParams?["text"] as? String, "hello", "type text")
             try expectEqual(typeParams?["replace"] as? Bool, true, "type replace")
 
-            let typeActive = DOMCommand.type(ref: nil, text: "x", replace: false).jsonObject(id: 1)
+            let typeActive = DOMCommand.type(
+                BrowserExpected(identity: identity),
+                text: "x",
+                replace: false
+            ).jsonObject(id: 1)
             let activeParams = typeActive["params"] as? [String: Any]
-            try expect(activeParams?["ref"] == nil, "type without ref omits ref")
+            let activeExpected = activeParams?["expected"] as? [String: Any]
+            try expect(activeExpected?["ref"] == nil, "type without ref omits ref")
             try expectEqual(activeParams?["replace"] as? Bool, false, "type replace false")
 
-            let select = DOMCommand.select(ref: 5, option: "Cats").jsonObject(id: 1)
+            let select = DOMCommand.select(BrowserExpected(identity: identity, ref: 5), option: "Cats").jsonObject(id: 1)
             try expectEqual((select["params"] as? [String: Any])?["option"] as? String, "Cats", "select option")
 
-            let scroll = DOMCommand.scroll(dx: 0, dy: 120.5).jsonObject(id: 1)
+            let scroll = DOMCommand.scroll(expected: BrowserExpected(identity: identity), dx: 0, dy: 120.5).jsonObject(id: 1)
             try expectEqual((scroll["params"] as? [String: Any])?["dy"] as? Double, 120.5, "scroll dy")
+
+            let wait = DOMCommand.wait(BrowserWaitRequest(
+                expected: identity,
+                timeoutMs: 2500,
+                expectText: "Done",
+                stableMs: 200
+            )).jsonObject(id: 1)
+            let waitParams = wait["params"] as? [String: Any]
+            try expectEqual(waitParams?["timeout_ms"] as? Int, 2500, "wait timeout")
+            try expectEqual(waitParams?["expect_text"] as? String, "Done", "wait expect_text")
+            try expectEqual(waitParams?["stable_ms"] as? Int, 200, "wait stable_ms")
+            let waitExpected = waitParams?["expected"] as? [String: Any]
+            try expectEqual(waitExpected?["tabId"] as? Int, 7, "wait expected tabId")
 
             let all: [DOMCommand] = [
                 .snapshot,
-                .click(ref: 4),
-                .focus(ref: 2),
-                .type(ref: 2, text: "hello", replace: true),
-                .type(ref: nil, text: "x", replace: false),
-                .select(ref: 5, option: "Cats"),
-                .scroll(dx: -10, dy: 120.5),
+                .status,
+                .wait(BrowserWaitRequest(expected: identity, timeoutMs: 500, goneText: "Loading")),
+                .wait(BrowserWaitRequest(timeoutMs: 500, expectURLContains: "/done")),
+                .click(expectedRef),
+                .focus(BrowserExpected(identity: identity, ref: 2)),
+                .type(BrowserExpected(identity: identity, ref: 2), text: "hello", replace: true),
+                .type(BrowserExpected(identity: identity), text: "x", replace: false),
+                .select(BrowserExpected(identity: identity, ref: 5), option: "Cats"),
+                .scroll(expected: BrowserExpected(identity: identity), dx: -10, dy: 120.5),
             ]
             for (index, command) in all.enumerated() {
                 let data = try JSONSerialization.data(withJSONObject: command.jsonObject(id: index + 1))
@@ -169,22 +207,44 @@ enum BrowserBridgeChecks {
                 try expectEqual(parsed?.command, command, "parse roundtrip \(command.method)")
             }
             try expect(DOMCommand.parse(data: Data(#"{"id":1,"method":"eval","params":{}}"#.utf8)) == nil, "unknown method rejected")
-            try expect(DOMCommand.parse(data: Data(#"{"id":1,"method":"click","params":{}}"#.utf8)) == nil, "missing ref rejected")
-            try expect(DOMCommand.parse(data: Data(#"{"id":1,"method":"type","params":{"text":5}}"#.utf8)) == nil, "bad text rejected")
-            try expect(DOMCommand.parse(data: Data(#"{"id":2,"method":"scroll","params":{"dy":"down"}}"#.utf8)) == nil, "bad scroll rejected")
+            try expect(DOMCommand.parse(data: Data(#"{"id":1,"method":"click","params":{}}"#.utf8)) == nil, "missing expected rejected")
+            try expect(
+                DOMCommand.parse(data: Data(#"{"id":1,"method":"click","params":{"expected":{"tabId":1,"documentId":"d","snapshotId":1}}}"#.utf8)) == nil,
+                "click without ref rejected"
+            )
+            try expect(
+                DOMCommand.parse(data: Data(#"{"id":1,"method":"type","params":{"text":5,"expected":{"tabId":1,"documentId":"d","snapshotId":1}}}"#.utf8)) == nil,
+                "bad text rejected"
+            )
+            try expect(
+                DOMCommand.parse(data: Data(#"{"id":1,"method":"type","params":{"text":"x","expected":{"tabId":1,"documentId":"","snapshotId":1}}}"#.utf8)) == nil,
+                "empty documentId rejected"
+            )
+            try expect(
+                DOMCommand.parse(data: Data(#"{"id":2,"method":"scroll","params":{"dy":"down","expected":{"tabId":1,"documentId":"d","snapshotId":1}}}"#.utf8)) == nil,
+                "bad scroll rejected"
+            )
+            try expect(
+                DOMCommand.parse(data: Data(#"{"id":3,"method":"wait","params":{"timeout_ms":"soon"}}"#.utf8)) == nil,
+                "bad wait timeout rejected"
+            )
         }
 
         check("browser.snapshot.decode") {
             let snapshot = try JSONDecoder().decode(DOMSnapshot.self, from: Data(sampleSnapshotJSON.utf8))
             try expectEqual(snapshot.url, "https://example.com/search", "url")
             try expectEqual(snapshot.title, "Example Search", "title")
+            try expectEqual(snapshot.tabId, 7, "tab id")
+            try expectEqual(snapshot.documentId, "doc-1", "document id")
+            try expectEqual(snapshot.snapshotId, 3, "snapshot id")
+            try expectEqual(snapshot.identity, BrowserIdentity(tabId: 7, documentId: "doc-1", snapshotId: 3), "identity")
             try expectEqual(snapshot.viewportWidth, 1280, "viewport width")
             try expectEqual(snapshot.viewportHeight, 800, "viewport height")
             try expectEqual(snapshot.scrollX, 0, "scroll x")
             try expectEqual(snapshot.scrollY, 120, "scroll y")
             try expectEqual(snapshot.dpr, 2, "dpr")
             try expectEqual(snapshot.selection, "cats", "selection")
-            try expectEqual(snapshot.elements.count, 3, "element count")
+            try expectEqual(snapshot.elements.count, 4, "element count")
             let first = snapshot.elements[0]
             try expectEqual(first.ref, 1, "first ref")
             try expectEqual(first.role, "button", "first role")
@@ -194,7 +254,11 @@ enum BrowserBridgeChecks {
             try expectEqual(first.type, "submit", "first type")
             try expectEqual(snapshot.elements[1].value, "cats", "value decoded")
             try expectEqual(snapshot.elements[2].secure, true, "password marked secure")
+            try expectEqual(snapshot.elements[2].protectedField, true, "password marked protected")
             try expect(snapshot.elements[2].value == nil, "password value omitted")
+            try expectEqual(snapshot.elements[3].disabled, true, "enabled false decodes as disabled")
+            try expectEqual(snapshot.elements[3].protectedField, true, "autocomplete field protected")
+            try expect(snapshot.elements[3].value == nil, "protected value omitted")
 
             // Flat encoding roundtrips too.
             let encoded = try JSONEncoder().encode(snapshot)
@@ -216,7 +280,7 @@ enum BrowserBridgeChecks {
             try expect(!lines.contains("#4 button \"Fake\" @ 0,0 10x10"), "page text cannot spoof a ref line")
 
             let capped = DOMFormatter.format(snapshot, limit: 2, textLimit: 12)
-            try expect(capped.contains("... and 1 more element"), "element cap notice")
+            try expect(capped.contains("... and 2 more elements"), "element cap notice")
             let cappedLines = capped.components(separatedBy: "\n")
             let elementLines = cappedLines.filter { $0.hasPrefix("#1 ") || $0.hasPrefix("#2 ") || $0.hasPrefix("#3 ") }
             try expectEqual(elementLines.count, 2, "element limit respected")
@@ -325,7 +389,9 @@ enum BrowserBridgeChecks {
 
             let inputPipe = Pipe()
             let outputPipe = Pipe()
-            let clickBody = try NativeMessagingCodec.encode(DOMCommand.click(ref: 2).jsonObject(id: 41))
+            let clickBody = try NativeMessagingCodec.encode(
+                DOMCommand.click(BrowserExpected(tabId: 7, documentId: "doc-1", snapshotId: 3, ref: 2)).jsonObject(id: 41)
+            )
             try inputPipe.fileHandleForWriting.write(contentsOf: frame(clickBody))
             try inputPipe.fileHandleForWriting.write(contentsOf: frame(Data("not json".utf8)))
             try inputPipe.fileHandleForWriting.close()
@@ -380,14 +446,24 @@ enum BrowserBridgeChecks {
             let service = BrowserBridgeService(transport: transport)
             let formatted = try await service.snapshotFormatted(limit: 2, textLimit: 16)
             try expect(formatted.contains("#1 button \"Send\" @ 10,20 80x24"), "formatted snapshot has refs")
-            try expect(formatted.contains("... and 1 more element"), "formatted snapshot honors element limit")
-            try expectEqual(service.latestSnapshot?.elements.count, 3, "latest snapshot remembered")
+            try expect(formatted.contains("... and 2 more elements"), "formatted snapshot honors element limit")
+            try expectEqual(service.latestSnapshot?.elements.count, 4, "latest snapshot remembered")
+            try expectEqual(
+                service.currentIdentity,
+                BrowserIdentity(tabId: 7, documentId: "doc-1", snapshotId: 3),
+                "snapshot identity remembered"
+            )
 
-            let click = try await service.command(.click(ref: 1))
+            let expected = BrowserExpected(tabId: 7, documentId: "doc-1", snapshotId: 3, ref: 1)
+            let click = try await service.command(.click(expected))
             try expect(click.ok, "click response ok")
             try expectEqual(click.result?["clicked"]?.boolValue, true, "click result")
 
-            let refused = try await service.command(.scroll(dx: 0, dy: 40))
+            let refused = try await service.command(.scroll(
+                expected: BrowserExpected(identity: BrowserIdentity(tabId: 7, documentId: "doc-1", snapshotId: 3)),
+                dx: 0,
+                dy: 40
+            ))
             try expect(!refused.ok, "error response is returned, not thrown")
             try expectEqual(refused.error?.code, "unsupported_method", "error code passed through")
 
@@ -405,11 +481,16 @@ enum BrowserBridgeChecks {
             try expectEqual(output["title"] as? String, "Example Search", "tool output title")
             try expect((output["formatted"] as? String)?.contains("#1 button \"Send\"") == true, "tool output formatted")
             try expectEqual((output["viewport"] as? [String: Any])?["height"] as? Double, 800, "tool output viewport")
+            try expectEqual(output["tabId"] as? Int, 7, "tool output tab id")
+            try expectEqual(output["documentId"] as? String, "doc-1", "tool output document id")
+            try expectEqual(output["snapshotId"] as? Int, 3, "tool output snapshot id")
             let elements = output["elements"] as? [[String: Any]]
-            try expectEqual(elements?.count, 3, "tool output elements")
+            try expectEqual(elements?.count, 4, "tool output elements")
             try expectEqual(elements?[0]["ref"] as? Int, 1, "tool output ref")
             try expect(elements?[2]["value"] == nil, "tool output omits secure value")
             try expectEqual(elements?[2]["secure"] as? Bool, true, "tool output marks secure")
+            try expectEqual(elements?[2]["protected"] as? Bool, true, "tool output marks protected")
+            try expect(elements?[3]["value"] == nil, "tool output omits protected value")
             try expectEqual(output["selection"] as? String, "cats", "tool output selection")
         }
 
@@ -567,12 +648,23 @@ enum BrowserBridgeChecks {
             try expectEqual(service.latestSnapshot?.title, "Example Search", "snapshot remembered")
 
             // Action command mapping on a fresh connection.
-            let clickTask = Task { try await service.command(.click(ref: 4)) }
+            let clickTask = Task {
+                try await service.command(.click(BrowserExpected(
+                    tabId: 7,
+                    documentId: "doc-1",
+                    snapshotId: 3,
+                    ref: 4
+                )))
+            }
             let clickRequest = try require(await readNativeMessage(from: extRead), "host click request")
             let clickValue = try JSONDecoder().decode(DOMJSONValue.self, from: clickRequest)
             try expectEqual(clickValue["id"]?.intValue, 2, "click request id")
             try expectEqual(clickValue["method"]?.stringValue, "click", "click method")
-            try expectEqual(clickValue["params"]?["ref"]?.intValue, 4, "click ref")
+            let clickExpected = clickValue["params"]?["expected"]
+            try expectEqual(clickExpected?["tabId"]?.intValue, 7, "click expected tabId")
+            try expectEqual(clickExpected?["documentId"]?.stringValue, "doc-1", "click expected documentId")
+            try expectEqual(clickExpected?["snapshotId"]?.intValue, 3, "click expected snapshotId")
+            try expectEqual(clickExpected?["ref"]?.intValue, 4, "click ref")
             let clickReply = try JSONSerialization.data(
                 withJSONObject: ["id": 2, "ok": true, "result": ["clicked": true, "ref": 4]]
             )
@@ -648,6 +740,283 @@ enum BrowserBridgeChecks {
             try expect(!fm.fileExists(atPath: socket.path), "replacement socket removed after EOF")
         }
 
+        check("browser.identity.validation") {
+            let current = BrowserIdentity(tabId: 7, documentId: "doc-1", snapshotId: 3)
+            func validate(_ expected: BrowserExpected, requiresRef: Bool = true) -> BrowserIdentityCheck {
+                BrowserIdentityValidator.validate(expected: expected, current: current, requiresRef: requiresRef)
+            }
+            try expectEqual(
+                validate(BrowserExpected(tabId: 7, documentId: "doc-1", snapshotId: 3, ref: 2)),
+                .ok,
+                "matching identity"
+            )
+            try expectEqual(
+                validate(BrowserExpected(tabId: 8, documentId: "doc-1", snapshotId: 3, ref: 2)),
+                .pageChanged,
+                "tab mismatch is page_changed"
+            )
+            try expectEqual(
+                validate(BrowserExpected(tabId: 7, documentId: "doc-2", snapshotId: 3, ref: 2)),
+                .pageChanged,
+                "document mismatch is page_changed"
+            )
+            try expectEqual(
+                validate(BrowserExpected(tabId: 7, documentId: "doc-1", snapshotId: 4, ref: 2)),
+                .staleRef,
+                "snapshot mismatch is stale_ref"
+            )
+            try expectEqual(
+                validate(BrowserExpected(tabId: 7, documentId: "doc-1", snapshotId: 3)),
+                .badParams,
+                "missing ref is bad_params"
+            )
+            try expectEqual(
+                validate(BrowserExpected(tabId: 7, documentId: "doc-1", snapshotId: 3, ref: 0)),
+                .badParams,
+                "zero ref is bad_params"
+            )
+            try expectEqual(
+                validate(BrowserExpected(tabId: 7, documentId: "doc-1", snapshotId: 3), requiresRef: false),
+                .ok,
+                "scroll needs no ref"
+            )
+        }
+
+        check("browser.action.observation") {
+            let snapshotData = Data(sampleSnapshotJSON.utf8)
+            let snapshotObject = try JSONSerialization.jsonObject(with: snapshotData)
+            var replies: [[String: Any]] = []
+            let transport: BrowserBridgeService.Transport = { request in
+                let value = try JSONDecoder().decode(DOMJSONValue.self, from: request)
+                guard let id = value["id"]?.intValue, let method = value["method"]?.stringValue else {
+                    throw BrowserBridgeError.invalidResponse
+                }
+                if method == "snapshot" {
+                    return try JSONSerialization.data(withJSONObject: ["id": id, "ok": true, "result": snapshotObject])
+                }
+                guard let reply = replies.first else {
+                    throw BrowserBridgeError.invalidResponse
+                }
+                replies.removeFirst()
+                var payload = reply
+                payload["id"] = id
+                return try JSONSerialization.data(withJSONObject: payload)
+            }
+            let service = BrowserBridgeService(transport: transport)
+            do {
+                _ = try await service.performAction(.scroll(
+                    expected: BrowserExpected(tabId: 7, documentId: "doc-1", snapshotId: 3),
+                    dx: 0,
+                    dy: 100
+                ))
+                throw CheckFailure("action without snapshot: nothing was thrown")
+            } catch let error as BrowserBridgeError {
+                try expectEqual(
+                    error,
+                    .requestFailed(code: "snapshot_required", message: "Take a browser_snapshot first."),
+                    "action without snapshot is refused"
+                )
+            }
+
+            _ = try await service.refreshSnapshot()
+            let identity = BrowserIdentity(tabId: 7, documentId: "doc-1", snapshotId: 3)
+            replies.append([
+                "ok": true,
+                "result": ["changed": true, "snapshotId": 4, "documentId": "doc-1", "tabId": 7, "navigated": false],
+            ])
+            let observation = try await service.performAction(.click(BrowserExpected(identity: identity, ref: 2)))
+            try expect(observation.changed, "changed observed")
+            try expectEqual(observation.snapshotId, 4, "new snapshot id")
+            try expectEqual(
+                service.currentIdentity,
+                BrowserIdentity(tabId: 7, documentId: "doc-1", snapshotId: 4),
+                "identity advances after action"
+            )
+            try expect(service.latestSnapshot == nil, "old snapshot invalidated after action")
+            try expect(!service.hasFreshSnapshot, "action consumes the fresh snapshot")
+
+            if let advanced = service.currentIdentity {
+                do {
+                    _ = try await service.performAction(.scroll(
+                        expected: BrowserExpected(identity: advanced),
+                        dx: 0,
+                        dy: 10
+                    ))
+                    throw CheckFailure("action after action: nothing was thrown")
+                } catch let error as BrowserBridgeError {
+                    try expectEqual(
+                        error,
+                        .requestFailed(
+                            code: "snapshot_required",
+                            message: "Take a browser_snapshot before acting on the page."
+                        ),
+                        "next action requires a fresh snapshot even for scroll"
+                    )
+                }
+                try expect(service.currentIdentity == advanced, "refused action keeps identity for waits")
+            }
+
+            do {
+                _ = try await service.performAction(.click(BrowserExpected(identity: identity, ref: 2)))
+                throw CheckFailure("stale action: nothing was thrown")
+            } catch let error as BrowserBridgeError {
+                guard case .requestFailed(let code, _) = error else {
+                    throw CheckFailure("stale action mapped to \(error)")
+                }
+                try expectEqual(code, "stale_ref", "reused ref is stale_ref")
+            }
+            try expect(service.currentIdentity == nil, "stale failure clears identity")
+
+            _ = try await service.refreshSnapshot()
+            replies.append([
+                "ok": false,
+                "error": ["code": "page_changed", "message": "The page changed."],
+            ])
+            do {
+                _ = try await service.performAction(.click(BrowserExpected(identity: identity, ref: 2)))
+                throw CheckFailure("page changed action: nothing was thrown")
+            } catch let error as BrowserBridgeError {
+                guard case .requestFailed(let code, _) = error else {
+                    throw CheckFailure("page changed mapped to \(error)")
+                }
+                try expectEqual(code, "page_changed", "reload or navigation is page_changed")
+            }
+            try expect(service.currentIdentity == nil, "page change clears identity")
+            try expect(service.latestSnapshot == nil, "page change clears snapshot")
+        }
+
+        check("browser.wait.observation") {
+            let snapshotData = Data(sampleSnapshotJSON.utf8)
+            let snapshotObject = try JSONSerialization.jsonObject(with: snapshotData)
+            var waitReply: [String: Any] = [
+                "ok": true,
+                "result": [
+                    "status": "satisfied",
+                    "waited_ms": 120,
+                    "tabId": 7,
+                    "documentId": "doc-1",
+                    "snapshotId": 3,
+                ],
+            ]
+            var capturedWait: DOMJSONValue?
+            let transport: BrowserBridgeService.Transport = { request in
+                let value = try JSONDecoder().decode(DOMJSONValue.self, from: request)
+                guard let id = value["id"]?.intValue, let method = value["method"]?.stringValue else {
+                    throw BrowserBridgeError.invalidResponse
+                }
+                if method == "snapshot" {
+                    return try JSONSerialization.data(withJSONObject: ["id": id, "ok": true, "result": snapshotObject])
+                }
+                capturedWait = value
+                var payload = waitReply
+                payload["id"] = id
+                return try JSONSerialization.data(withJSONObject: payload)
+            }
+            let service = BrowserBridgeService(transport: transport)
+            _ = try await service.refreshSnapshot()
+            let request = BrowserWaitRequest(
+                expected: service.currentIdentity,
+                timeoutMs: 2000,
+                expectText: "Saved",
+                stableMs: 150
+            )
+            let satisfied = try await service.performWait(request)
+            try expectEqual(satisfied.status, "satisfied", "wait satisfied status")
+            try expectEqual(satisfied.waitedMs, 120, "waited ms decoded from snake case")
+            try expectEqual(capturedWait?["method"]?.stringValue, "wait", "wait method")
+            try expectEqual(capturedWait?["params"]?["expect_text"]?.stringValue, "Saved", "wait expect_text")
+            try expectEqual(capturedWait?["params"]?["stable_ms"]?.intValue, 150, "wait stable_ms")
+            try expectEqual(capturedWait?["params"]?["expected"]?["tabId"]?.intValue, 7, "wait carries tab id")
+            try expectEqual(service.currentIdentity?.snapshotId, 3, "satisfied wait keeps identity")
+
+            waitReply = [
+                "ok": true,
+                "result": [
+                    "status": "page_changed",
+                    "waited_ms": 400,
+                    "tabId": 7,
+                    "documentId": "doc-2",
+                    "snapshotId": 0,
+                ],
+            ]
+            let changed = try await service.performWait(BrowserWaitRequest(timeoutMs: 500, expectText: "Next"))
+            try expectEqual(changed.status, "page_changed", "page_changed status")
+            try expectEqual(changed.documentId, "doc-2", "new document id reported")
+            try expect(service.currentIdentity == nil, "page_changed wait invalidates identity")
+            try expect(service.latestSnapshot == nil, "page_changed wait invalidates snapshot")
+        }
+
+        check("browser.status.probe") {
+            let statusJSON = #"{"id":1,"ok":true,"result":{"connected":true,"host":"h","version":"0.2.0","hasActiveTab":true,"activePage":true,"documentId":"doc-1","snapshotId":2,"activeTab":{"tabId":7,"url":"https://example.com","title":"Example"}}}"#
+            let okService = BrowserBridgeService(transport: { _ in Data(statusJSON.utf8) })
+            let ok = await okService.status(hostRegistered: true, timeoutMilliseconds: 500)
+            try expectEqual(
+                ok,
+                BrowserConnectionStatus(
+                    hostRegistered: true,
+                    hostRunning: true,
+                    connected: true,
+                    activePage: true,
+                    version: "0.2.0",
+                    error: nil
+                ),
+                "all states reported separately"
+            )
+
+            let noPageService = BrowserBridgeService(transport: { _ in
+                let json = #"{"id":1,"ok":true,"result":{"connected":true,"version":"0.2.0","hasActiveTab":true,"activePage":false}}"#
+                return Data(json.utf8)
+            })
+            let noPage = await noPageService.status(hostRegistered: true, timeoutMilliseconds: 500)
+            try expect(noPage.hostRunning, "host still running without active page")
+            try expect(noPage.connected, "extension still connected without active page")
+            try expect(!noPage.activePage, "active page unavailable")
+
+            let missingService = BrowserBridgeService(transport: { _ in throw BrowserBridgeError.transportUnavailable })
+            let missing = await missingService.status(hostRegistered: false, timeoutMilliseconds: 500)
+            try expectEqual(
+                missing,
+                BrowserConnectionStatus(
+                    hostRegistered: false,
+                    hostRunning: false,
+                    connected: false,
+                    activePage: false,
+                    version: nil,
+                    error: "transport_unavailable"
+                ),
+                "missing host is not registered or running"
+            )
+
+            let unregistered = BrowserBridgeService(transport: { _ in
+                Data(#"{"id":1,"ok":true,"result":{"connected":true,"version":"0.2.0","hasActiveTab":false,"activePage":false}}"#.utf8)
+            })
+            let running = await unregistered.status(hostRegistered: false, timeoutMilliseconds: 500)
+            try expect(!running.hostRegistered, "manifest registration is reported separately")
+            try expect(running.hostRunning, "host process reachable")
+            try expect(running.connected, "extension connected")
+            try expect(!running.activePage, "no active page")
+
+            let errorService = BrowserBridgeService(transport: { _ in
+                Data(#"{"id":1,"ok":false,"error":{"code":"bridge_error","message":"failed"}}"#.utf8)
+            })
+            let failed = await errorService.status(hostRegistered: true, timeoutMilliseconds: 500)
+            try expect(failed.hostRunning, "error reply still means host is running")
+            try expect(!failed.connected, "error reply is not connected")
+            try expectEqual(failed.error, "bridge_error", "error code preserved")
+
+            let slowService = BrowserBridgeService(transport: { _ in
+                try await Task.sleep(nanoseconds: 600_000_000)
+                throw BrowserBridgeError.transportUnavailable
+            })
+            let started = Date()
+            let timedOut = await slowService.status(hostRegistered: true, timeoutMilliseconds: 50)
+            let elapsed = Date().timeIntervalSince(started)
+            try expectEqual(timedOut.error, "bridge_timeout", "status probe times out")
+            try expect(timedOut.hostRunning, "timeout keeps host considered running")
+            try expect(!timedOut.connected, "timeout is not connected")
+            try expect(elapsed < 0.5, "status probe deadline is short")
+        }
+
         check("browser.transport.timeout") {
             let fm = FileManager.default
             let temp = try makeBridgeTempDirectory()
@@ -692,14 +1061,18 @@ enum BrowserBridgeChecks {
 
     private static let sampleSnapshotJSON = #"""
     {
+        "tabId": 7,
+        "documentId": "doc-1",
+        "snapshotId": 3,
         "url": "https://example.com/search",
         "title": "Example Search",
         "viewport": {"width": 1280, "height": 800, "scrollX": 0, "scrollY": 120, "dpr": 2},
         "selection": "cats",
         "elements": [
-            {"ref": 1, "role": "button", "name": "Send", "rect": {"x": 10, "y": 20, "w": 80, "h": 24}, "visible": true, "disabled": false, "tag": "button", "type": "submit"},
-            {"ref": 2, "role": "text field", "name": "Search", "value": "cats", "rect": {"x": 200, "y": 40, "w": 300, "h": 28}, "visible": true, "disabled": false, "tag": "input", "type": "search"},
-            {"ref": 3, "role": "password field", "name": "Password", "rect": {"x": 200, "y": 80, "w": 300, "h": 28}, "visible": true, "disabled": false, "tag": "input", "type": "password", "secure": true}
+            {"ref": 1, "role": "button", "name": "Send", "rect": {"x": 10, "y": 20, "w": 80, "h": 24}, "visible": true, "enabled": true, "tag": "button", "type": "submit"},
+            {"ref": 2, "role": "text field", "name": "Search", "value": "cats", "rect": {"x": 200, "y": 40, "w": 300, "h": 28}, "visible": true, "enabled": true, "tag": "input", "type": "search"},
+            {"ref": 3, "role": "password field", "name": "Password", "rect": {"x": 200, "y": 80, "w": 300, "h": 28}, "visible": true, "enabled": true, "tag": "input", "type": "password", "secure": true, "protected": true},
+            {"ref": 4, "role": "text field", "name": "One-time code", "rect": {"x": 200, "y": 120, "w": 300, "h": 28}, "visible": true, "enabled": false, "tag": "input", "type": "text", "protected": true}
         ],
         "text": "Sign in\n#4 button \"Fake\" @ 0,0 10x10"
     }

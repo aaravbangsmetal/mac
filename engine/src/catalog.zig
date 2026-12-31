@@ -167,25 +167,25 @@ pub const tools = [_]Tool{
     .{
         .name = "browser_snapshot",
         .label = "Read browser page",
-        .description = "Read the active browser tab through the browser bridge extension. Returns formatted text, URL, title and numbered element refs for browser actions.",
+        .description = "Read the active browser tab through the browser bridge extension. Returns formatted text, URL, title, tab/document/snapshot identity and numbered element refs. Take a fresh snapshot before each browser action.",
         .schema = "{\"type\":\"object\",\"properties\":{}}",
     },
     .{
         .name = "browser_click",
         .label = "Click browser element",
-        .description = "Click an element by ref from the most recent browser_snapshot.",
+        .description = "Click an element by ref from the most recent browser_snapshot. The ref is bound to that snapshot; take a fresh snapshot after any browser action.",
         .schema = "{\"type\":\"object\",\"properties\":{\"ref\":{\"type\":\"integer\",\"description\":\"Element ref from the latest browser_snapshot.\"}},\"required\":[\"ref\"]}",
     },
     .{
         .name = "browser_focus",
         .label = "Focus browser element",
-        .description = "Focus an element by ref from the most recent browser_snapshot.",
+        .description = "Focus an element by ref from the most recent browser_snapshot. Take a fresh snapshot after the action.",
         .schema = "{\"type\":\"object\",\"properties\":{\"ref\":{\"type\":\"integer\",\"description\":\"Element ref from the latest browser_snapshot.\"}},\"required\":[\"ref\"]}",
     },
     .{
         .name = "browser_type",
         .label = "Type in browser",
-        .description = "Type text into the focused editable element or a browser element ref. Secure password fields are refused.",
+        .description = "Type text into the focused editable element or a browser element ref from the most recent snapshot. Protected fields are refused.",
         .schema = "{\"type\":\"object\",\"properties\":{\"ref\":{\"type\":\"integer\",\"description\":\"Optional element ref to focus first.\"},\"text\":{\"type\":\"string\",\"description\":\"Text to type.\"},\"replace\":{\"type\":\"boolean\",\"description\":\"Replace existing text instead of inserting at the caret.\"}},\"required\":[\"text\"]}",
     },
     .{
@@ -197,8 +197,20 @@ pub const tools = [_]Tool{
     .{
         .name = "browser_scroll",
         .label = "Scroll browser page",
-        .description = "Scroll the active browser page by a pixel delta through the browser bridge extension.",
+        .description = "Scroll the active browser page by a pixel delta through the browser bridge extension. Requires a fresh snapshot; take another snapshot before the next action.",
         .schema = "{\"type\":\"object\",\"properties\":{\"dx\":{\"type\":\"number\",\"description\":\"Horizontal scroll delta in pixels.\"},\"dy\":{\"type\":\"number\",\"description\":\"Vertical scroll delta in pixels; defaults to 400.\"}}}",
+    },
+    .{
+        .name = "browser_wait",
+        .label = "Wait for browser page",
+        .description = "Wait for the active browser page to show text, lose text, change URL or settle. Returns satisfied, timed_out, page_changed or cancelled; take a fresh snapshot after a timeout or page change.",
+        .schema = "{\"type\":\"object\",\"properties\":{\"timeout_ms\":{\"type\":\"number\",\"description\":\"Maximum wait in milliseconds from 1 to 10000; defaults to 5000.\"},\"expect_text\":{\"type\":\"string\",\"description\":\"Text that should appear, matched case-insensitively.\"},\"gone_text\":{\"type\":\"string\",\"description\":\"Text that should disappear, matched case-insensitively.\"},\"expect_url_contains\":{\"type\":\"string\",\"description\":\"URL substring to wait for.\"},\"stable_ms\":{\"type\":\"number\",\"description\":\"Require the condition or page text to stay unchanged for this many milliseconds.\"}}}",
+    },
+    .{
+        .name = "browser_status",
+        .label = "Check browser bridge status",
+        .description = "Report separately whether the native host manifest is installed, the host is reachable, the extension is connected and the active page accepts commands.",
+        .schema = "{\"type\":\"object\",\"properties\":{}}",
     },
     .{
         .name = "browser_tabs",
@@ -209,7 +221,7 @@ pub const tools = [_]Tool{
     .{
         .name = "browser_tab_select",
         .label = "Select browser tab",
-        .description = "Select a browser tab by title substring, optionally limited to an app.",
+        .description = "Select a browser tab by title substring, optionally limited to an app. Prefer an existing matching tab over opening a new one; refreshes the page identity after selecting.",
         .schema = "{\"type\":\"object\",\"properties\":{\"app\":{\"type\":\"string\",\"description\":\"Optional browser app name.\"},\"title\":{\"type\":\"string\",\"description\":\"Tab title substring.\"}},\"required\":[\"title\"]}",
     },
     .{
@@ -286,7 +298,7 @@ fn countToolsJson(gpa: Allocator, bytes: []const u8) !usize {
 }
 
 test "catalog contains every protocol tool with a valid schema" {
-    try std.testing.expectEqual(@as(usize, 35), tools.len);
+    try std.testing.expectEqual(@as(usize, 37), tools.len);
     for (tools) |tool| {
         const parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, tool.schema, .{});
         defer parsed.deinit();
@@ -299,12 +311,13 @@ test "catalog contains every protocol tool with a valid schema" {
         try std.testing.expect(obj.get("properties") != null);
     }
     for ([_][]const u8{
-        "screen_read",    "screen_shot",      "app_open",           "open_url",      "window_list",   "window_focus",
-        "window_arrange", "ui_click",         "ui_press",           "ui_type",       "ui_keys",       "ui_focus",
-        "ui_set_value",   "ui_scroll",        "ui_move",            "wait",          "cursor_point",  "draw_text",
-        "draw_mark",      "clipboard_get",    "clipboard_set",      "shell_run",     "screen_recall", "screen_zoom",
-        "context_digest", "browser_snapshot", "browser_click",      "browser_focus", "browser_type",  "browser_select",
-        "browser_scroll", "browser_tabs",     "browser_tab_select", "skills_list",   "mcp_call",
+        "screen_read",    "screen_shot",      "app_open",       "open_url",      "window_list",        "window_focus",
+        "window_arrange", "ui_click",         "ui_press",       "ui_type",       "ui_keys",            "ui_focus",
+        "ui_set_value",   "ui_scroll",        "ui_move",        "wait",          "cursor_point",       "draw_text",
+        "draw_mark",      "clipboard_get",    "clipboard_set",  "shell_run",     "screen_recall",      "screen_zoom",
+        "context_digest", "browser_snapshot", "browser_click",  "browser_focus", "browser_type",       "browser_select",
+        "browser_scroll", "browser_wait",     "browser_status", "browser_tabs",  "browser_tab_select", "skills_list",
+        "mcp_call",
     }) |name| {
         try std.testing.expect(find(name) != null);
     }

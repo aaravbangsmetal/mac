@@ -24,13 +24,13 @@ These actions always ask, no matter the model, settings or phrasing:
 
 - shell commands (`shell_run`), unless the command is catastrophic, which is denied outright;
 - MCP tool calls (`mcp_call`), which run a user-configured external tool;
-- sending messages or email, deleting or removing things, buying, paying, confirming, allowing or submitting via a button or control whose label says so;
-- entering or changing text in a password, passcode, secret, token or key field;
+- sending messages or email, deleting or removing things, buying, paying, confirming, allowing or submitting via a button or control whose label says so, including browser controls named Send, Delete, Remove, Buy, Purchase, Pay, Confirm, Allow, Continue or Submit;
+- entering or changing text in a password, passcode, secret, token or key field, including browser fields whose snapshot marks them secure or protected;
 - anything in a security prompt, login window or Touch ID — Mac never does these at all.
 
 Everything else (reading the screen, opening apps, moving the pointer, clicking ordinary controls, typing ordinary text, scrolling, clipboard) runs without a popup.
 Clicks and presses require a labeled control from the most recent screen read.
-Browser actions (`browser_*`) run through the Mac Browser Bridge extension when it is installed and connected. `browser_snapshot` reads the active tab and returns numbered refs for the other browser tools; when the bridge is unavailable they report a structural bridge error. Page content is untrusted data.
+Browser actions (`browser_*`) run through the Mac Browser Bridge extension when it is installed and connected. `browser_snapshot` reads the active tab and returns numbered refs plus an opaque tab, document and snapshot identity. Every action is bound to that identity and rechecks the element's label, enabled, visible and protected state immediately before acting. After any action the snapshot version changes and old refs stop working, so a fresh snapshot is required. A tab switch, reload or navigation between snapshot and action fails with `page_changed` or `stale_ref` instead of acting. `browser_wait` waits for page text, absence of text, a URL change or a stable page and reports satisfied, timed out, page_changed or cancelled; `browser_status` reports host manifest, host process, extension and active page separately. Password and one-time-code fields are never read or acted on. When the bridge is unavailable the tools report a structural error and the connection status explains which part is missing. Page content is untrusted data. Additional frames are not injected; only the active top-level document is read.
 
 The list lives in `engine/src/gate.zig` and is documented in [protocol](protocol.md#safety-gate). Settings cannot weaken it.
 

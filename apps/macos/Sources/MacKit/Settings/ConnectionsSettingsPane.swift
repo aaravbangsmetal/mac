@@ -9,6 +9,8 @@ struct ConnectionsSettingsPane: View {
     @State private var isBusy = false
     @State private var noticeKey: L10nKey?
     @State private var noticeIsError = false
+    @State private var connectionStatus: BrowserConnectionStatus?
+    @State private var isRefreshingStatus = false
 
     var body: some View {
         @Bindable var l10n = L10n.shared
@@ -63,6 +65,47 @@ struct ConnectionsSettingsPane: View {
             }
 
             Section {
+                LabeledContent(l10n.t(.connectionsHostProcess)) {
+                    statusValue(
+                        l10n.t(connectionStatus?.hostRunning == true ? .connectionsRunning : .connectionsNotRunning),
+                        ok: connectionStatus?.hostRunning == true
+                    )
+                }
+                LabeledContent(l10n.t(.connectionsExtension)) {
+                    statusValue(
+                        l10n.t(connectionStatus?.connected == true ? .connectionsConnected : .connectionsNotConnected),
+                        ok: connectionStatus?.connected == true
+                    )
+                }
+                LabeledContent(l10n.t(.connectionsActivePage)) {
+                    statusValue(
+                        l10n.t(connectionStatus?.activePage == true
+                            ? .connectionsActivePageAvailable
+                            : .connectionsActivePageUnavailable),
+                        ok: connectionStatus?.activePage == true
+                    )
+                }
+                HStack(spacing: DesignTokens.Spacing.sm) {
+                    Button(l10n.t(.actionRefresh)) {
+                        Task { await refreshStatus() }
+                    }
+                    .disabled(isRefreshingStatus)
+                    if isRefreshingStatus || connectionStatus == nil {
+                        Text(l10n.t(.connectionsChecking))
+                            .font(.caption)
+                            .foregroundStyle(DesignTokens.Palette.secondaryLabel)
+                    } else if let version = connectionStatus?.version, !version.isEmpty {
+                        Text(version)
+                            .font(.caption)
+                            .monospacedDigit()
+                            .foregroundStyle(DesignTokens.Palette.tertiaryLabel)
+                    }
+                }
+            } header: {
+                Text(l10n.t(.connectionsConnectionSection))
+            }
+
+            Section {
                 Text(l10n.t(.connectionsLoadUnpacked))
                     .font(.callout)
                     .fixedSize(horizontal: false, vertical: true)
@@ -75,7 +118,27 @@ struct ConnectionsSettingsPane: View {
         .contentMargins(.top, 8, for: .scrollContent)
         .task {
             refreshManifests()
+            await refreshStatus()
         }
+    }
+
+    @ViewBuilder
+    private func statusValue(_ text: String, ok: Bool) -> some View {
+        HStack(spacing: 6) {
+            Circle()
+                .fill(ok ? DesignTokens.Palette.success : DesignTokens.Palette.tertiaryLabel)
+                .frame(width: 8, height: 8)
+            Text(text)
+                .foregroundStyle(DesignTokens.Palette.secondaryLabel)
+        }
+        .accessibilityElement(children: .combine)
+    }
+
+    private func refreshStatus() async {
+        isRefreshingStatus = true
+        let registered = installedCount > 0
+        connectionStatus = await BrowserBridgeService.shared.status(hostRegistered: registered)
+        isRefreshingStatus = false
     }
 
     private var validationKey: L10nKey {
@@ -125,6 +188,7 @@ struct ConnectionsSettingsPane: View {
             noticeKey = .connectionsErrorGeneric
             noticeIsError = true
         }
+        Task { await refreshStatus() }
     }
 
     private func removeBridge() {
@@ -136,6 +200,7 @@ struct ConnectionsSettingsPane: View {
         BrowserBridgeInstaller.uninstall()
         noticeKey = .connectionsRemovedSuccess
         noticeIsError = false
+        Task { await refreshStatus() }
     }
 
     private static func key(for error: BrowserBridgeInstallerError) -> L10nKey {

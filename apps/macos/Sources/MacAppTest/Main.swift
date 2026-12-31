@@ -13,6 +13,9 @@ struct MacAppTestMain {
             ShellChecks.register()
             MemoryChecks.register()
             LocalSpeechChecks.register()
+            VoiceFlowChecks.register()
+            ScreenMemoryChecks.register()
+            BrowserBridgeChecks.register()
         }
         let code = await CheckRunner.shared.runAll()
         exit(code)

@@ -2,13 +2,13 @@ import Foundation
 
 /// A JSON value decoded without Objective-C bridging, so booleans, numbers
 /// and nulls stay distinct and the type is `Equatable` and `Sendable`.
-public enum JSONValue: Equatable, Sendable, Codable {
+public enum DOMJSONValue: Equatable, Sendable, Codable {
     case null
     case bool(Bool)
     case number(Double)
     case string(String)
-    case array([JSONValue])
-    case object([String: JSONValue])
+    case array([DOMJSONValue])
+    case object([String: DOMJSONValue])
 
     public init(from decoder: Decoder) throws {
         let container = try decoder.singleValueContainer()
@@ -20,9 +20,9 @@ public enum JSONValue: Equatable, Sendable, Codable {
             self = .number(value)
         } else if let value = try? container.decode(String.self) {
             self = .string(value)
-        } else if let value = try? container.decode([JSONValue].self) {
+        } else if let value = try? container.decode([DOMJSONValue].self) {
             self = .array(value)
-        } else if let value = try? container.decode([String: JSONValue].self) {
+        } else if let value = try? container.decode([String: DOMJSONValue].self) {
             self = .object(value)
         } else {
             throw DecodingError.dataCorruptedError(
@@ -78,21 +78,21 @@ public enum JSONValue: Equatable, Sendable, Codable {
         return nil
     }
 
-    public var objectValue: [String: JSONValue]? {
+    public var objectValue: [String: DOMJSONValue]? {
         if case .object(let value) = self {
             return value
         }
         return nil
     }
 
-    public var arrayValue: [JSONValue]? {
+    public var arrayValue: [DOMJSONValue]? {
         if case .array(let value) = self {
             return value
         }
         return nil
     }
 
-    public subscript(key: String) -> JSONValue? {
+    public subscript(key: String) -> DOMJSONValue? {
         objectValue?[key]
     }
 
@@ -167,13 +167,13 @@ public enum DOMCommand: Equatable, Sendable {
 
     /// Parses a request object, returning `nil` for unknown methods or bad
     /// argument types so the host can answer with `bad_request`.
-    public static func parse(message: JSONValue) -> (id: Int, command: DOMCommand)? {
+    public static func parse(message: DOMJSONValue) -> (id: Int, command: DOMCommand)? {
         guard case .object(let fields) = message,
               let id = fields["id"]?.intValue,
               let method = fields["method"]?.stringValue else {
             return nil
         }
-        let params: [String: JSONValue]
+        let params: [String: DOMJSONValue]
         if let rawParams = fields["params"], rawParams != .null {
             guard case .object(let object) = rawParams else {
                 return nil
@@ -245,13 +245,13 @@ public enum DOMCommand: Equatable, Sendable {
     }
 
     public static func parse(data: Data) -> (id: Int, command: DOMCommand)? {
-        guard let value = try? JSONDecoder().decode(JSONValue.self, from: data) else {
+        guard let value = try? JSONDecoder().decode(DOMJSONValue.self, from: data) else {
             return nil
         }
         return parse(message: value)
     }
 
-    private static func positiveRef(_ value: JSONValue?) -> Int? {
+    private static func positiveRef(_ value: DOMJSONValue?) -> Int? {
         guard let ref = value?.intValue, ref >= 1 else {
             return nil
         }
@@ -269,7 +269,7 @@ public struct DOMResponseError: Equatable, Sendable {
         self.message = message
     }
 
-    static func parse(_ value: JSONValue) -> DOMResponseError? {
+    static func parse(_ value: DOMJSONValue) -> DOMResponseError? {
         switch value {
         case .string(let code):
             return DOMResponseError(code: code, message: code)
@@ -287,10 +287,10 @@ public struct DOMResponseError: Equatable, Sendable {
 public struct DOMResponse: Equatable, Sendable {
     public var id: Int
     public var ok: Bool
-    public var result: JSONValue?
+    public var result: DOMJSONValue?
     public var error: DOMResponseError?
 
-    public init(id: Int, ok: Bool, result: JSONValue? = nil, error: DOMResponseError? = nil) {
+    public init(id: Int, ok: Bool, result: DOMJSONValue? = nil, error: DOMResponseError? = nil) {
         self.id = id
         self.ok = ok
         self.result = result
@@ -316,9 +316,9 @@ public struct DOMResponse: Equatable, Sendable {
     }
 
     public static func parseResponse(from line: Data) throws -> DOMResponse {
-        let value: JSONValue
+        let value: DOMJSONValue
         do {
-            value = try JSONDecoder().decode(JSONValue.self, from: line)
+            value = try JSONDecoder().decode(DOMJSONValue.self, from: line)
         } catch {
             throw BrowserBridgeError.invalidResponse
         }
@@ -327,7 +327,7 @@ public struct DOMResponse: Equatable, Sendable {
               let ok = fields["ok"]?.boolValue else {
             throw BrowserBridgeError.invalidResponse
         }
-        var result: JSONValue?
+        var result: DOMJSONValue?
         if let raw = fields["result"], raw != .null {
             result = raw
         }

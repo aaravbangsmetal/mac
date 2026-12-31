@@ -93,7 +93,7 @@ public enum NativeMessagingHost {
     }
 
     private static func requestID(in body: Data) -> Int? {
-        guard let value = try? JSONDecoder().decode(JSONValue.self, from: body),
+        guard let value = try? JSONDecoder().decode(DOMJSONValue.self, from: body),
               case .object(let fields) = value else {
             return nil
         }

@@ -335,7 +335,7 @@ enum BrowserBridgeChecks {
             let snapshotData = Data(sampleSnapshotJSON.utf8)
             let snapshotObject = try JSONSerialization.jsonObject(with: snapshotData)
             let transport: BrowserBridgeService.Transport = { request in
-                let value = try JSONDecoder().decode(JSONValue.self, from: request)
+                let value = try JSONDecoder().decode(DOMJSONValue.self, from: request)
                 guard let id = value["id"]?.intValue, let method = value["method"]?.stringValue else {
                     throw BrowserBridgeError.invalidResponse
                 }

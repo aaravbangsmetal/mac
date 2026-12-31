@@ -39,6 +39,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     func applicationDidFinishLaunching(_ notification: Notification) {
         if activateExistingInstanceAndTerminate() { return }
 
+        _ = L10n.shared.adoptLanguageIfUnset(fromReplyLanguage: SettingsStore.shared.language)
+
         let coordinator = AppCoordinator.shared
         self.coordinator = coordinator
         coordinator.start()

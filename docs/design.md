@@ -47,7 +47,7 @@ Confirmations are native macOS buttons inside the expanded notch, not a separate
 
 ## Settings
 
-Settings is a real window: `NSWindowController` with `.fullSizeContentView`, `NavigationSplitView` sidebar (`General`, `Brains`, `Voice`, `Permissions`, `About`), grouped `Form` panes with native controls, system materials and sidebar SF Symbol tiles. No custom chrome, no web styling. See [native-macos](native-macos.md#settings-window).
+Settings is a real window: `NSWindowController` with `.fullSizeContentView`, `NavigationSplitView` sidebar (`General`, `Brains`, `Voice`, `Memory`, `Skills`, `Connections`, `Permissions`, `About`), grouped `Form` panes with native controls, system materials and sidebar SF Symbol tiles. No custom chrome, no web styling. See [native-macos](native-macos.md#settings-window).
 
 ## Onboarding
 

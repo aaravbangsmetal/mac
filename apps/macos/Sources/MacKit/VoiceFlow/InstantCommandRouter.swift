@@ -1,6 +1,6 @@
 import Foundation
 
-public enum ScrollDirection: String, Sendable, Equatable {
+public enum VoiceScrollDirection: String, Sendable, Equatable {
     case up
     case down
     case left
@@ -14,7 +14,7 @@ public enum InstantCommand: Equatable, Sendable, Hashable {
     case cancel
     case hideNotch
     case showNotch
-    case scroll(direction: ScrollDirection)
+    case scroll(direction: VoiceScrollDirection)
     case none
 }
 
@@ -187,7 +187,7 @@ public enum InstantCommandRouter {
 
     // MARK: - Scroll
 
-    private static let scrollDirections: [String: ScrollDirection] = [
+    private static let scrollDirections: [String: VoiceScrollDirection] = [
         "up": .up, "top": .up, "upward": .up, "upwards": .up, "less": .up,
         "down": .down, "bottom": .down, "downward": .down, "downwards": .down,
         "more": .down, "further": .down, "forward": .down,
@@ -205,12 +205,12 @@ public enum InstantCommandRouter {
     /// "scroll more/further" (continues downward), "scroll less" (upward) and
     /// filler variations. Returns nil if any word is neither filler nor a
     /// direction.
-    private static func parseScroll(_ words: [String]) -> ScrollDirection? {
+    private static func parseScroll(_ words: [String]) -> VoiceScrollDirection? {
         guard let first = words.first, first == "scroll" || first == "page" else { return nil }
         let rest = words.dropFirst()
         guard !rest.isEmpty else { return nil }
 
-        var direction: ScrollDirection?
+        var direction: VoiceScrollDirection?
         for word in rest {
             if let found = scrollDirections[word] {
                 if direction == nil { direction = found }

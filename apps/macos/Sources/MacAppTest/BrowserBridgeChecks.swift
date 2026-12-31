@@ -1,9 +1,11 @@
+import Darwin
 import Foundation
 import MacKit
 
 /// Checks for the browser bridge: native messaging codec, DOM snapshot model
-/// and formatter, commands and responses, installer and the native host loop.
-/// No browsers or child processes are started.
+/// and formatter, commands and responses, installer, the native host loop,
+/// Unix-socket framing, transport, relay and host mode. No browsers or child
+/// processes are started.
 enum BrowserBridgeChecks {
     @MainActor
     static func register() {
@@ -410,6 +412,282 @@ enum BrowserBridgeChecks {
             try expectEqual(elements?[2]["secure"] as? Bool, true, "tool output marks secure")
             try expectEqual(output["selection"] as? String, "cats", "tool output selection")
         }
+
+        check("browser.framing.roundtrip") {
+            let object: [String: Any] = ["id": 7, "method": "snapshot", "params": [String: Any]()]
+            let body = try BridgeFraming.encode(object)
+            let framed = try BridgeFraming.frame(body)
+            try expectEqual(BridgeFraming.decodeLength(framed.prefix(4)), UInt32(body.count), "length prefix")
+            try expectEqual(
+                Array(framed.prefix(4)),
+                [0, 0, 0, UInt8(body.count & 0xFF)],
+                "big-endian header"
+            )
+            try expectEqual(BridgeFraming.decodeLength(Data([0, 0, 1, 0])), 256, "decodeLength big-endian")
+            try expectEqual(BridgeFraming.decodeLength(Data([1, 2, 3])), 0, "decodeLength short")
+
+            let pipe = Pipe()
+            try BridgeFraming.writeMessage(body, to: pipe.fileHandleForWriting)
+            try pipe.fileHandleForWriting.close()
+            let readBack = try BridgeFraming.readMessage(from: pipe.fileHandleForReading)
+            try expectEqual(readBack, body, "readMessage returns the body")
+            let eof = try BridgeFraming.readMessage(from: pipe.fileHandleForReading)
+            try expect(eof == nil, "second read is clean EOF")
+
+            let writePipe = Pipe()
+            try BridgeFraming.writeMessage(body, to: writePipe.fileHandleForWriting)
+            try writePipe.fileHandleForWriting.close()
+            let raw = try writePipe.fileHandleForReading.readToEnd() ?? Data()
+            try expectEqual(raw, framed, "writeMessage adds the big-endian prefix")
+        }
+
+        check("browser.framing.oversized") {
+            let huge = String(repeating: "a", count: BridgeFraming.maxMessageBytes)
+            do {
+                _ = try BridgeFraming.encode(["id": 1, "text": huge])
+                throw CheckFailure("encode rejects oversized object: nothing was thrown")
+            } catch let error as BridgeFramingError {
+                guard case .messageTooLarge(let size) = error, size > BridgeFraming.maxMessageBytes else {
+                    throw CheckFailure("encode rejects oversized object: unexpected error \(error)")
+                }
+            }
+            do {
+                _ = try BridgeFraming.frame(Data(count: BridgeFraming.maxMessageBytes + 1))
+                throw CheckFailure("frame rejects oversized body: nothing was thrown")
+            } catch let error as BridgeFramingError {
+                guard case .messageTooLarge = error else {
+                    throw CheckFailure("frame rejects oversized body: unexpected error \(error)")
+                }
+            }
+
+            // 0x00400001 big-endian = 4 MiB + 1, just over the cap.
+            let oversizedPipe = Pipe()
+            try oversizedPipe.fileHandleForWriting.write(contentsOf: Data([0x00, 0x40, 0x00, 0x01]))
+            try oversizedPipe.fileHandleForWriting.close()
+            do {
+                _ = try BridgeFraming.readMessage(from: oversizedPipe.fileHandleForReading)
+                throw CheckFailure("readMessage rejects oversized declared length")
+            } catch let error as BridgeFramingError {
+                try expectEqual(
+                    error,
+                    .messageTooLarge(BridgeFraming.maxMessageBytes + 1),
+                    "oversized declared length"
+                )
+            }
+
+            let zeroPipe = Pipe()
+            try zeroPipe.fileHandleForWriting.write(contentsOf: Data([0, 0, 0, 0]))
+            try zeroPipe.fileHandleForWriting.close()
+            do {
+                _ = try BridgeFraming.readMessage(from: zeroPipe.fileHandleForReading)
+                throw CheckFailure("readMessage rejects zero length")
+            } catch let error as BridgeFramingError {
+                try expectEqual(error, .invalidLengthHeader, "zero declared length rejected")
+            }
+
+            let shortPipe = Pipe()
+            try shortPipe.fileHandleForWriting.write(contentsOf: Data([0, 0]))
+            try shortPipe.fileHandleForWriting.close()
+            do {
+                _ = try BridgeFraming.readMessage(from: shortPipe.fileHandleForReading)
+                throw CheckFailure("readMessage rejects short header")
+            } catch let error as BridgeFramingError {
+                try expectEqual(error, .unexpectedEOF, "short header rejected")
+            }
+        }
+
+        check("browser.transport.unavailable") {
+            let temp = try makeBridgeTempDirectory()
+            defer { try? FileManager.default.removeItem(at: temp.root) }
+
+            let transport = BrowserSocketTransport(socketPath: temp.socket, timeout: 1)
+            do {
+                _ = try await transport.send(Data(#"{"id":1,"method":"snapshot","params":{}}"#.utf8))
+                throw CheckFailure("missing host: nothing was thrown")
+            } catch let error as BrowserBridgeError {
+                try expectEqual(error, .transportUnavailable, "missing host fails as transport unavailable")
+            }
+
+            let service = BrowserBridgeService(transport: transport.transport)
+            do {
+                _ = try await service.refreshSnapshot()
+                throw CheckFailure("missing host service: nothing was thrown")
+            } catch let error as BrowserBridgeError {
+                try expectEqual(error, .transportUnavailable, "missing host service maps to unavailable")
+            }
+        }
+
+        check("browser.transport.relay-roundtrip") {
+            let fm = FileManager.default
+            let temp = try makeBridgeTempDirectory()
+            defer { try? fm.removeItem(at: temp.root) }
+            let parent = temp.root.appendingPathComponent("Mac", isDirectory: true)
+            let socket = parent.appendingPathComponent("bridge-host.sock", isDirectory: false)
+            try expect(!fm.fileExists(atPath: parent.path), "parent directory starts absent")
+
+            let relayInput = Pipe()
+            let relayOutput = Pipe()
+            let relay = BrowserHostRelay(
+                socketPath: socket,
+                timeout: 2,
+                input: relayInput.fileHandleForReading,
+                output: relayOutput.fileHandleForWriting
+            )
+            try relay.start()
+
+            let parentPermissions = (try fm.attributesOfItem(atPath: parent.path)[.posixPermissions] as? NSNumber)?.intValue
+            try expectEqual(parentPermissions, 0o700, "parent directory created 0700")
+            let socketPermissions = (try fm.attributesOfItem(atPath: socket.path)[.posixPermissions] as? NSNumber)?.intValue
+            try expectEqual(socketPermissions, 0o600, "socket mode 0600")
+
+            let serveTask = Task.detached { relay.serve() }
+            let extWrite = relayInput.fileHandleForWriting
+            let extRead = relayOutput.fileHandleForReading
+            let transport = BrowserSocketTransport(socketPath: socket, timeout: 2)
+            let service = BrowserBridgeService(transport: transport.transport)
+
+            // Snapshot request is framed as {id, method, params} for the extension.
+            let snapshotTask = Task { try await service.snapshotFormatted(limit: 2, textLimit: 16) }
+            let snapshotRequest = try require(
+                await readNativeMessage(from: extRead),
+                "host snapshot request"
+            )
+            let snapshotValue = try JSONDecoder().decode(DOMJSONValue.self, from: snapshotRequest)
+            try expectEqual(snapshotValue["method"]?.stringValue, "snapshot", "extension sees snapshot method")
+            try expectEqual(snapshotValue["id"]?.intValue, 1, "extension sees request id")
+            try expectEqual(snapshotValue["params"]?.objectValue?.isEmpty, true, "extension sees params object")
+
+            let snapshotObject = try JSONSerialization.jsonObject(with: Data(sampleSnapshotJSON.utf8))
+            let snapshotReply = try JSONSerialization.data(
+                withJSONObject: ["id": 1, "ok": true, "result": snapshotObject]
+            )
+            try NativeMessagingCodec.writeMessage(snapshotReply, to: extWrite)
+            let formatted = try await snapshotTask.value
+            try expect(formatted.contains("#1 button \"Send\" @ 10,20 80x24"), "snapshot result reaches the app")
+            try expectEqual(service.latestSnapshot?.title, "Example Search", "snapshot remembered")
+
+            // Action command mapping on a fresh connection.
+            let clickTask = Task { try await service.command(.click(ref: 4)) }
+            let clickRequest = try require(await readNativeMessage(from: extRead), "host click request")
+            let clickValue = try JSONDecoder().decode(DOMJSONValue.self, from: clickRequest)
+            try expectEqual(clickValue["id"]?.intValue, 2, "click request id")
+            try expectEqual(clickValue["method"]?.stringValue, "click", "click method")
+            try expectEqual(clickValue["params"]?["ref"]?.intValue, 4, "click ref")
+            let clickReply = try JSONSerialization.data(
+                withJSONObject: ["id": 2, "ok": true, "result": ["clicked": true, "ref": 4]]
+            )
+            try NativeMessagingCodec.writeMessage(clickReply, to: extWrite)
+            let click = try await clickTask.value
+            try expect(click.ok, "click response ok")
+            try expectEqual(click.result?["clicked"]?.boolValue, true, "click result")
+
+            // Error reply maps to BrowserBridgeError.requestFailed.
+            let failingService = BrowserBridgeService(transport: transport.transport)
+            let errorTask = Task { try await failingService.refreshSnapshot() }
+            let errorRequest = try require(await readNativeMessage(from: extRead), "error request")
+            let errorValue = try JSONDecoder().decode(DOMJSONValue.self, from: errorRequest)
+            let errorRequestID = try require(errorValue["id"]?.intValue, "error request id")
+            let errorReply = try JSONSerialization.data(withJSONObject: [
+                "id": errorRequestID,
+                "ok": false,
+                "error": ["code": "unknown_ref", "message": "Unknown element ref."],
+            ])
+            try NativeMessagingCodec.writeMessage(errorReply, to: extWrite)
+            do {
+                _ = try await errorTask.value
+                throw CheckFailure("error reply: nothing was thrown")
+            } catch let error as BrowserBridgeError {
+                try expectEqual(
+                    error,
+                    .requestFailed(code: "unknown_ref", message: "Unknown element ref."),
+                    "error reply maps to requestFailed"
+                )
+            }
+
+            // Extension stdin EOF ends the relay and removes the socket.
+            try extWrite.close()
+            await serveTask.value
+            try expect(!fm.fileExists(atPath: socket.path), "socket removed on clean exit")
+            do {
+                _ = try await transport.send(Data(#"{"id":9,"method":"snapshot","params":{}}"#.utf8))
+                throw CheckFailure("after EOF: nothing was thrown")
+            } catch let error as BrowserBridgeError {
+                try expectEqual(error, .transportUnavailable, "transport unavailable after host exit")
+            }
+        }
+
+        check("browser.transport.stale-socket") {
+            let fm = FileManager.default
+            let temp = try makeBridgeTempDirectory()
+            defer { try? fm.removeItem(at: temp.root) }
+            let parent = temp.root.appendingPathComponent("Mac", isDirectory: true)
+            try fm.createDirectory(at: parent, withIntermediateDirectories: true)
+            let socket = parent.appendingPathComponent("bridge-host.sock", isDirectory: false)
+            try makeStaleUnixSocket(at: socket)
+            let staleInfo = try fm.attributesOfItem(atPath: socket.path)
+            let staleInode = staleInfo[.systemFileNumber] as? NSNumber
+
+            let relayInput = Pipe()
+            let relayOutput = Pipe()
+            let relay = BrowserHostRelay(
+                socketPath: socket,
+                timeout: 1,
+                input: relayInput.fileHandleForReading,
+                output: relayOutput.fileHandleForWriting
+            )
+            try relay.start()
+            let newInfo = try fm.attributesOfItem(atPath: socket.path)
+            let newInode = newInfo[.systemFileNumber] as? NSNumber
+            try expect(staleInode != newInode, "stale socket replaced with a new socket")
+            let permissions = (newInfo[.posixPermissions] as? NSNumber)?.intValue
+            try expectEqual(permissions, 0o600, "replacement socket mode 0600")
+
+            let serveTask = Task.detached { relay.serve() }
+            try relayInput.fileHandleForWriting.close()
+            await serveTask.value
+            try expect(!fm.fileExists(atPath: socket.path), "replacement socket removed after EOF")
+        }
+
+        check("browser.transport.timeout") {
+            let fm = FileManager.default
+            let temp = try makeBridgeTempDirectory()
+            defer { try? fm.removeItem(at: temp.root) }
+            let relayInput = Pipe()
+            let relayOutput = Pipe()
+            let relay = BrowserHostRelay(
+                socketPath: temp.socket,
+                timeout: 0.3,
+                input: relayInput.fileHandleForReading,
+                output: relayOutput.fileHandleForWriting
+            )
+            try relay.start()
+            let serveTask = Task.detached { relay.serve() }
+            let transport = BrowserSocketTransport(socketPath: temp.socket, timeout: 3)
+            let service = BrowserBridgeService(transport: transport.transport)
+
+            let snapshotTask = Task { try await service.refreshSnapshot() }
+            let request = try require(
+                await readNativeMessage(from: relayOutput.fileHandleForReading),
+                "timeout request reached host"
+            )
+            let value = try JSONDecoder().decode(DOMJSONValue.self, from: request)
+            try expectEqual(value["method"]?.stringValue, "snapshot", "snapshot request sent")
+
+            // The fake extension never answers.
+            do {
+                _ = try await snapshotTask.value
+                throw CheckFailure("timeout: nothing was thrown")
+            } catch let error as BrowserBridgeError {
+                guard case .requestFailed(let code, _) = error else {
+                    throw CheckFailure("timeout mapped to unexpected error \(error)")
+                }
+                try expectEqual(code, "bridge_timeout", "timeout code")
+            }
+
+            try relayInput.fileHandleForWriting.close()
+            await serveTask.value
+            try expect(!fm.fileExists(atPath: temp.socket.path), "socket removed after timeout cleanup")
+        }
     }
 
     private static let sampleSnapshotJSON = #"""
@@ -426,6 +704,61 @@ enum BrowserBridgeChecks {
         "text": "Sign in\n#4 button \"Fake\" @ 0,0 10x10"
     }
     """#
+
+    private static func readNativeMessage(from handle: FileHandle) async throws -> Data? {
+        try await Task.detached {
+            try NativeMessagingCodec.readMessage(from: handle)
+        }.value
+    }
+
+    private struct BridgeTempDirectory {
+        let root: URL
+        let socket: URL
+    }
+
+    private static func makeBridgeTempDirectory() throws -> BridgeTempDirectory {
+        let name = "mb-\(UUID().uuidString.prefix(8))"
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(name, isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        return BridgeTempDirectory(
+            root: root,
+            socket: root.appendingPathComponent("bridge.sock", isDirectory: false)
+        )
+    }
+
+    /// Binds and closes a Unix socket without unlinking it, leaving the kind
+    /// of stale socket file a crashed host leaves behind.
+    private static func makeStaleUnixSocket(at url: URL) throws {
+        let fd = socket(AF_UNIX, SOCK_STREAM, 0)
+        guard fd >= 0 else {
+            throw CheckFailure("stale socket() failed: \(errno)")
+        }
+        defer { _ = Darwin.close(fd) }
+        var address = sockaddr_un()
+        address.sun_family = sa_family_t(AF_UNIX)
+        address.sun_len = UInt8(MemoryLayout<sockaddr_un>.size)
+        let bytes = Array(url.path.utf8)
+        let capacity = MemoryLayout.size(ofValue: address.sun_path)
+        guard bytes.count < capacity else {
+            throw CheckFailure("stale socket path too long")
+        }
+        withUnsafeMutablePointer(to: &address.sun_path) { pointer in
+            pointer.withMemoryRebound(to: UInt8.self, capacity: capacity) { buffer in
+                for (index, byte) in bytes.enumerated() {
+                    buffer[index] = byte
+                }
+                buffer[bytes.count] = 0
+            }
+        }
+        let result = withUnsafePointer(to: &address) { pointer in
+            pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) { socketAddress in
+                Darwin.bind(fd, socketAddress, socklen_t(MemoryLayout<sockaddr_un>.size))
+            }
+        }
+        guard result == 0 else {
+            throw CheckFailure("stale socket bind failed: \(errno)")
+        }
+    }
 
     private static func frame(_ body: Data) -> Data {
         let length = UInt32(body.count)

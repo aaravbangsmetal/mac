@@ -8,6 +8,7 @@ struct AboutSettingsPane: View {
 
     var body: some View {
         @Bindable var l10n = L10n.shared
+        @Bindable var updater = UpdaterController.shared
 
         Form {
             Section {
@@ -25,6 +26,33 @@ struct AboutSettingsPane: View {
                 Text(l10n.t(.aboutTagline))
                     .font(.body)
                     .fixedSize(horizontal: false, vertical: true)
+            }
+
+            Section(l10n.t(.aboutUpdates)) {
+                LabeledContent(l10n.t(.aboutUpdatesCurrentVersion)) {
+                    Text(appVersion)
+                        .foregroundStyle(DesignTokens.Palette.secondaryLabel)
+                }
+                HStack(spacing: DesignTokens.Spacing.sm) {
+                    Button(l10n.t(.menuCheckForUpdates)) {
+                        updater.checkForUpdates()
+                    }
+                    .disabled(!UpdatePresentation.canCheck(feedURL: updater.feedURL))
+                }
+                if let status = UpdatePresentation.status(
+                    feedURL: updater.feedURL,
+                    lastCheckedAt: updater.lastCheckedAt,
+                    lastError: updater.lastError,
+                    availableUpdateVersion: updater.availableUpdateVersion,
+                    lastCheckBlocked: updater.lastCheckBlocked
+                ) {
+                    Text(statusText(status, l10n: l10n))
+                        .font(.caption)
+                        .foregroundStyle(status.key == .aboutUpdatesError
+                            ? DesignTokens.Palette.danger
+                            : DesignTokens.Palette.secondaryLabel)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
             }
 
             Section(l10n.t(.aboutPrivacyTitle)) {
@@ -51,6 +79,13 @@ struct AboutSettingsPane: View {
         .formStyle(.grouped)
         .scrollContentBackground(.hidden)
         .contentMargins(.top, 8, for: .scrollContent)
+    }
+
+    private func statusText(_ status: UpdatePresentation.Status, l10n: L10n) -> String {
+        if let argument = status.argument {
+            return l10n.t(status.key, argument)
+        }
+        return l10n.t(status.key)
     }
 
     private var appVersion: String {

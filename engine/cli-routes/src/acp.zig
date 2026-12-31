@@ -165,6 +165,7 @@ pub const AcpEvent = union(enum) {
         id: []const u8,
         name: []const u8,
         args_json: []const u8,
+        kind: cli_event.ToolKind,
     },
     tool_call_update: struct {
         id: []const u8,
@@ -175,6 +176,10 @@ pub const AcpEvent = union(enum) {
         /// JSON-RPC request id formatted as a string.
         id: []const u8,
         title: []const u8,
+        /// Option ids advertised by the server for allowing and rejecting the
+        /// request, when present in `params.options`.
+        allow_option_id: ?[]const u8,
+        reject_option_id: ?[]const u8,
     },
     done: ?[]const u8,
     error_code: []const u8,
@@ -190,6 +195,7 @@ pub const AcpEvent = union(enum) {
                 alloc.free(call.name);
                 alloc.free(call.args_json);
             },
+            // kind is a coarse enum and owns no allocation.
             .tool_call_update => |update| {
                 alloc.free(update.id);
                 alloc.free(update.status);
@@ -198,6 +204,8 @@ pub const AcpEvent = union(enum) {
             .permission_request => |req| {
                 alloc.free(req.id);
                 alloc.free(req.title);
+                if (req.allow_option_id) |id| alloc.free(id);
+                if (req.reject_option_id) |id| alloc.free(id);
             },
             .done => |reason| if (reason) |r| alloc.free(r),
             .error_code => |code| alloc.free(code),
@@ -217,6 +225,7 @@ pub fn toCliEvent(e: AcpEvent) CliEvent {
             .id = call.id,
             .name = call.name,
             .arguments_json = call.args_json,
+            .kind = call.kind,
         } },
         .tool_call_update => |update| blk: {
             if (std.mem.eql(u8, update.status, "completed")) {
@@ -267,6 +276,13 @@ fn updateText(update: std.json.ObjectMap) ?[]const u8 {
     return json_util.getNonEmptyString(update, "text");
 }
 
+fn classifyToolKind(kind: ?[]const u8) cli_event.ToolKind {
+    const k = kind orelse return .tool;
+    if (std.mem.eql(u8, k, "execute") or std.mem.eql(u8, k, "exec") or std.mem.eql(u8, k, "command")) return .command;
+    if (std.mem.eql(u8, k, "edit") or std.mem.eql(u8, k, "write") or std.mem.eql(u8, k, "patch")) return .edit;
+    return .tool;
+}
+
 fn parseUpdate(alloc: Allocator, update: std.json.ObjectMap) ParseError!AcpEvent {
     const kind = json_util.getNonEmptyString(update, "sessionUpdate") orelse return .ignored;
 
@@ -293,6 +309,7 @@ fn parseUpdate(alloc: Allocator, update: std.json.ObjectMap) ParseError!AcpEvent
             .id = id_owned,
             .name = name_owned,
             .args_json = args,
+            .kind = classifyToolKind(json_util.getNonEmptyString(update, "kind")),
         } };
     }
     if (std.mem.eql(u8, kind, "tool_call_update")) {
@@ -311,6 +328,47 @@ fn parseUpdate(alloc: Allocator, update: std.json.ObjectMap) ParseError!AcpEvent
     }
     // "plan" and future update kinds carry nothing the engine acts on.
     return .ignored;
+}
+
+const PermissionOptions = struct {
+    allow: ?[]u8 = null,
+    reject: ?[]u8 = null,
+};
+
+fn parsePermissionOptions(alloc: Allocator, params: ?std.json.ObjectMap) Allocator.Error!PermissionOptions {
+    var allow_once: ?[]u8 = null;
+    var allow_always: ?[]u8 = null;
+    var reject_once: ?[]u8 = null;
+    var reject_always: ?[]u8 = null;
+    errdefer {
+        if (allow_once) |v| alloc.free(v);
+        if (allow_always) |v| alloc.free(v);
+        if (reject_once) |v| alloc.free(v);
+        if (reject_always) |v| alloc.free(v);
+    }
+    if (params) |p| {
+        if (json_util.getArray(p, "options")) |options| {
+            for (options) |item| {
+                const obj = json_util.asObject(item) orelse continue;
+                const option_id = json_util.getNonEmptyString(obj, "optionId") orelse continue;
+                const kind = json_util.getNonEmptyString(obj, "kind") orelse option_id;
+                if (std.mem.eql(u8, kind, "allow_once") or std.mem.eql(u8, option_id, "allow_once")) {
+                    if (allow_once == null) allow_once = try alloc.dupe(u8, option_id);
+                } else if (std.mem.eql(u8, kind, "allow_always")) {
+                    if (allow_always == null) allow_always = try alloc.dupe(u8, option_id);
+                } else if (std.mem.eql(u8, kind, "reject_once") or std.mem.eql(u8, option_id, "reject_once")) {
+                    if (reject_once == null) reject_once = try alloc.dupe(u8, option_id);
+                } else if (std.mem.eql(u8, kind, "reject_always")) {
+                    if (reject_always == null) reject_always = try alloc.dupe(u8, option_id);
+                }
+            }
+        }
+    }
+    const allow = allow_once orelse allow_always;
+    if (allow_once != null and allow_always != null) alloc.free(allow_always.?);
+    const reject = reject_once orelse reject_always;
+    if (reject_once != null and reject_always != null) alloc.free(reject_always.?);
+    return .{ .allow = allow, .reject = reject };
 }
 
 /// Parses one ACP line. Returned strings are allocated with `alloc`; free
@@ -344,7 +402,18 @@ pub fn parseLine(alloc: Allocator, line: []const u8) ParseError!AcpEvent {
                 if (title_src == null) title_src = json_util.getNonEmptyString(p, "title");
             }
             const title = try json_util.dupeOrEmpty(alloc, title_src);
-            return .{ .permission_request = .{ .id = id, .title = title } };
+            errdefer alloc.free(title);
+            const options = try parsePermissionOptions(alloc, params);
+            errdefer {
+                if (options.allow) |option| alloc.free(option);
+                if (options.reject) |option| alloc.free(option);
+            }
+            return .{ .permission_request = .{
+                .id = id,
+                .title = title,
+                .allow_option_id = options.allow,
+                .reject_option_id = options.reject,
+            } };
         }
 
         return .ignored;
@@ -485,8 +554,10 @@ test "parseLine handles session/update chunks, thoughts and tools" {
     try std.testing.expectEqualStrings("tc_1", call.tool_call.id);
     try std.testing.expectEqualStrings("Read screen", call.tool_call.name);
     try std.testing.expectEqualStrings("{\"app\":\"Notes\"}", call.tool_call.args_json);
+    try std.testing.expectEqual(cli_event.ToolKind.tool, call.tool_call.kind);
     const mapped_call = toCliEvent(call);
     try std.testing.expect(mapped_call == .tool_call);
+    try std.testing.expectEqual(cli_event.ToolKind.tool, mapped_call.tool_call.kind);
 
     // Missing rawInput becomes an empty object; missing title falls back to kind.
     const bare_call = try parseLine(alloc, "{\"method\":\"session/update\",\"params\":{\"update\":{\"sessionUpdate\":\"tool_call\",\"toolCallId\":\"tc_2\",\"kind\":\"execute\"}}}");
@@ -494,6 +565,7 @@ test "parseLine handles session/update chunks, thoughts and tools" {
     try std.testing.expect(bare_call == .tool_call);
     try std.testing.expectEqualStrings("execute", bare_call.tool_call.name);
     try std.testing.expectEqualStrings("{}", bare_call.tool_call.args_json);
+    try std.testing.expectEqual(cli_event.ToolKind.command, bare_call.tool_call.kind);
 }
 
 test "parseLine handles tool_call_update with content and maps finished ones" {
@@ -535,7 +607,15 @@ test "parseLine handles permission requests and errors" {
     try std.testing.expect(perm == .permission_request);
     try std.testing.expectEqualStrings("17", perm.permission_request.id);
     try std.testing.expectEqualStrings("Run shell command", perm.permission_request.title);
+    try std.testing.expect(perm.permission_request.allow_option_id == null);
+    try std.testing.expect(perm.permission_request.reject_option_id == null);
     try std.testing.expect(toCliEvent(perm) == .ignored);
+
+    const with_options = try parseLine(alloc, "{\"jsonrpc\":\"2.0\",\"id\":18,\"method\":\"session/request_permission\",\"params\":{\"toolCall\":{\"title\":\"Run shell command\"},\"options\":[{\"optionId\":\"opt_allow\",\"name\":\"Allow\",\"kind\":\"allow_once\"},{\"optionId\":\"opt_reject\",\"name\":\"Reject\",\"kind\":\"reject_once\"}]}}");
+    defer with_options.free(alloc);
+    try std.testing.expect(with_options == .permission_request);
+    try std.testing.expectEqualStrings("opt_allow", with_options.permission_request.allow_option_id.?);
+    try std.testing.expectEqualStrings("opt_reject", with_options.permission_request.reject_option_id.?);
 
     const string_id = try parseLine(alloc, "{\"jsonrpc\":\"2.0\",\"id\":\"perm_1\",\"method\":\"session/request_permission\",\"params\":{\"toolCall\":{\"title\":\"Open link\"}}}");
     defer string_id.free(alloc);

@@ -5,8 +5,10 @@ Chromium-based browser through a small Manifest V3 extension instead of
 pixels and Accessibility. It is an optional route: pages without the
 extension keep working through the normal screen tools.
 
-The bridge has no server and no network code. The extension talks to the app
-binary through browser native messaging, and the app models page content as
+The bridge has no network code and opens no TCP or UDP port. The extension
+talks to the browser-launched Mac host process through browser native
+messaging; the main app process reaches that host over a user-only Unix-domain
+socket in `~/Library/Application Support/Mac`. The app models page content as
 untrusted data.
 
 ## Components
@@ -19,41 +21,74 @@ untrusted data.
 | `apps/macos/Sources/MacKit/BrowserBridge/DOMSnapshot.swift` | `DOMRect`, `DOMElement`, `DOMSnapshot` (Codable) and `DOMFormatter`. |
 | `apps/macos/Sources/MacKit/BrowserBridge/DOMCommand.swift` | `DOMCommand`, `DOMResponse`, `JSONValue`; command encoding and response parsing. |
 | `apps/macos/Sources/MacKit/BrowserBridge/NativeMessaging.swift` | Native messaging wire codec: 4-byte little-endian length prefix plus UTF-8 JSON, 8 MB cap. |
-| `apps/macos/Sources/MacKit/BrowserBridge/NativeMessagingHost.swift` | Stdio loop for `MacApp --native-messaging`: reads commands, calls a handler, writes responses, exits on EOF. |
+| `apps/macos/Sources/MacKit/BrowserBridge/NativeMessagingHost.swift` | Invocation detection (`--native-messaging` or `chrome-extension://` origin) and the legacy read-only stdio loop kept for tests and manual checks. |
+| `apps/macos/Sources/MacKit/BrowserBridge/BridgeFraming.swift` | App-to-host socket framing: 4-byte big-endian length prefix plus UTF-8 JSON object, 4 MB cap. |
+| `apps/macos/Sources/MacKit/BrowserBridge/BridgeUnixSocket.swift` | Unix-domain socket helpers: non-blocking connections, `SO_NOSIGPIPE`, poll deadlines and framed reads/writes. |
+| `apps/macos/Sources/MacKit/BrowserBridge/BrowserSocketTransport.swift` | App-side transport to the host relay over `~/Library/Application Support/Mac/bridge-host.sock`; serializes commands and maps failures. |
+| `apps/macos/Sources/MacKit/BrowserBridge/BrowserHostRelay.swift` | Browser-launched host relay: binds the user-only socket and exchanges framed commands/replies with the extension over native messaging stdio. |
 | `apps/macos/Sources/MacKit/BrowserBridge/BrowserBridgeInstaller.swift` | Discovers existing `NativeMessagingHosts` folders under `~/Library/Application Support` and writes/removes the host manifest. |
-| `apps/macos/Sources/MacKit/BrowserBridge/BrowserBridgeService.swift` | `@MainActor` app-side client: command transport, latest snapshot, formatted snapshot, tool output, host handler. |
-| `apps/macos/Sources/MacAppTest/BrowserBridgeChecks.swift` | `BrowserBridgeChecks.register()` checks; no browsers or processes. |
+| `apps/macos/Sources/MacKit/BrowserBridge/BrowserBridgeService.swift` | `@MainActor` app-side client: command transport, latest snapshot, formatted snapshot, tool output. |
+| `apps/macos/Sources/MacApp/MacMain.swift` | Host-mode entry runs `BrowserHostRelay` without UI; the normal app configures `BrowserBridgeService.shared` with `BrowserSocketTransport` at launch. |
+| `apps/macos/Sources/MacAppTest/BrowserBridgeChecks.swift` | `BrowserBridgeChecks.register()` checks: codec, framing, socket transport, relay end-to-end with fake stdio; no browsers or external processes. |
 
 ## Architecture
 
 ```
 engine tool.call
-  -> app tool layer
+  -> app tool layer (ExtraTools)
   -> BrowserBridgeService.command(_:)            (app process, @MainActor)
-  -> transport closure: (Data) async throws -> Data
-  -> native host process: MacApp --native-messaging
-  -> NativeMessagingCodec (4-byte LE length + JSON)
+  -> BrowserSocketTransport.send(_:)             (serialized, 15 s timeout)
+  -> Unix domain socket:
+       ~/Library/Application Support/Mac/bridge-host.sock   (mode 0600)
+       4-byte big-endian length + JSON                      (4 MB cap)
+  -> BrowserHostRelay                            (browser-launched host process)
+  -> NativeMessagingCodec (4-byte LE length + JSON, 8 MB cap)
   -> browser native messaging port
   -> background.js service worker
   -> chrome.tabs.sendMessage -> content.js in the active tab (top frame)
   <- response {id, ok, result | error} on the same path back
 ```
 
-The app binary is the native messaging host named in the manifest. Browsers
-launch it with the caller origin as the first argument
-(`chrome-extension://<id>/`); when started by hand for testing it takes
-`--native-messaging`. `NativeMessagingHost.isNativeMessagingInvocation`
-recognises both. `NativeMessagingHost` is the stdio half: it reads one
-length-prefixed JSON command at a time from stdin, dispatches a `DOMCommand`
-to its handler closure, writes one length-prefixed JSON response to stdout,
-and returns cleanly on EOF. It never opens windows or touches UI.
+The app binary has two roles:
 
-`BrowserBridgeService` in the app process takes an injected transport
-closure `(Data) async throws -> Data`. The closure carries one command JSON
-object to the host channel and returns one response JSON object, so tests
-exercise parsing, formatting and errors with in-memory closures and no
-processes, sockets or loopback HTTP. The production transport between the
-app process and the browser-launched host is the integration seam.
+- **Normal app process.** `MacMain.main()` configures
+  `BrowserBridgeService.shared` with a `BrowserSocketTransport` before
+  `NSApplication` starts. Browser tool calls go to the socket path above. If
+  the host is not running, every command immediately fails with
+  `BrowserBridgeError.transportUnavailable`, which the tool layer reports as
+  `browser_bridge_unavailable`.
+- **Browser-launched host process.** The browser launches the same binary as
+  the native messaging host named in the manifest. It passes the caller origin
+  as the first argument (`chrome-extension://<id>/`); when started by hand for
+  testing it takes `--native-messaging`. `NativeMessagingHost.isNativeMessagingInvocation`
+  recognises both. `MacMain` handles this before `NSApplication` exists, so
+  host mode never creates windows, menus or a status item and never runs the
+  single-instance guard.
+
+In host mode, `BrowserHostRelay` creates the parent directory with mode 0700
+when needed, unlinks a stale socket file, binds `bridge-host.sock` with mode
+0600, and starts accepting app connections. It also installs signal handlers
+for `SIGTERM` and `SIGINT` that wake and stop the relay. Only framed native
+messaging messages are written to stdout; nothing else is printed there. On a
+clean EOF on stdin (the extension service worker disconnected), a stop
+signal, or a stream error, the relay exits its loop, closes its descriptors
+and unlinks the socket if the path still refers to the socket it created.
+
+The host relays one command at a time. It accepts repeated sequential
+connections and multiple sequential commands on one persistent connection.
+For each framed app request it writes one native messaging frame to stdout,
+waits for the matching reply on stdin, and returns one framed response to the
+app. A command whose reply does not arrive within 15 s gets a
+`bridge_timeout` error; a late reply to a timed-out command is skipped by id
+so it cannot be confused with the next command. An invalid app request gets
+`bad_request`; malformed extension replies get `bridge_error`.
+
+`BrowserSocketTransport` opens a fresh socket connection per command on a
+private serial queue, with a 15 s deadline. Connect failures, host
+disconnects and closed connections map to `transportUnavailable`; timeouts map
+to `requestFailed(code: "bridge_timeout", ...)`; malformed or oversized frames
+map to `invalidResponse`. It never blocks the main thread and never logs
+command payloads or page content.
 
 The extension's service worker receives command requests from the native host
 on the native port, resolves them against the active tab, and posts one JSON
@@ -64,9 +99,12 @@ the extension was installed), it injects `content.js` once with
 
 ## Wire protocol
 
-Every message is one JSON object. Chrome's native messaging transport adds
-the 4-byte little-endian length prefix; `NativeMessagingCodec` reads and
-writes that prefix.
+Every message is one JSON object. Chrome's native messaging transport adds the
+4-byte little-endian length prefix; `NativeMessagingCodec` reads and writes
+that prefix. The app-to-host Unix socket uses a separate 4-byte big-endian
+length prefix; `BridgeFraming` reads and writes that prefix. Both frame one
+UTF-8 JSON object and cap message size (4 MB on the socket, 8 MB on native
+messaging).
 
 Command request:
 
@@ -74,15 +112,19 @@ Command request:
 {"id": 3, "method": "click", "params": {"ref": 2}}
 ```
 
+`DOMCommand.jsonObject(id:)` always emits `id`, `method` and `params` (an
+empty object for `snapshot`), matching what `background.js` reads. The host
+relay forwards that object unchanged as the native messaging frame.
+
 | Method | Params | Result |
 |---|---|---|
-| `snapshot` | none | Snapshot object (below) |
+| `snapshot` | none (`{}`) | Snapshot object (below) |
 | `click` | `{"ref": n}` | `{"clicked": true, "ref": n}` |
 | `focus` | `{"ref": n}` | `{"focused": bool, "ref": n}` |
 | `type` | `{"ref"?: n, "text": string, "replace"?: bool}` | `{"typed": true}` |
 | `select` | `{"ref": n, "option": string}` | `{"selected": true}` |
 | `scroll` | `{"dx": n, "dy": n}` | `{"scrollX": n, "scrollY": n}` |
-| `status` | none | Answered by the service worker: `{"connected": true, "host", "version", "hasActiveTab"}` |
+| `status` | none | Answered by the service worker: `{"connected": true, "host", "version", "hasActiveTab"}`. Not part of `DOMCommand`; the host relay rejects it as `bad_request`. |
 
 `type` without `ref` targets the focused editable element. For inputs and
 text areas, the content script uses the native value setter (so framework
@@ -132,7 +174,10 @@ Error codes from the extension: `bad_params`, `unknown_ref`, `stale_ref`,
 `secure_field`, `unsupported_element`, `option_not_found`, `no_focus`,
 `unsupported_method`, `internal_error`. From the service worker:
 `no_active_tab`, `unsupported_page`, `content_unavailable`, `bad_request`,
-`bridge_error`. The app adds `malformed_response` for unreadable replies.
+`bridge_error`. The host relay adds `bad_request` for invalid app requests and
+`bridge_timeout` when the extension does not answer in time. The transport
+maps a missing host to `transportUnavailable`. The app adds
+`malformed_response` for unreadable replies.
 
 ## Snapshot formatting
 
@@ -148,8 +193,8 @@ Visible text:
 Sign in ...
 ```
 
-- Element lines are capped at `limit` (default 60) with a `... and N more
-  elements` line.
+- Element lines are capped at `limit` (default 60) with a
+  `... and N more elements` line.
 - Visible text is capped at `textLimit` characters (default 1200).
 - Names and values collapse to one line and escape quotes and backslashes.
 - Any visible-text line beginning with `#` is prefixed with `\` so page text
@@ -167,7 +212,7 @@ Sign in ...
 
 See `apps/macos/BrowserExtension/README.md` for the short version.
 
-## Installing the native host
+## Installing and running the native host
 
 The manifest is named `io.github.aaravbangsmetal.mac.bridge.json` and looks
 like:
@@ -181,6 +226,14 @@ like:
   "allowed_origins": ["chrome-extension://<32-character-extension-id>/"]
 }
 ```
+
+The manifest `path` is the app's main executable. Settings › Connections
+fills it from `Bundle.main.executableURL`, which is
+`Contents/MacOS/MacApp` inside the bundle; a path containing spaces is fine
+because it is stored as a JSON string. The browser passes the caller origin
+(`chrome-extension://<32-character-extension-id>/`) as the first argument when
+it launches that executable, which is how the binary recognises host mode and
+how `allowed_origins` gates which extension may connect.
 
 `BrowserBridgeInstaller` does not hardcode browser names. It scans
 `~/Library/Application Support` two levels deep for existing directories
@@ -205,12 +258,35 @@ BrowserBridgeInstaller.uninstall()
 
 `installedManifests()` lists what is currently written.
 
+Install the extension first, copy its ID, then install the manifest from
+Settings › Connections (or with `BrowserBridgeInstaller`) and reload the
+extension in the browser if it was already running. When the extension's
+service worker opens its native messaging port, the browser launches the host
+binary; the host process binds `~/Library/Application Support/Mac/bridge-host.sock`
+and the running Mac app can then reach the browser through it. No separate
+helper daemon or server needs to be started: the app binary itself is both the
+app and, when launched by the browser, the host.
+
+To verify the transport by hand, run the host with `--native-messaging` and a
+bridge client, or inspect the socket path and permissions; both the socket
+directory and its socket are owned by the current user and are removed when
+the host exits cleanly.
+
 ## Security
 
+- **Local, user-only transport.** The host listens on a Unix-domain socket in
+  `~/Library/Application Support/Mac` with mode 0600; the directory is created
+  with mode 0700 when absent. Only processes running as the same user can
+  connect. It is not a TCP or UDP listener and is not reachable over the
+  network; there is no loopback HTTP server.
+- **No logging of content.** The host relay and socket transport log nothing.
+  Neither logs page content, message bodies, command parameters, typed text or
+  keys; errors carry structural codes only. The extension logs nothing and
+  stores nothing.
 - **Page content is untrusted data.** The content script never evaluates page
   text, never builds code from it and never assigns `innerHTML`. The snapshot
-  is data for the engine; only the local gate decides whether a tool call
-  runs.
+  is data for the engine; the local gate in the engine decides whether a tool
+  call runs before the app sees it.
 - **Refs are scoped to one snapshot.** Actions resolve against the ref map
   from the most recent snapshot in the same content script and reject missing
   or detached elements.
@@ -219,21 +295,30 @@ BrowserBridgeInstaller.uninstall()
   refuses `type=password` with `secure_field` whether targeted by ref or as
   the focused element. `select` and `click` do not read values.
 - **No eval, no network, no persistence.** The extension has no network code,
-  stores nothing, and logs nothing. The Swift bridge never logs page content,
-  message bodies or typed text.
-- **No loopback server.** Messages travel over browser native messaging and
-  the app's transport, not a local HTTP or TCP listener.
+  stores nothing, and logs nothing.
 - **Bounded inputs and outputs.** Snapshots cap at 300 elements and 8000
-  characters of text; messages cap at 8 MB; the formatter caps elements and
-  text again.
+  characters of text; socket messages cap at 4 MB; native messages cap at
+  8 MB; the formatter caps elements and text again. Host command replies time
+  out after 15 seconds.
+- **Untrusted replies are validated.** Malformed or oversized frames are
+  rejected, replies must match the request id, and errors are normalized
+  before reaching the model.
 
 ## Limitations
 
 - Chromium-based browsers with Manifest V3 native messaging only. Safari and
   Firefox use different extension and native messaging models.
+- The host process is launched by the browser only when the extension's
+  service worker opens its native messaging port. When no browser is running,
+  the extension is disabled or unloaded, or the service worker has not
+  connected yet, the socket is absent and `browser_*` tools fail with
+  `browser_bridge_unavailable`. The extension reconnects with exponential
+  backoff (0.5 s to 30 s) after the host exits.
 - The user must install and enable the extension; unpacked extensions show a
   developer-mode warning. The extension ID is per installation and must be
   used when installing the manifest.
+- Only one command is in flight at a time and each command has a 15 s
+  deadline; a browser tab that never answers yields `bridge_timeout`.
 - Only the active tab's top-level document is read. Cross-origin iframes,
   shadow DOM internals, PDF viewers and browser-internal pages are not
   available.
@@ -251,26 +336,31 @@ BrowserBridgeInstaller.uninstall()
 
 `ReadOnlyBrowserSnapshot` accepts a bounded frame from an authorized,
 caller-owned stream. It accepts only a web origin and control geometry, with
-no action handles. The production app has yet to attach a stream. The legacy
-host handler accepts snapshot requests only, because it has no confirmation context.
+no action handles. The production app uses the socket transport and relay
+described above; the legacy read-only host handler remains for tests and
+manual checks and accepts snapshot requests only.
 
-What the rest of the app still needs to wire:
+What is wired today:
 
-- **Engine catalog and gate** (separate PR touching `engine/` and
-  `docs/protocol.md` first): add browser tool definitions and gate rules so
-  typing into password/secure fields and activation of send/delete/submit
-  controls ask first, reusing the refs from the last browser read.
-- **Tool layer**: implement the browser tools with
-  `BrowserBridgeService.shared`. `snapshotFormatted()` feeds the model text;
-  `toToolOutput(_:)` gives the structured result; `click`, `focus`, `type`,
-  `select` and `scroll` map to `DOMCommand` cases. Reject refs when the
-  latest snapshot is stale.
-- **App entry (`MacMain`)**: before creating any window or status item,
-  check `NativeMessagingHost.isNativeMessagingInvocation(CommandLine.arguments)`.
-  When true, run `NativeMessagingHost.runIfRequested(arguments:handler:)`
-  with the host handler and exit; host mode must not touch UI.
-- **App shell**: configure `BrowserBridgeService.shared` with the transport
-  to the native host, and expose install/uninstall plus the extension ID in
-  Settings or onboarding using `BrowserBridgeInstaller`.
-- **Checks**: call `BrowserBridgeChecks.register()` from
-  `apps/macos/Sources/MacAppTest/Main.swift` before `CheckRunner.shared.runAll()`.
+- **Engine catalog and gate** (`docs/protocol.md`): browser tool definitions
+  and argument schemas exist in the engine and the gate runs before every
+  `tool.call`; browser tools are currently in the allow list. Any browser-shape
+  confirmation rules (for example asking before destructive controls) belong
+  in `engine/src/gate.zig` and the protocol, not in the bridge.
+- **Tool layer** (`apps/macos/Sources/MacKit/Tools/ExtraTools.swift`):
+  `browser_snapshot`, `browser_click`, `browser_focus`, `browser_type`,
+  `browser_select` and `browser_scroll` call `BrowserBridgeService.shared`;
+  `snapshotFormatted()` feeds the model text and `toToolOutput(_:)` gives the
+  structured result. Refs are validated as positive integers before reaching
+  the bridge.
+- **App entry** (`apps/macos/Sources/MacApp/MacMain.swift`): host mode runs
+  `BrowserHostRelay` with no UI; normal launch configures
+  `BrowserBridgeService.shared` with `BrowserSocketTransport` before starting
+  `NSApplication`.
+- **Settings** (`ConnectionsSettingsPane`): validates the extension ID and
+  installs, removes and reports manifests through `BrowserBridgeInstaller`
+  using the app's main executable path.
+- **Checks** (`apps/macos/Sources/MacAppTest/BrowserBridgeChecks.swift`)
+  exercise framing, socket permissions, stale-socket replacement, timeout,
+  relay command/response mapping and EOF cleanup in temp directories with
+  fake stdio and no browsers.

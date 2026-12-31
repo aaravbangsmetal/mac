@@ -186,9 +186,17 @@ fn errorCodeFromParams(alloc: Allocator, params: ?std.json.ObjectMap) Allocator.
 
 fn isToolItemType(item_type: []const u8) bool {
     return std.mem.eql(u8, item_type, "commandExecution") or
+        std.mem.eql(u8, item_type, "fileChange") or
+        std.mem.eql(u8, item_type, "file_change") or
         std.mem.eql(u8, item_type, "mcpToolCall") or
         std.mem.eql(u8, item_type, "tool_call") or
         std.mem.eql(u8, item_type, "function_call");
+}
+
+fn toolKindForItemType(item_type: []const u8) cli_event.ToolKind {
+    if (std.mem.eql(u8, item_type, "commandExecution")) return .command;
+    if (std.mem.eql(u8, item_type, "fileChange") or std.mem.eql(u8, item_type, "file_change")) return .edit;
+    return .tool;
 }
 
 fn resultText(alloc: Allocator, value: std.json.Value) Allocator.Error![]u8 {
@@ -282,7 +290,12 @@ fn normalizeToolItem(alloc: Allocator, method: []const u8, item: std.json.Object
     errdefer alloc.free(id_owned);
     const name_owned = try alloc.dupe(u8, name);
     errdefer alloc.free(name_owned);
-    return .{ .tool_call = .{ .id = id_owned, .name = name_owned, .arguments_json = args } };
+    return .{ .tool_call = .{
+        .id = id_owned,
+        .name = name_owned,
+        .arguments_json = args,
+        .kind = toolKindForItemType(item_type),
+    } };
 }
 
 fn normalizeMethod(alloc: Allocator, method: []const u8, params: ?std.json.ObjectMap) ParseError!CliEvent {
@@ -326,6 +339,73 @@ fn normalizeMethod(alloc: Allocator, method: []const u8, params: ?std.json.Objec
     }
 
     return .ignored;
+}
+
+/// A server-initiated approval request that must be answered before the turn
+/// can continue. `id_json` is the raw validated JSON of the request id so the
+/// response can echo either a numeric or a string id.
+pub const ApprovalRequest = struct {
+    id_json: []u8,
+    kind: cli_event.ToolKind,
+    legacy: bool,
+
+    pub fn free(self: ApprovalRequest, alloc: Allocator) void {
+        alloc.free(self.id_json);
+    }
+};
+
+const ApprovalMethod = struct {
+    kind: cli_event.ToolKind,
+    legacy: bool,
+};
+
+fn classifyApprovalMethod(method: []const u8) ?ApprovalMethod {
+    if (std.mem.eql(u8, method, "execCommandApproval") or
+        std.mem.eql(u8, method, "applyPatchApproval"))
+    {
+        const edit = std.mem.eql(u8, method, "applyPatchApproval");
+        return .{ .kind = if (edit) .edit else .command, .legacy = true };
+    }
+    if (std.mem.endsWith(u8, method, "requestApproval")) {
+        if (std.mem.indexOf(u8, method, "commandExecution") != null or
+            std.mem.indexOf(u8, method, "execCommand") != null)
+        {
+            return .{ .kind = .command, .legacy = false };
+        }
+        if (std.mem.indexOf(u8, method, "fileChange") != null) {
+            return .{ .kind = .edit, .legacy = false };
+        }
+    }
+    return null;
+}
+
+/// Detects a server-to-client approval request in one app-server line.
+/// Returns null for responses, notifications and unrelated requests.
+pub fn parseApprovalRequest(alloc: Allocator, line: []const u8) ParseError!?ApprovalRequest {
+    var parsed = (try json_util.parseTrimmed(alloc, line)) orelse return null;
+    defer parsed.deinit();
+    const root = json_util.asObject(parsed.value) orelse return null;
+    const method = json_util.getNonEmptyString(root, "method") orelse return null;
+    const info = classifyApprovalMethod(method) orelse return null;
+    const id_value = root.get("id") orelse return null;
+    if (json_util.isNull(id_value)) return null;
+    const id_json = try json_util.stringify(alloc, id_value);
+    return .{ .id_json = id_json, .kind = info.kind, .legacy = info.legacy };
+}
+
+/// Builds the JSON-RPC response for an approval request. Newer app-server
+/// methods expect `accept`/`decline`; the legacy v1 approvals expect
+/// `approved`/`denied`.
+pub fn encodeApprovalResponse(alloc: Allocator, id_json: []const u8, accept: bool, legacy: bool) Allocator.Error![]u8 {
+    const decision: []const u8 = if (legacy)
+        (if (accept) "approved" else "denied")
+    else
+        (if (accept) "accept" else "decline");
+    return std.fmt.allocPrint(
+        alloc,
+        "{{\"jsonrpc\":\"2.0\",\"id\":{s},\"result\":{{\"decision\":\"{s}\"}}}}",
+        .{ id_json, decision },
+    );
 }
 
 /// Normalises one line from the app-server into a `CliEvent`. Returned
@@ -487,6 +567,12 @@ test "normalizeLine maps tool calls and tool results" {
     try std.testing.expect(cmd_call == .tool_call);
     try std.testing.expectEqualStrings("commandExecution", cmd_call.tool_call.name);
     try std.testing.expectEqualStrings("{\"command\":\"ls -la\"}", cmd_call.tool_call.arguments_json);
+    try std.testing.expectEqual(cli_event.ToolKind.command, cmd_call.tool_call.kind);
+
+    const edit_call = try normalizeLine(alloc, "{\"method\":\"item/started\",\"params\":{\"item\":{\"type\":\"fileChange\",\"id\":\"call_ed\",\"changes\":[]}}}");
+    defer edit_call.free(alloc);
+    try std.testing.expect(edit_call == .tool_call);
+    try std.testing.expectEqual(cli_event.ToolKind.edit, edit_call.tool_call.kind);
 
     // Command output deltas are not assistant reply text.
     const cmd_output = try normalizeLine(alloc, "{\"method\":\"item/commandExecution/outputDelta\",\"params\":{\"itemId\":\"call_6\",\"delta\":\"total 0\\n\"}}");
@@ -557,4 +643,41 @@ test "CliEvent free releases strings from normalizeLine" {
     const ev = try normalizeLine(alloc, "{\"method\":\"item/agentMessage/delta\",\"params\":{\"delta\":\"bye\"}}");
     defer ev.free(alloc);
     try std.testing.expectEqualStrings("bye", ev.text_delta);
+}
+
+test "parseApprovalRequest detects new and legacy approval methods and encodes decisions" {
+    const alloc = std.testing.allocator;
+
+    const command = (try parseApprovalRequest(alloc, "{\"jsonrpc\":\"2.0\",\"id\":11,\"method\":\"item/commandExecution/requestApproval\",\"params\":{\"threadId\":\"t\",\"turnId\":\"u\",\"itemId\":\"i\"}}")).?;
+    defer command.free(alloc);
+    try std.testing.expectEqualStrings("11", command.id_json);
+    try std.testing.expectEqual(cli_event.ToolKind.command, command.kind);
+    try std.testing.expect(!command.legacy);
+    const accept = try encodeApprovalResponse(alloc, command.id_json, true, command.legacy);
+    defer alloc.free(accept);
+    try std.testing.expectEqualStrings("{\"jsonrpc\":\"2.0\",\"id\":11,\"result\":{\"decision\":\"accept\"}}", accept);
+    const decline = try encodeApprovalResponse(alloc, command.id_json, false, command.legacy);
+    defer alloc.free(decline);
+    try std.testing.expectEqualStrings("{\"jsonrpc\":\"2.0\",\"id\":11,\"result\":{\"decision\":\"decline\"}}", decline);
+
+    const file_change = (try parseApprovalRequest(alloc, "{\"id\":\"req_2\",\"method\":\"item/fileChange/requestApproval\",\"params\":{}}")).?;
+    defer file_change.free(alloc);
+    try std.testing.expectEqualStrings("\"req_2\"", file_change.id_json);
+    try std.testing.expectEqual(cli_event.ToolKind.edit, file_change.kind);
+
+    const legacy = (try parseApprovalRequest(alloc, "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"execCommandApproval\",\"params\":{}}")).?;
+    defer legacy.free(alloc);
+    try std.testing.expect(legacy.legacy);
+    try std.testing.expectEqual(cli_event.ToolKind.command, legacy.kind);
+    const approved = try encodeApprovalResponse(alloc, legacy.id_json, true, legacy.legacy);
+    defer alloc.free(approved);
+    try std.testing.expectEqualStrings("{\"jsonrpc\":\"2.0\",\"id\":7,\"result\":{\"decision\":\"approved\"}}", approved);
+    const denied = try encodeApprovalResponse(alloc, legacy.id_json, false, legacy.legacy);
+    defer alloc.free(denied);
+    try std.testing.expectEqualStrings("{\"jsonrpc\":\"2.0\",\"id\":7,\"result\":{\"decision\":\"denied\"}}", denied);
+
+    // Ordinary responses and notifications are not approval requests.
+    try std.testing.expect((try parseApprovalRequest(alloc, "{\"id\":1,\"result\":{}}")) == null);
+    try std.testing.expect((try parseApprovalRequest(alloc, "{\"method\":\"turn/completed\",\"params\":{}}")) == null);
+    try std.testing.expect((try parseApprovalRequest(alloc, "{\"method\":\"item/commandExecution/requestApproval\"}")) == null);
 }

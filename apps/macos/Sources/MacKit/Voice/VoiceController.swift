@@ -21,7 +21,11 @@ public final class VoiceController {
     public static let shared = VoiceController()
 
     public var onPartial: ((String) -> Void)?
+    public var onSteer: ((String) -> Void)?
     public var onFinal: ((String) -> Void)?
+    public var onCommand: ((InstantCommand) -> Void)?
+    public var onWake: (() -> Void)?
+    public var onBargeIn: (() -> Void)?
     public var onLevel: ((Float) -> Void)?
     public var onFailure: ((String) -> Void)?
 
@@ -41,10 +45,13 @@ public final class VoiceController {
     @ObservationIgnored private var pipeline = 0
     @ObservationIgnored private var restartAttempts = 0
     @ObservationIgnored private var lastLevelEmitMs: Double = 0
+    @ObservationIgnored private var playbackTask: Task<Void, Never>?
 
     private static let maximumRestartAttempts = 5
     private static let restartDelay: Duration = .milliseconds(300)
     private static let levelIntervalMs: Double = 50
+    private static let playbackLevel: Float = 0.6
+    private static let playbackTick: Duration = .milliseconds(50)
 
     public init() {}
 
@@ -79,8 +86,10 @@ public final class VoiceController {
         }
     }
 
-    /// Stops listening and releases the microphone. Safe to call at any time.
+    /// Stops listening, stops any spoken reply and releases the microphone.
+    /// Safe to call at any time.
     public func stop() {
+        stopSpeaking()
         endSession(error: nil, newPhase: .idle)
     }
 
@@ -155,7 +164,11 @@ public final class VoiceController {
             transcriptMode: .engineRouted
         )
         flow.onPartial = { [weak self] text in self?.onPartial?(text) }
+        flow.onSteer = { [weak self] text in self?.onSteer?(text) }
         flow.onFinal = { [weak self] text in self?.onFinal?(text) }
+        flow.onCommand = { [weak self] command in self?.onCommand?(command) }
+        flow.onWake = { [weak self] in self?.onWake?() }
+        flow.onBargeIn = { [weak self] in self?.handleBargeIn() }
         self.flow = flow
 
         inputNode.installTap(onBus: 0, bufferSize: 1024, format: format) { [weak self] buffer, _ in
@@ -265,6 +278,11 @@ public final class VoiceController {
         scheduleRestart(token: token)
     }
 
+    private func handleBargeIn() {
+        stopSpeaking()
+        onBargeIn?()
+    }
+
     private func scheduleRestart(token: Int) {
         teardownAudio()
         onLevel?(0)
@@ -314,13 +332,14 @@ public final class VoiceController {
     public func speak(_ text: String) {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
-        _ = synthesizer.stopSpeaking(at: .immediate)
+        stopSpeaking()
         let utterance = AVSpeechUtterance(string: trimmed)
         if let voice = Self.voice(for: SettingsStore.shared.language) {
             utterance.voice = voice
         }
         utterance.rate = AVSpeechUtteranceDefaultSpeechRate
         synthesizer.speak(utterance)
+        startPlaybackTracking()
     }
 
     /// Resolves a language code such as `en` to an installed system voice.
@@ -342,11 +361,40 @@ public final class VoiceController {
     }
 
     public func stopSpeaking() {
+        playbackTask?.cancel()
+        playbackTask = nil
         _ = synthesizer.stopSpeaking(at: .immediate)
     }
 
     public var isSpeaking: Bool {
         synthesizer.isSpeaking
+    }
+
+    /// Keeps the echo guard aware that speaker output is playing so the
+    /// microphone does not mistake it for the user and trigger barge-in.
+    /// The task ends on its own once the synthesizer finishes speaking.
+    private func startPlaybackTracking() {
+        playbackTask?.cancel()
+        flow?.notePlayback(level: Self.playbackLevel, at: Self.uptimeMs())
+        playbackTask = Task { @MainActor [weak self] in
+            var startupTicksRemaining = 20
+            while !Task.isCancelled {
+                guard let self else { return }
+                if self.synthesizer.isSpeaking {
+                    startupTicksRemaining = 0
+                    self.flow?.notePlayback(level: Self.playbackLevel, at: Self.uptimeMs())
+                } else if startupTicksRemaining <= 0 {
+                    return
+                } else {
+                    startupTicksRemaining -= 1
+                }
+                do {
+                    try await Task.sleep(for: Self.playbackTick)
+                } catch {
+                    return
+                }
+            }
+        }
     }
 
     // MARK: Recognition setup

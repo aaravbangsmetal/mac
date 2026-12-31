@@ -1,11 +1,12 @@
 //! CLI-route providers: drive the user's installed `codex`, `claude` or
 //! `opencode` CLI over stdio using the pure codecs in `cli_routes`.
 //!
-//! Each model call spawns one child process, performs the route handshake,
-//! streams text deltas through `on_delta` and returns the accumulated reply
-//! once the CLI reports its turn done. Tool telemetry from the CLI is ignored:
-//! those routes complete their own tool work and only the final text crosses
-//! back into the engine.
+//! Model calls reuse one warm child per engine and route where the protocol
+//! allows it (`codex` keeps its thread, `opencode` keeps its ACP session);
+//! `claude` runs one process per call because its stream-json mode offers no
+//! reuse without extra flags. Tool activity becomes generic progress steps
+//! through `on_step` (never raw command or page content), and approval
+//! requests are bridged to the engine's confirmation callback `confirm`.
 //!
 //! stdout/stderr content is never logged. All waits are bounded (60 s total,
 //! 15 s idle) and cancellation kills the child process cleanly.
@@ -14,6 +15,7 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 const types = @import("types.zig");
 const cli_routes = @import("cli_routes");
+const cli_event = cli_routes.cli_event;
 const codex = cli_routes.codex_protocol;
 const claude = cli_routes.claude_stream;
 const acp = cli_routes.acp;
@@ -30,6 +32,10 @@ pub const Transport = struct {
     write_line: *const fn (ctx: *anyopaque, line: []const u8) anyerror!void,
     read_line: *const fn (ctx: *anyopaque, alloc: Allocator, timeout_ms: u64) anyerror!?[]u8,
     close: *const fn (ctx: *anyopaque) void,
+    /// Kills the child without freeing the transport. Safe to call from
+    /// another thread while the owner is still reading; `close` still runs on
+    /// the owner. Null for test transports.
+    kill: ?*const fn (ctx: *anyopaque) void = null,
 };
 
 /// Test hooks: script a fake transport or force a spawn failure. Null in
@@ -209,12 +215,16 @@ const ProcessTransport = struct {
         return line;
     }
 
+    fn killOnly(self: *ProcessTransport) void {
+        if (self.child.id) |pid| std.posix.kill(pid, .KILL) catch {};
+    }
+
     fn close(self: *ProcessTransport) void {
         if (self.closed) return;
         self.closed = true;
         // SIGKILL the child without closing its stdout pipe from another
         // thread; the reader observes EOF and exits, then we join and reap.
-        if (self.child.id) |pid| std.posix.kill(pid, .KILL) catch {};
+        self.killOnly();
         self.reader.join();
         _ = self.child.wait(self.io) catch {
             self.child.kill(self.io);
@@ -244,6 +254,12 @@ const ProcessTransport = struct {
                 fn f(ctx: *anyopaque) void {
                     const self: *ProcessTransport = @ptrCast(@alignCast(ctx));
                     self.close();
+                }
+            }.f,
+            .kill = struct {
+                fn f(ctx: *anyopaque) void {
+                    const self: *ProcessTransport = @ptrCast(@alignCast(ctx));
+                    self.killOnly();
                 }
             }.f,
         };
@@ -418,116 +434,465 @@ fn extractThreadId(alloc: Allocator, line_alloc: Allocator, line: []const u8) ?[
     return null;
 }
 
-fn encodePermissionCancel(alloc: Allocator, id_text: []const u8) Allocator.Error![]u8 {
+fn jsonIdText(alloc: Allocator, id_text: []const u8) Allocator.Error![]u8 {
     if (std.fmt.parseInt(u64, id_text, 10)) |numeric| {
-        return acp.encodePermissionResponse(alloc, numeric, .cancel);
+        return std.fmt.allocPrint(alloc, "{d}", .{numeric});
     } else |_| {
-        const id_json = try std.json.Stringify.valueAlloc(alloc, id_text, .{});
-        defer alloc.free(id_json);
+        return std.json.Stringify.valueAlloc(alloc, id_text, .{});
+    }
+}
+
+const AcpPermissionOutcome = enum { allow, reject, cancel };
+
+fn encodeAcpPermission(alloc: Allocator, id_text: []const u8, outcome: AcpPermissionOutcome, option_id: ?[]const u8) Allocator.Error![]u8 {
+    const id_json = try jsonIdText(alloc, id_text);
+    defer alloc.free(id_json);
+    if (outcome == .cancel) {
         return std.fmt.allocPrint(
             alloc,
             "{{\"jsonrpc\":\"2.0\",\"id\":{s},\"result\":{{\"outcome\":{{\"outcome\":\"cancelled\"}}}}}}",
             .{id_json},
         );
     }
+    const fallback = if (outcome == .allow) "allow_once" else "reject_once";
+    const option_json = try std.json.Stringify.valueAlloc(alloc, option_id orelse fallback, .{});
+    defer alloc.free(option_json);
+    return std.fmt.allocPrint(
+        alloc,
+        "{{\"jsonrpc\":\"2.0\",\"id\":{s},\"result\":{{\"outcome\":{{\"outcome\":\"selected\",\"optionId\":{s}}}}}}}",
+        .{ id_json, option_json },
+    );
+}
+
+/// Builds a short, printable confirmation reason from an untrusted tool
+/// title. Never includes raw command text beyond what the title already is.
+fn permissionReason(arena: Allocator, title: []const u8) []const u8 {
+    const fallback = "Allow the CLI to use a tool?";
+    const trimmed = std.mem.trim(u8, title, " \t\r\n");
+    if (trimmed.len == 0) return fallback;
+    var clean: [96]u8 = undefined;
+    var len: usize = 0;
+    var i: usize = 0;
+    while (i < trimmed.len and len < 48) {
+        const c = trimmed[i];
+        if (c < 0x20 or c == 0x7f) {
+            if (len > 0 and clean[len - 1] != ' ') {
+                clean[len] = ' ';
+                len += 1;
+            }
+            i += 1;
+            continue;
+        }
+        if (c == '"') {
+            if (len + 1 > clean.len) break;
+            clean[len] = '\'';
+            len += 1;
+            i += 1;
+            continue;
+        }
+        const seq_len = std.unicode.utf8ByteSequenceLength(c) catch {
+            i += 1;
+            continue;
+        };
+        if (i + seq_len > trimmed.len or !std.unicode.utf8ValidateSlice(trimmed[i .. i + seq_len])) {
+            i += 1;
+            continue;
+        }
+        if (len + seq_len > 48) break;
+        @memcpy(clean[len .. len + seq_len], trimmed[i .. i + seq_len]);
+        len += seq_len;
+        i += seq_len;
+    }
+    const text = std.mem.trim(u8, clean[0..len], " ");
+    if (text.len == 0) return fallback;
+    return std.fmt.allocPrint(arena, "Allow the CLI to use \"{s}\"?", .{text}) catch fallback;
+}
+
+fn stepLabelFor(kind: cli_event.ToolKind) []const u8 {
+    return switch (kind) {
+        .command => "Running a command",
+        .edit => "Editing files",
+        .tool => "Using a tool",
+    };
+}
+
+/// Emits generic progress lines for CLI work without exposing arguments or
+/// tool text. Each tool call keeps one step id across running and done.
+const StepTracker = struct {
+    ctx: *const types.Context,
+    gpa: Allocator,
+    next_seq: u64 = 0,
+    entries: std.ArrayList(Entry) = .empty,
+
+    const Entry = struct {
+        cli_id: []u8,
+        seq: u64,
+        kind: cli_event.ToolKind,
+    };
+
+    fn init(ctx: *const types.Context) StepTracker {
+        return .{ .ctx = ctx, .gpa = ctx.scratch };
+    }
+
+    fn deinit(self: *StepTracker) void {
+        for (self.entries.items) |entry| self.gpa.free(entry.cli_id);
+        self.entries.deinit(self.gpa);
+        self.* = undefined;
+    }
+
+    fn emit(self: *StepTracker, id: []const u8, label: []const u8, status: []const u8) void {
+        if (self.ctx.on_step) |hook| hook(self.ctx.on_step_ctx, id, label, status);
+    }
+
+    fn work(self: *StepTracker, status: []const u8) void {
+        self.emit("cli_work", "Working in the CLI", status);
+    }
+
+    fn toolStarted(self: *StepTracker, cli_id: []const u8, kind: cli_event.ToolKind) void {
+        if (cli_id.len == 0) return;
+        for (self.entries.items) |entry| {
+            if (std.mem.eql(u8, entry.cli_id, cli_id)) return;
+        }
+        self.next_seq +%= 1;
+        const seq = self.next_seq;
+        var id_buf: [40]u8 = undefined;
+        const step_id = std.fmt.bufPrint(&id_buf, "cli_step_{d}", .{seq}) catch return;
+        self.emit(step_id, stepLabelFor(kind), "running");
+        const copy = self.gpa.dupe(u8, cli_id) catch return;
+        self.entries.append(self.gpa, .{ .cli_id = copy, .seq = seq, .kind = kind }) catch {
+            self.gpa.free(copy);
+        };
+    }
+
+    fn toolFinished(self: *StepTracker, cli_id: []const u8, ok: bool) void {
+        for (self.entries.items, 0..) |entry, index| {
+            if (!std.mem.eql(u8, entry.cli_id, cli_id)) continue;
+            const removed = self.entries.orderedRemove(index);
+            defer self.gpa.free(removed.cli_id);
+            var id_buf: [40]u8 = undefined;
+            const step_id = std.fmt.bufPrint(&id_buf, "cli_step_{d}", .{removed.seq}) catch return;
+            self.emit(step_id, stepLabelFor(removed.kind), if (ok) "done" else "failed");
+            return;
+        }
+    }
+
+    fn toolStatus(self: *StepTracker, cli_id: []const u8, status: []const u8) void {
+        if (std.mem.eql(u8, status, "completed")) return self.toolFinished(cli_id, true);
+        if (std.mem.eql(u8, status, "failed")) return self.toolFinished(cli_id, false);
+    }
+};
+
+/// One warm CLI connection. Owned by the active stream call or parked in the
+/// cache between calls.
+const Connection = struct {
+    gpa: Allocator,
+    kind: types.ProviderKind,
+    epoch: u64,
+    transport: Transport,
+    ready: bool = false,
+    thread_id: ?[]u8 = null,
+    session_id: ?[]u8 = null,
+    next_id: u64 = 1,
+
+    fn allocId(self: *Connection) u64 {
+        const id = self.next_id;
+        self.next_id += 1;
+        return id;
+    }
+
+    fn killTransport(self: *Connection) void {
+        if (self.transport.kill) |kill| kill(self.transport.ctx);
+    }
+
+    fn close(self: *Connection) void {
+        const gpa = self.gpa;
+        self.transport.close(self.transport.ctx);
+        if (self.thread_id) |thread_id| gpa.free(thread_id);
+        if (self.session_id) |session_id| gpa.free(session_id);
+        gpa.destroy(self);
+    }
+};
+
+/// Per-engine warm CLI child store. `invalidate` is safe to call from the
+/// session thread on stop/configure; an idle child closes immediately and an
+/// in-use child is killed so its owner closes it when the call unwinds.
+pub const Cache = struct {
+    io: std.Io,
+    state_mutex: std.Io.Mutex = .init,
+    conn: ?*Connection = null,
+    busy: std.atomic.Value(bool) = .init(false),
+    epoch: std.atomic.Value(u64) = .init(0),
+    closed: std.atomic.Value(bool) = .init(false),
+
+    pub fn init(io: std.Io) Cache {
+        return .{ .io = io };
+    }
+
+    fn claim(self: *Cache) bool {
+        if (self.closed.load(.acquire)) return false;
+        return !self.busy.swap(true, .acquire);
+    }
+
+    fn detachForOwner(self: *Cache) ?*Connection {
+        self.state_mutex.lockUncancelable(self.io);
+        defer self.state_mutex.unlock(self.io);
+        const existing = self.conn;
+        self.conn = null;
+        return existing;
+    }
+
+    fn install(self: *Cache, conn: *Connection) void {
+        self.state_mutex.lockUncancelable(self.io);
+        self.conn = conn;
+        self.state_mutex.unlock(self.io);
+    }
+
+    fn release(self: *Cache, conn: *Connection, keep: bool) void {
+        const healthy = keep and !self.closed.load(.acquire) and self.epoch.load(.acquire) == conn.epoch;
+        if (!healthy) {
+            self.state_mutex.lockUncancelable(self.io);
+            if (self.conn == conn) self.conn = null;
+            self.state_mutex.unlock(self.io);
+            conn.close();
+        }
+        self.busy.store(false, .release);
+    }
+
+    pub fn invalidate(self: *Cache) void {
+        _ = self.epoch.fetchAdd(1, .monotonic);
+        if (!self.busy.swap(true, .acquire)) {
+            self.state_mutex.lockUncancelable(self.io);
+            const conn = self.conn;
+            self.conn = null;
+            self.state_mutex.unlock(self.io);
+            if (conn) |c| c.close();
+            self.busy.store(false, .release);
+            return;
+        }
+        self.state_mutex.lockUncancelable(self.io);
+        if (self.conn) |c| c.killTransport();
+        self.state_mutex.unlock(self.io);
+    }
+
+    pub fn deinit(self: *Cache) void {
+        self.closed.store(true, .release);
+        self.invalidate();
+    }
+};
+
+fn openConnection(ctx: *const types.Context, kind: types.ProviderKind, epoch: u64) types.Error!*Connection {
+    var transport: Transport = undefined;
+    if (test_transport) |t| {
+        transport = t;
+    } else {
+        const proc = ProcessTransport.start(ctx, kind) catch |err| return err;
+        transport = proc.transport();
+    }
+    const conn = ctx.scratch.create(Connection) catch {
+        transport.close(transport.ctx);
+        return error.OutOfMemory;
+    };
+    conn.* = .{ .gpa = ctx.scratch, .kind = kind, .epoch = epoch, .transport = transport };
+    return conn;
+}
+
+fn handleCodexApproval(ctx: *const types.Context, link: *Conn, req: codex.ApprovalRequest, arena: Allocator) types.Error!void {
+    const reason = switch (req.kind) {
+        .command => "Allow the CLI to run a command?",
+        .edit => "Allow the CLI to edit files?",
+        .tool => "Allow the CLI to use a tool?",
+    };
+    const allowed = if (ctx.confirm) |confirm| confirm(ctx.confirm_ctx, reason) else false;
+    const resp = codex.encodeApprovalResponse(arena, req.id_json, allowed, req.legacy) catch return error.OutOfMemory;
+    link.writeLine(resp) catch {};
+    if (link.should_cancel(link.cancel_ctx)) return error.Cancelled;
+}
+
+fn handleAcpPermission(
+    ctx: *const types.Context,
+    link: *Conn,
+    id: []const u8,
+    title: []const u8,
+    allow_option: ?[]const u8,
+    reject_option: ?[]const u8,
+    arena: Allocator,
+) types.Error!void {
+    if (ctx.confirm) |confirm| {
+        const reason = permissionReason(arena, title);
+        const allowed = confirm(ctx.confirm_ctx, reason);
+        const outcome: AcpPermissionOutcome = if (allowed) .allow else .reject;
+        const option = if (allowed) allow_option else reject_option;
+        const resp = encodeAcpPermission(arena, id, outcome, option) catch return error.OutOfMemory;
+        link.writeLine(resp) catch {};
+        if (link.should_cancel(link.cancel_ctx)) return error.Cancelled;
+        return;
+    }
+    // Without a confirmation hook keep the original conservative decline.
+    const resp = encodeAcpPermission(arena, id, .cancel, null) catch return error.OutOfMemory;
+    link.writeLine(resp) catch {};
 }
 
 // --- route state machines ---------------------------------------------------
 
-fn runCodex(ctx: *const types.Context, conn: *Conn, prompt: []const u8, text: *std.ArrayList(u8)) types.Error!types.Response {
+fn ensureCodexReady(ctx: *const types.Context, c: *Connection, link: *Conn, tracker: *StepTracker, text: *std.ArrayList(u8)) types.Error!void {
+    if (c.ready) return;
     const gpa = ctx.scratch;
-    var arena = std.heap.ArenaAllocator.init(gpa);
-    defer arena.deinit();
-    const a = arena.allocator();
-
+    const init_id = c.allocId();
     {
-        const msg = codex.encodeInitialize(a, 1) catch return error.OutOfMemory;
-        try conn.writeLine(msg);
-        while (true) {
-            const line = try conn.readLine();
-            defer gpa.free(line);
-            var line_arena = std.heap.ArenaAllocator.init(gpa);
-            defer line_arena.deinit();
-            const la = line_arena.allocator();
-            const ev = codex.normalizeLine(la, line) catch |err| switch (err) {
-                error.OutOfMemory => return error.OutOfMemory,
-                else => continue,
-            };
-            if (ev == .error_code) return error.ProviderError;
-            if (ev == .text_delta) try appendDelta(ctx, text, ev.text_delta);
-            const reply = inspectReply(la, line);
-            if (reply.id == 1) {
-                if (reply.is_error) return error.ProviderError;
-                if (reply.has_result) break;
-            }
+        var arena = std.heap.ArenaAllocator.init(gpa);
+        defer arena.deinit();
+        const msg = codex.encodeInitialize(arena.allocator(), init_id) catch return error.OutOfMemory;
+        try link.writeLine(msg);
+    }
+    while (true) {
+        const line = try link.readLine();
+        defer gpa.free(line);
+        var line_arena = std.heap.ArenaAllocator.init(gpa);
+        defer line_arena.deinit();
+        const la = line_arena.allocator();
+        const approval = codex.parseApprovalRequest(la, line) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => null,
+        };
+        if (approval) |req| {
+            try handleCodexApproval(ctx, link, req, la);
+            continue;
+        }
+        const ev = codex.normalizeLine(la, line) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => continue,
+        };
+        switch (ev) {
+            .error_code => return error.ProviderError,
+            .text_delta => |delta| try appendDelta(ctx, text, delta),
+            .tool_call => |call| tracker.toolStarted(call.id, call.kind),
+            .tool_result => |res| tracker.toolFinished(res.id, res.ok),
+            else => {},
+        }
+        const reply = inspectReply(la, line);
+        if (reply.id == init_id) {
+            if (reply.is_error) return error.ProviderError;
+            if (reply.has_result) break;
         }
     }
 
     {
-        const msg = codex.encodeNotification(a, "initialized", null) catch return error.OutOfMemory;
-        try conn.writeLine(msg);
+        var arena = std.heap.ArenaAllocator.init(gpa);
+        defer arena.deinit();
+        const msg = codex.encodeNotification(arena.allocator(), "initialized", null) catch return error.OutOfMemory;
+        try link.writeLine(msg);
     }
 
-    var thread_id: ?[]const u8 = null;
+    const thread_req = c.allocId();
     {
-        const msg = codex.encodeThreadStart(a, 2) catch return error.OutOfMemory;
-        try conn.writeLine(msg);
-        while (true) {
-            const line = try conn.readLine();
-            defer gpa.free(line);
-            var line_arena = std.heap.ArenaAllocator.init(gpa);
-            defer line_arena.deinit();
-            const la = line_arena.allocator();
-            const ev = codex.normalizeLine(la, line) catch |err| switch (err) {
-                error.OutOfMemory => return error.OutOfMemory,
-                else => continue,
-            };
-            if (ev == .error_code) return error.ProviderError;
-            if (ev == .text_delta) try appendDelta(ctx, text, ev.text_delta);
-            const reply = inspectReply(la, line);
-            if (reply.id == 2) {
-                if (reply.is_error) return error.ProviderError;
-                thread_id = extractThreadId(a, la, line);
-                break;
+        var arena = std.heap.ArenaAllocator.init(gpa);
+        defer arena.deinit();
+        const msg = codex.encodeThreadStart(arena.allocator(), thread_req) catch return error.OutOfMemory;
+        try link.writeLine(msg);
+    }
+    while (true) {
+        const line = try link.readLine();
+        defer gpa.free(line);
+        var line_arena = std.heap.ArenaAllocator.init(gpa);
+        defer line_arena.deinit();
+        const la = line_arena.allocator();
+        const approval = codex.parseApprovalRequest(la, line) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => null,
+        };
+        if (approval) |req| {
+            try handleCodexApproval(ctx, link, req, la);
+            continue;
+        }
+        const ev = codex.normalizeLine(la, line) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => continue,
+        };
+        switch (ev) {
+            .error_code => return error.ProviderError,
+            .text_delta => |delta| try appendDelta(ctx, text, delta),
+            .tool_call => |call| tracker.toolStarted(call.id, call.kind),
+            .tool_result => |res| tracker.toolFinished(res.id, res.ok),
+            else => {},
+        }
+        const reply = inspectReply(la, line);
+        if (reply.id == thread_req) {
+            if (reply.is_error) return error.ProviderError;
+            if (extractThreadId(la, la, line)) |tid| {
+                const copy = gpa.dupe(u8, tid) catch return error.OutOfMemory;
+                if (c.thread_id) |old| gpa.free(old);
+                c.thread_id = copy;
             }
+            break;
         }
     }
+    c.ready = true;
+}
 
+fn runCodex(
+    ctx: *const types.Context,
+    c: *Connection,
+    link: *Conn,
+    tracker: *StepTracker,
+    prompt: []const u8,
+    text: *std.ArrayList(u8),
+) types.Error!types.Response {
+    try ensureCodexReady(ctx, c, link, tracker, text);
+    const gpa = ctx.scratch;
+    const turn_req = c.allocId();
     {
-        const msg = codex.encodeUserTurn(a, 3, thread_id, prompt) catch return error.OutOfMemory;
-        try conn.writeLine(msg);
-        while (true) {
-            const line = try conn.readLine();
-            defer gpa.free(line);
-            var line_arena = std.heap.ArenaAllocator.init(gpa);
-            defer line_arena.deinit();
-            const la = line_arena.allocator();
-            const ev = codex.normalizeLine(la, line) catch |err| switch (err) {
-                error.OutOfMemory => return error.OutOfMemory,
-                else => continue,
-            };
-            switch (ev) {
-                .text_delta => |delta| try appendDelta(ctx, text, delta),
-                .turn_done => return finishResponse(ctx, text),
-                .error_code => |code| return mapErrorCode(code),
-                .tool_call, .tool_result, .ignored => {},
-            }
-            const reply = inspectReply(la, line);
-            if (reply.id == 3 and reply.is_error) return error.ProviderError;
+        var arena = std.heap.ArenaAllocator.init(gpa);
+        defer arena.deinit();
+        const msg = codex.encodeUserTurn(arena.allocator(), turn_req, c.thread_id, prompt) catch return error.OutOfMemory;
+        try link.writeLine(msg);
+    }
+    while (true) {
+        const line = try link.readLine();
+        defer gpa.free(line);
+        var line_arena = std.heap.ArenaAllocator.init(gpa);
+        defer line_arena.deinit();
+        const la = line_arena.allocator();
+        const approval = codex.parseApprovalRequest(la, line) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => null,
+        };
+        if (approval) |req| {
+            try handleCodexApproval(ctx, link, req, la);
+            continue;
         }
+        const ev = codex.normalizeLine(la, line) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => continue,
+        };
+        switch (ev) {
+            .text_delta => |delta| try appendDelta(ctx, text, delta),
+            .turn_done => return finishResponse(ctx, text),
+            .error_code => |code| return mapErrorCode(code),
+            .tool_call => |call| tracker.toolStarted(call.id, call.kind),
+            .tool_result => |res| tracker.toolFinished(res.id, res.ok),
+            .ignored => {},
+        }
+        const reply = inspectReply(la, line);
+        if (reply.id == turn_req and reply.is_error) return error.ProviderError;
     }
 }
 
-fn runClaude(ctx: *const types.Context, conn: *Conn, prompt: []const u8, text: *std.ArrayList(u8)) types.Error!types.Response {
+fn runClaude(
+    ctx: *const types.Context,
+    link: *Conn,
+    tracker: *StepTracker,
+    prompt: []const u8,
+    text: *std.ArrayList(u8),
+) types.Error!types.Response {
     const gpa = ctx.scratch;
     {
         var line_arena = std.heap.ArenaAllocator.init(gpa);
         defer line_arena.deinit();
         const msg = claude.encodeUserMessage(line_arena.allocator(), prompt) catch return error.OutOfMemory;
-        try conn.writeLine(msg);
+        try link.writeLine(msg);
     }
     while (true) {
-        const line = try conn.readLine();
+        const line = try link.readLine();
         defer gpa.free(line);
         var line_arena = std.heap.ArenaAllocator.init(gpa);
         defer line_arena.deinit();
@@ -540,6 +905,8 @@ fn runClaude(ctx: *const types.Context, conn: *Conn, prompt: []const u8, text: *
         for (events.items) |ev| {
             switch (ev) {
                 .text => |t| try appendDelta(ctx, text, t),
+                .tool_use => |call| tracker.toolStarted(call.id, call.kind),
+                .tool_result => |res| tracker.toolFinished(res.id, res.ok),
                 .result => |res| {
                     if (!res.ok) return mapErrorCode(res.error_kind orelse "provider_error");
                     if (text.items.len == 0) {
@@ -553,39 +920,42 @@ fn runClaude(ctx: *const types.Context, conn: *Conn, prompt: []const u8, text: *
     }
 }
 
-fn runOpencode(ctx: *const types.Context, conn: *Conn, prompt: []const u8, text: *std.ArrayList(u8)) types.Error!types.Response {
+fn ensureOpencodeReady(ctx: *const types.Context, c: *Connection, link: *Conn) types.Error![]const u8 {
     const gpa = ctx.scratch;
-    var arena = std.heap.ArenaAllocator.init(gpa);
-    defer arena.deinit();
-    const a = arena.allocator();
-
-    {
-        const msg = acp.encodeInitialize(a, 1) catch return error.OutOfMemory;
-        try conn.writeLine(msg);
+    if (!c.ready) {
+        const init_id = c.allocId();
+        {
+            var arena = std.heap.ArenaAllocator.init(gpa);
+            defer arena.deinit();
+            const msg = acp.encodeInitialize(arena.allocator(), init_id) catch return error.OutOfMemory;
+            try link.writeLine(msg);
+        }
         while (true) {
-            const line = try conn.readLine();
+            const line = try link.readLine();
             defer gpa.free(line);
             var line_arena = std.heap.ArenaAllocator.init(gpa);
             defer line_arena.deinit();
             const la = line_arena.allocator();
             const reply = inspectReply(la, line);
-            if (reply.id == 1) {
+            if (reply.id == init_id) {
                 if (reply.is_error) return error.ProviderError;
                 if (reply.has_result) break;
             } else if (reply.is_error) {
                 return error.ProviderError;
             }
         }
-    }
 
-    var cwd_buf: [std.fs.max_path_bytes]u8 = undefined;
-    const cwd: []const u8 = if (std.process.currentPath(ctx.io, &cwd_buf)) |n| cwd_buf[0..n] else |_| "/";
-
-    const session_id: []const u8 = blk: {
-        const msg = acp.encodeSessionNew(a, 2, cwd) catch return error.OutOfMemory;
-        try conn.writeLine(msg);
+        var cwd_buf: [std.fs.max_path_bytes]u8 = undefined;
+        const cwd: []const u8 = if (std.process.currentPath(ctx.io, &cwd_buf)) |n| cwd_buf[0..n] else |_| "/";
+        const new_id = c.allocId();
+        {
+            var arena = std.heap.ArenaAllocator.init(gpa);
+            defer arena.deinit();
+            const msg = acp.encodeSessionNew(arena.allocator(), new_id, cwd) catch return error.OutOfMemory;
+            try link.writeLine(msg);
+        }
         while (true) {
-            const line = try conn.readLine();
+            const line = try link.readLine();
             defer gpa.free(line);
             var line_arena = std.heap.ArenaAllocator.init(gpa);
             defer line_arena.deinit();
@@ -595,22 +965,43 @@ fn runOpencode(ctx: *const types.Context, conn: *Conn, prompt: []const u8, text:
                 else => continue,
             };
             switch (ev) {
-                .session_id => |sid| break :blk (a.dupe(u8, sid) catch return error.OutOfMemory),
+                .session_id => |sid| {
+                    const copy = gpa.dupe(u8, sid) catch return error.OutOfMemory;
+                    if (c.session_id) |old| gpa.free(old);
+                    c.session_id = copy;
+                    break;
+                },
                 .error_code => return error.ProviderError,
                 else => {},
             }
             const reply = inspectReply(la, line);
-            if (reply.id == 2 and reply.is_error) return error.ProviderError;
+            if (reply.id == new_id and reply.is_error) return error.ProviderError;
         }
-    };
+        c.ready = true;
+    }
+    return c.session_id orelse error.ProviderError;
+}
 
+fn runOpencode(
+    ctx: *const types.Context,
+    c: *Connection,
+    link: *Conn,
+    tracker: *StepTracker,
+    prompt: []const u8,
+    text: *std.ArrayList(u8),
+) types.Error!types.Response {
+    const session_id = try ensureOpencodeReady(ctx, c, link);
+    const gpa = ctx.scratch;
+    const prompt_id = c.allocId();
     {
-        const msg = acp.encodeSessionPrompt(a, 3, session_id, prompt) catch return error.OutOfMemory;
-        try conn.writeLine(msg);
+        var arena = std.heap.ArenaAllocator.init(gpa);
+        defer arena.deinit();
+        const msg = acp.encodeSessionPrompt(arena.allocator(), prompt_id, session_id, prompt) catch return error.OutOfMemory;
+        try link.writeLine(msg);
     }
 
     while (true) {
-        const line = try conn.readLine();
+        const line = try link.readLine();
         defer gpa.free(line);
         var line_arena = std.heap.ArenaAllocator.init(gpa);
         defer line_arena.deinit();
@@ -621,16 +1012,13 @@ fn runOpencode(ctx: *const types.Context, conn: *Conn, prompt: []const u8, text:
         };
         switch (ev) {
             .agent_text => |t| try appendDelta(ctx, text, t),
-            .permission_request => |req| {
-                // Decline every permission request; the CLI only performs the
-                // work it is already allowed to do on its own.
-                const resp = encodePermissionCancel(a, req.id) catch return error.OutOfMemory;
-                conn.writeLine(resp) catch {};
-            },
+            .permission_request => |req| try handleAcpPermission(ctx, link, req.id, req.title, req.allow_option_id, req.reject_option_id, la),
+            .tool_call => |call| tracker.toolStarted(call.id, call.kind),
+            .tool_call_update => |update| tracker.toolStatus(update.id, update.status),
             .done => |reason| {
                 if (reason) |r| {
                     if (std.mem.eql(u8, r, "cancelled")) {
-                        if (conn.should_cancel(conn.cancel_ctx)) return error.Cancelled;
+                        if (link.should_cancel(link.cancel_ctx)) return error.Cancelled;
                         return error.ProviderError;
                     }
                 }
@@ -645,7 +1033,8 @@ fn runOpencode(ctx: *const types.Context, conn: *Conn, prompt: []const u8, text:
     }
 }
 
-/// One streaming model call through the configured CLI route.
+/// One streaming model call through the configured CLI route. Warm-capable
+/// routes reuse the cached child when the engine provides a cache.
 pub fn stream(ctx: *const types.Context) types.Error!types.Response {
     if (test_force_spawn_error) |err| return err;
     const kind = ctx.config.kind;
@@ -659,24 +1048,68 @@ pub fn stream(ctx: *const types.Context) types.Error!types.Response {
     const prompt = promptText(prompt_arena.allocator(), ctx.messages) catch return error.OutOfMemory;
     if (prompt.len == 0) return error.ProviderError;
 
-    var transport: Transport = undefined;
-    if (test_transport) |t| {
-        transport = t;
+    const cache: ?*Cache = if (ctx.cli_cache) |p| @ptrCast(@alignCast(p)) else null;
+    const reusable = kind == .codex or kind == .opencode;
+    var cache_owned = false;
+    var conn: *Connection = undefined;
+    if (cache) |c| {
+        if (reusable and c.claim()) {
+            cache_owned = true;
+            const epoch = c.epoch.load(.acquire);
+            if (c.detachForOwner()) |old| {
+                if (old.kind == kind and old.epoch == epoch and !c.closed.load(.acquire)) {
+                    conn = old;
+                } else {
+                    old.close();
+                    conn = openConnection(ctx, kind, epoch) catch |err| {
+                        c.busy.store(false, .release);
+                        return err;
+                    };
+                }
+            } else {
+                conn = openConnection(ctx, kind, epoch) catch |err| {
+                    c.busy.store(false, .release);
+                    return err;
+                };
+            }
+            c.install(conn);
+        } else {
+            conn = openConnection(ctx, kind, 0) catch |err| return err;
+        }
     } else {
-        const proc = ProcessTransport.start(ctx, kind) catch |err| return err;
-        transport = proc.transport();
+        conn = openConnection(ctx, kind, 0) catch |err| return err;
     }
-    defer transport.close(transport.ctx);
 
-    var conn = Conn.init(transport, ctx);
+    var tracker = StepTracker.init(ctx);
+    defer tracker.deinit();
+    tracker.work("running");
+
+    var link = Conn.init(conn.transport, ctx);
     var text: std.ArrayList(u8) = .empty;
     defer text.deinit(ctx.scratch);
-    return switch (kind) {
-        .codex => runCodex(ctx, &conn, prompt, &text),
-        .claude => runClaude(ctx, &conn, prompt, &text),
-        .opencode => runOpencode(ctx, &conn, prompt, &text),
+    const result = switch (kind) {
+        .codex => runCodex(ctx, conn, &link, &tracker, prompt, &text),
+        .claude => runClaude(ctx, &link, &tracker, prompt, &text),
+        .opencode => runOpencode(ctx, conn, &link, &tracker, prompt, &text),
         else => error.BadConfig,
     };
+    if (result) |resp| {
+        tracker.work("done");
+        if (cache) |c| {
+            if (cache_owned) c.release(conn, true) else conn.close();
+        } else {
+            conn.close();
+        }
+        return resp;
+    } else |err| {
+        tracker.work("failed");
+        if (cache) |c| {
+            if (cache_owned) c.release(conn, false) else conn.close();
+        } else {
+            conn.close();
+        }
+        return err;
+    }
 }
 
 // --- tests ------------------------------------------------------------------
@@ -712,6 +1145,9 @@ fn testContext(arena: Allocator, kind: types.ProviderKind, messages: []const typ
 const FakeScript = struct {
     gpa: Allocator,
     kind: types.ProviderKind,
+    codex_tools: bool = false,
+    codex_approval: bool = false,
+    acp_tools: bool = false,
     queued: std.ArrayList([]u8) = .empty,
     writes: std.ArrayList([]u8) = .empty,
 
@@ -756,6 +1192,13 @@ const FakeScript = struct {
                     self.push("{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"thread\":{\"id\":\"thr_test\"}}}");
                 } else if (std.mem.eql(u8, method, "turn/start")) {
                     self.push("{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{\"turn\":{\"id\":\"turn_1\"}}}");
+                    if (self.codex_approval) {
+                        self.push("{\"jsonrpc\":\"2.0\",\"id\":77,\"method\":\"item/commandExecution/requestApproval\",\"params\":{\"threadId\":\"thr_test\",\"turnId\":\"turn_1\",\"itemId\":\"item_1\"}}");
+                    }
+                    if (self.codex_tools) {
+                        self.push("{\"method\":\"item/started\",\"params\":{\"item\":{\"type\":\"commandExecution\",\"id\":\"item_1\",\"command\":\"ls -la\",\"status\":\"inProgress\"}}}");
+                        self.push("{\"method\":\"item/completed\",\"params\":{\"item\":{\"type\":\"commandExecution\",\"id\":\"item_1\",\"command\":\"ls -la\",\"status\":\"completed\",\"aggregatedOutput\":\"secret-output\",\"exitCode\":0}}}");
+                    }
                     self.push("{\"method\":\"item/agentMessage/delta\",\"params\":{\"delta\":\"Done \"}}");
                     self.push("{\"method\":\"item/agentMessage/delta\",\"params\":{\"delta\":\"in codex\"}}");
                     self.push("{\"method\":\"turn/completed\",\"params\":{\"turn\":{\"status\":\"completed\"}}}");
@@ -767,7 +1210,11 @@ const FakeScript = struct {
                 } else if (std.mem.eql(u8, method, "session/new")) {
                     self.push("{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"sessionId\":\"sess_1\"}}");
                 } else if (std.mem.eql(u8, method, "session/prompt")) {
-                    self.push("{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"session/request_permission\",\"params\":{\"sessionId\":\"sess_1\",\"toolCall\":{\"toolCallId\":\"tc_1\",\"title\":\"Run shell\"},\"options\":[]}}");
+                    self.push("{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"session/request_permission\",\"params\":{\"sessionId\":\"sess_1\",\"toolCall\":{\"toolCallId\":\"tc_1\",\"title\":\"Run shell\"},\"options\":[{\"optionId\":\"opt_yes\",\"kind\":\"allow_once\"},{\"optionId\":\"opt_no\",\"kind\":\"reject_once\"}]}}");
+                    if (self.acp_tools) {
+                        self.push("{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"sess_1\",\"update\":{\"sessionUpdate\":\"tool_call\",\"toolCallId\":\"tc_1\",\"title\":\"Run shell\",\"kind\":\"execute\",\"rawInput\":{\"command\":\"ls -la\"}}}}");
+                        self.push("{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"sess_1\",\"update\":{\"sessionUpdate\":\"tool_call_update\",\"toolCallId\":\"tc_1\",\"status\":\"completed\",\"content\":{\"type\":\"text\",\"text\":\"secret-output\"}}}}");
+                    }
                     self.push("{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"sess_1\",\"update\":{\"sessionUpdate\":\"agent_message_chunk\",\"content\":{\"type\":\"text\",\"text\":\"Hi from acp\"}}}}");
                     self.push("{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{\"stopReason\":\"end_turn\"}}");
                 }
@@ -804,6 +1251,65 @@ fn writeContains(script: *const FakeScript, needle: []const u8) bool {
     }
     return false;
 }
+
+fn countWrites(script: *const FakeScript, needle: []const u8) usize {
+    var count: usize = 0;
+    for (script.writes.items) |line| {
+        if (std.mem.indexOf(u8, line, needle) != null) count += 1;
+    }
+    return count;
+}
+
+const StepLog = struct {
+    gpa: Allocator,
+    items: std.ArrayList([]u8) = .empty,
+
+    fn deinit(self: *StepLog) void {
+        for (self.items.items) |item| self.gpa.free(item);
+        self.items.deinit(self.gpa);
+        self.* = undefined;
+    }
+
+    fn on(ctx: ?*anyopaque, id: []const u8, label: []const u8, status: []const u8) void {
+        const self: *StepLog = @ptrCast(@alignCast(ctx.?));
+        const line = std.fmt.allocPrint(self.gpa, "{s}|{s}|{s}", .{ id, label, status }) catch return;
+        self.items.append(self.gpa, line) catch self.gpa.free(line);
+    }
+
+    fn has(self: *const StepLog, needle: []const u8) bool {
+        for (self.items.items) |item| {
+            if (std.mem.eql(u8, item, needle)) return true;
+        }
+        return false;
+    }
+
+    fn containsAnywhere(self: *const StepLog, needle: []const u8) bool {
+        for (self.items.items) |item| {
+            if (std.mem.indexOf(u8, item, needle) != null) return true;
+        }
+        return false;
+    }
+};
+
+const ConfirmLog = struct {
+    allow: bool,
+    calls: usize = 0,
+    last_reason_buf: [128]u8 = undefined,
+    last_reason_len: usize = 0,
+
+    fn on(ctx: ?*anyopaque, reason: []const u8) bool {
+        const self: *ConfirmLog = @ptrCast(@alignCast(ctx.?));
+        self.calls += 1;
+        const n = @min(reason.len, self.last_reason_buf.len);
+        @memcpy(self.last_reason_buf[0..n], reason[0..n]);
+        self.last_reason_len = n;
+        return self.allow;
+    }
+
+    fn lastReason(self: *const ConfirmLog) []const u8 {
+        return self.last_reason_buf[0..self.last_reason_len];
+    }
+};
 
 test "codex route handshake, text deltas and completion" {
     var fake = FakeScript{ .gpa = testing.allocator, .kind = .codex };
@@ -908,4 +1414,171 @@ test "prompt text keeps a single user message verbatim and labels history" {
         "User: first\n\nAssistant: answer\n\nUser: second",
         try promptText(a, &two),
     );
+}
+
+test "codex route emits generic steps for CLI tool activity" {
+    var fake = FakeScript{ .gpa = testing.allocator, .kind = .codex, .codex_tools = true };
+    defer fake.deinit();
+    test_transport = fake.transport();
+    defer test_transport = null;
+
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var deltas: std.ArrayList(u8) = .empty;
+    defer deltas.deinit(testing.allocator);
+    const messages = [_]types.Message{.{ .role = .user, .text = "list files" }};
+    var ctx = testContext(arena.allocator(), .codex, &messages, &deltas);
+    var log = StepLog{ .gpa = testing.allocator };
+    defer log.deinit();
+    ctx.on_step = StepLog.on;
+    ctx.on_step_ctx = &log;
+
+    const resp = try stream(&ctx);
+    try testing.expectEqualStrings("Done in codex", resp.text);
+    try testing.expect(log.has("cli_work|Working in the CLI|running"));
+    try testing.expect(log.has("cli_step_1|Running a command|running"));
+    try testing.expect(log.has("cli_step_1|Running a command|done"));
+    try testing.expect(log.has("cli_work|Working in the CLI|done"));
+    try testing.expect(!log.containsAnywhere("ls -la"));
+    try testing.expect(!log.containsAnywhere("secret-output"));
+}
+
+test "opencode acp tool updates emit running and done steps with generic labels" {
+    var fake = FakeScript{ .gpa = testing.allocator, .kind = .opencode, .acp_tools = true };
+    defer fake.deinit();
+    test_transport = fake.transport();
+    defer test_transport = null;
+
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var deltas: std.ArrayList(u8) = .empty;
+    defer deltas.deinit(testing.allocator);
+    const messages = [_]types.Message{.{ .role = .user, .text = "run it" }};
+    var ctx = testContext(arena.allocator(), .opencode, &messages, &deltas);
+    var log = StepLog{ .gpa = testing.allocator };
+    defer log.deinit();
+    ctx.on_step = StepLog.on;
+    ctx.on_step_ctx = &log;
+
+    const resp = try stream(&ctx);
+    try testing.expectEqualStrings("Hi from acp", resp.text);
+    try testing.expect(log.has("cli_work|Working in the CLI|running"));
+    try testing.expect(log.has("cli_step_1|Running a command|running"));
+    try testing.expect(log.has("cli_step_1|Running a command|done"));
+    try testing.expect(log.has("cli_work|Working in the CLI|done"));
+    try testing.expect(!log.containsAnywhere("Run shell"));
+    try testing.expect(!log.containsAnywhere("secret-output"));
+}
+
+test "opencode acp permission requests use confirm and honor allow and deny" {
+    for ([_]bool{ true, false }) |allow| {
+        var fake = FakeScript{ .gpa = testing.allocator, .kind = .opencode };
+        defer fake.deinit();
+        test_transport = fake.transport();
+        defer test_transport = null;
+
+        var arena = std.heap.ArenaAllocator.init(testing.allocator);
+        defer arena.deinit();
+        var deltas: std.ArrayList(u8) = .empty;
+        defer deltas.deinit(testing.allocator);
+        const messages = [_]types.Message{.{ .role = .user, .text = "do it" }};
+        var ctx = testContext(arena.allocator(), .opencode, &messages, &deltas);
+        var confirm_log = ConfirmLog{ .allow = allow };
+        ctx.confirm = ConfirmLog.on;
+        ctx.confirm_ctx = &confirm_log;
+
+        const resp = try stream(&ctx);
+        try testing.expectEqualStrings("Hi from acp", resp.text);
+        try testing.expectEqual(@as(usize, 1), confirm_log.calls);
+        try testing.expectEqualStrings("Allow the CLI to use \"Run shell\"?", confirm_log.lastReason());
+        if (allow) {
+            try testing.expect(writeContains(&fake, "\"optionId\":\"opt_yes\""));
+        } else {
+            try testing.expect(writeContains(&fake, "\"optionId\":\"opt_no\""));
+        }
+        try testing.expect(writeContains(&fake, "\"outcome\":\"selected\""));
+        try testing.expect(!writeContains(&fake, "\"outcome\":\"cancelled\""));
+    }
+}
+
+test "codex approval requests use confirm and send accept or decline" {
+    for ([_]bool{ true, false }) |allow| {
+        var fake = FakeScript{ .gpa = testing.allocator, .kind = .codex, .codex_approval = true };
+        defer fake.deinit();
+        test_transport = fake.transport();
+        defer test_transport = null;
+
+        var arena = std.heap.ArenaAllocator.init(testing.allocator);
+        defer arena.deinit();
+        var deltas: std.ArrayList(u8) = .empty;
+        defer deltas.deinit(testing.allocator);
+        const messages = [_]types.Message{.{ .role = .user, .text = "do it" }};
+        var ctx = testContext(arena.allocator(), .codex, &messages, &deltas);
+        var confirm_log = ConfirmLog{ .allow = allow };
+        ctx.confirm = ConfirmLog.on;
+        ctx.confirm_ctx = &confirm_log;
+
+        const resp = try stream(&ctx);
+        try testing.expectEqualStrings("Done in codex", resp.text);
+        try testing.expectEqual(@as(usize, 1), confirm_log.calls);
+        try testing.expectEqualStrings("Allow the CLI to run a command?", confirm_log.lastReason());
+        try testing.expect(writeContains(&fake, "\"id\":77"));
+        if (allow) {
+            try testing.expect(writeContains(&fake, "\"decision\":\"accept\""));
+        } else {
+            try testing.expect(writeContains(&fake, "\"decision\":\"decline\""));
+        }
+    }
+}
+
+test "opencode acp route reuses one child and session across turns" {
+    var fake = FakeScript{ .gpa = testing.allocator, .kind = .opencode };
+    defer fake.deinit();
+    test_transport = fake.transport();
+    defer test_transport = null;
+
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var deltas: std.ArrayList(u8) = .empty;
+    defer deltas.deinit(testing.allocator);
+    const messages = [_]types.Message{.{ .role = .user, .text = "turn one" }};
+    var ctx = testContext(arena.allocator(), .opencode, &messages, &deltas);
+    var cache = Cache.init(testing.io);
+    defer cache.deinit();
+    ctx.cli_cache = @ptrCast(&cache);
+
+    const first = try stream(&ctx);
+    try testing.expectEqualStrings("Hi from acp", first.text);
+    const second = try stream(&ctx);
+    try testing.expectEqualStrings("Hi from acp", second.text);
+    try testing.expectEqual(@as(usize, 1), countWrites(&fake, "\"method\":\"initialize\""));
+    try testing.expectEqual(@as(usize, 1), countWrites(&fake, "\"method\":\"session/new\""));
+    try testing.expectEqual(@as(usize, 2), countWrites(&fake, "\"method\":\"session/prompt\""));
+    try testing.expectEqual(@as(usize, 2), countWrites(&fake, "\"sessionId\":\"sess_1\""));
+}
+
+test "codex route reuses one child and thread across turns" {
+    var fake = FakeScript{ .gpa = testing.allocator, .kind = .codex };
+    defer fake.deinit();
+    test_transport = fake.transport();
+    defer test_transport = null;
+
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var deltas: std.ArrayList(u8) = .empty;
+    defer deltas.deinit(testing.allocator);
+    const messages = [_]types.Message{.{ .role = .user, .text = "turn one" }};
+    var ctx = testContext(arena.allocator(), .codex, &messages, &deltas);
+    var cache = Cache.init(testing.io);
+    defer cache.deinit();
+    ctx.cli_cache = @ptrCast(&cache);
+
+    const first = try stream(&ctx);
+    try testing.expectEqualStrings("Done in codex", first.text);
+    const second = try stream(&ctx);
+    try testing.expectEqualStrings("Done in codex", second.text);
+    try testing.expectEqual(@as(usize, 1), countWrites(&fake, "\"method\":\"initialize\""));
+    try testing.expectEqual(@as(usize, 1), countWrites(&fake, "\"method\":\"thread/start\""));
+    try testing.expectEqual(@as(usize, 2), countWrites(&fake, "\"method\":\"turn/start\""));
+    try testing.expectEqual(@as(usize, 2), countWrites(&fake, "\"threadId\":\"thr_test\""));
 }

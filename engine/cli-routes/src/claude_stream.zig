@@ -50,6 +50,7 @@ pub const ClaudeEvent = union(enum) {
         id: []const u8,
         name: []const u8,
         input_json: []const u8,
+        kind: cli_event.ToolKind,
     },
     tool_result: struct {
         id: []const u8,
@@ -99,6 +100,7 @@ pub fn toCliEvent(e: ClaudeEvent) CliEvent {
             .id = call.id,
             .name = call.name,
             .arguments_json = call.input_json,
+            .kind = call.kind,
         } },
         .tool_result => |res| .{ .tool_result = .{
             .id = res.id,
@@ -143,6 +145,25 @@ fn toolResultContent(alloc: Allocator, content: ?std.json.Value) Allocator.Error
     }
 }
 
+fn containsAny(haystack: []const u8, needles: []const []const u8) bool {
+    for (needles) |needle| {
+        if (std.mem.indexOf(u8, haystack, needle) != null) return true;
+    }
+    return false;
+}
+
+/// Maps a route tool name to a coarse category so progress labels stay
+/// generic and never echo arguments or command text.
+fn classifyToolName(name: []const u8) cli_event.ToolKind {
+    var lower_buf: [64]u8 = undefined;
+    const n = @min(name.len, lower_buf.len);
+    for (name[0..n], 0..) |c, i| lower_buf[i] = std.ascii.toLower(c);
+    const lower = lower_buf[0..n];
+    if (containsAny(lower, &.{ "bash", "shell", "command", "exec", "terminal" })) return .command;
+    if (containsAny(lower, &.{ "edit", "write", "patch", "create" })) return .edit;
+    return .tool;
+}
+
 fn parseAssistant(alloc: Allocator, root: std.json.ObjectMap, out: *std.ArrayList(ClaudeEvent)) ParseError!void {
     const message = json_util.getObject(root, "message") orelse return;
     const content = json_util.getArray(message, "content") orelse return;
@@ -172,6 +193,7 @@ fn parseAssistant(alloc: Allocator, root: std.json.ObjectMap, out: *std.ArrayLis
                 .id = id_owned,
                 .name = name_owned,
                 .input_json = input_json,
+                .kind = classifyToolName(name),
             } });
         }
         // "thinking" and other block types are ignored.
@@ -332,6 +354,13 @@ test "parseLine handles assistant text and tool_use blocks" {
     try std.testing.expectEqualStrings("screen_read", tool_ev.tool_use.name);
     try std.testing.expectEqualStrings("{\"app\":\"Notes\"}", tool_ev.tool_use.input_json);
     try std.testing.expect(toCliEvent(tool_ev) == .tool_call);
+
+    const shell_ev = try parseLine(alloc, "{\"type\":\"assistant\",\"message\":{\"content\":[{\"type\":\"tool_use\",\"id\":\"tu_sh\",\"name\":\"Bash\",\"input\":{\"command\":\"ls\"}}]}}");
+    defer shell_ev.free(alloc);
+    try std.testing.expectEqual(cli_event.ToolKind.command, shell_ev.tool_use.kind);
+    const edit_ev = try parseLine(alloc, "{\"type\":\"assistant\",\"message\":{\"content\":[{\"type\":\"tool_use\",\"id\":\"tu_ed\",\"name\":\"Edit\",\"input\":{}}]}}");
+    defer edit_ev.free(alloc);
+    try std.testing.expectEqual(cli_event.ToolKind.edit, edit_ev.tool_use.kind);
 
     // Missing input defaults to an empty object; blocks without a name are skipped.
     const no_input = try parseLine(alloc, "{\"type\":\"assistant\",\"message\":{\"content\":[{\"type\":\"tool_use\",\"id\":\"tu_2\",\"name\":\"wait\"}]}}");

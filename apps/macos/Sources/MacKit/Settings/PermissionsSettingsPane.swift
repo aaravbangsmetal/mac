@@ -9,6 +9,8 @@ struct PermissionsSettingsPane: View {
     @State private var requestingKind: PermissionsCenter.PermissionKind?
 
     var body: some View {
+        @Bindable var l10n = L10n.shared
+
         Form {
             Section {
                 ForEach(PermissionsCenter.PermissionKind.allCases) { kind in
@@ -21,9 +23,9 @@ struct PermissionsSettingsPane: View {
                     )
                 }
             } header: {
-                Text("Permissions")
+                Text(l10n.t(.settingsTabPermissions))
             } footer: {
-                Text("Mac reads these states from macOS. Granting access happens in System Settings; Mac never clicks security prompts or enters passwords for you.")
+                Text(l10n.t(.permissionsFooter))
             }
 
             Section {
@@ -34,7 +36,7 @@ struct PermissionsSettingsPane: View {
                             await refresh()
                         }
                     } label: {
-                        Label("Refresh", systemImage: "arrow.clockwise")
+                        Label(l10n.t(.actionRefresh), systemImage: "arrow.clockwise")
                     }
                     .disabled(isRefreshing)
                     Spacer()

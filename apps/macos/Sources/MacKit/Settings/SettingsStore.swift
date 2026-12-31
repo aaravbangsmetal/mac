@@ -73,6 +73,16 @@ public final class SettingsStore {
         }
 
         public var needsKey: Bool { self != .mock }
+
+        /// Localized name for the settings UI. `title` stays the stable
+        /// English identifier used by checks and logs.
+        public var titleKey: L10nKey {
+            switch self {
+            case .openai: .settingsProviderOpenAI
+            case .anthropic: .settingsProviderAnthropic
+            case .mock: .settingsProviderMock
+            }
+        }
     }
 
     public static let languages: [LanguageOption] = [

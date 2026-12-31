@@ -36,7 +36,8 @@ public final class OnboardingController: NSWindowController, NSWindowDelegate {
             backing: .buffered,
             defer: false
         )
-        window.title = "Welcome to Mac"
+        L10n.shared.adoptLanguageIfUnset(fromReplyLanguage: SettingsStore.shared.language)
+        window.title = L10n.shared.t(.onboardingWelcomeTitle)
         window.isReleasedWhenClosed = false
         window.minSize = NSSize(width: 520, height: 420)
         window.center()

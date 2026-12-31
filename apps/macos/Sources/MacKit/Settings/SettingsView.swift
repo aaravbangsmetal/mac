@@ -33,6 +33,9 @@ struct SettingsView: View {
         }
         .navigationSplitViewStyle(.balanced)
         .frame(minWidth: 640, minHeight: 480)
+        .task {
+            L10n.shared.adoptLanguageIfUnset(fromReplyLanguage: SettingsStore.shared.language)
+        }
     }
 
     private var tabSelection: Binding<SettingsTab?> {
@@ -55,6 +58,12 @@ struct SettingsView: View {
             BrainsSettingsPane()
         case .voice:
             VoiceSettingsPane()
+        case .memory:
+            MemorySettingsPane()
+        case .skills:
+            SkillsSettingsPane()
+        case .connections:
+            ConnectionsSettingsPane()
         case .permissions:
             PermissionsSettingsPane()
         case .about:

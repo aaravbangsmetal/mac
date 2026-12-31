@@ -36,7 +36,7 @@ public final class SettingsWindowController: NSWindowController, NSWindowDelegat
             backing: .buffered,
             defer: false
         )
-        window.title = "Settings"
+        window.title = L10n.shared.t(.settingsTitle)
         window.titlebarAppearsTransparent = true
         window.titleVisibility = .visible
         window.isReleasedWhenClosed = false

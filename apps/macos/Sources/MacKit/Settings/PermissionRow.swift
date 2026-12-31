@@ -9,6 +9,15 @@ extension PermissionsCenter.PermissionState {
         case .unavailable: DesignTokens.Palette.tertiaryLabel
         }
     }
+
+    var titleKey: L10nKey {
+        switch self {
+        case .granted: .permissionGranted
+        case .denied: .permissionDenied
+        case .notDetermined: .permissionNotGranted
+        case .unavailable: .permissionUnavailable
+        }
+    }
 }
 
 extension PermissionsCenter.PermissionKind {
@@ -20,22 +29,42 @@ extension PermissionsCenter.PermissionKind {
         case .speechRecognition: .teal
         }
     }
+
+    var titleKey: L10nKey {
+        switch self {
+        case .accessibility: .permissionAccessibility
+        case .screenRecording: .permissionScreenRecording
+        case .microphone: .permissionMicrophone
+        case .speechRecognition: .permissionSpeechRecognition
+        }
+    }
+
+    var summaryKey: L10nKey {
+        switch self {
+        case .accessibility: .permissionAccessibilitySummary
+        case .screenRecording: .permissionScreenRecordingSummary
+        case .microphone: .permissionMicrophoneSummary
+        case .speechRecognition: .permissionSpeechRecognitionSummary
+        }
+    }
 }
 
 struct PermissionStatusBadge: View {
     let state: PermissionsCenter.PermissionState
 
     var body: some View {
+        let l10n = L10n.shared
+        let title = l10n.t(state.titleKey)
         HStack(spacing: 6) {
             Circle()
                 .fill(state.statusColor)
                 .frame(width: 8, height: 8)
-            Text(state.title)
+            Text(title)
                 .font(.callout)
                 .foregroundStyle(DesignTokens.Palette.secondaryLabel)
         }
         .accessibilityElement(children: .combine)
-        .accessibilityLabel("Permission status: \(state.title)")
+        .accessibilityLabel(l10n.t(.permissionStatusAccessibility, title))
     }
 }
 
@@ -50,13 +79,14 @@ struct PermissionRow: View {
     let onOpenSettings: () -> Void
 
     var body: some View {
+        let l10n = L10n.shared
         HStack(alignment: .top, spacing: DesignTokens.Spacing.sm) {
             SymbolTile(systemName: kind.systemImage, tint: kind.tint, size: 26)
                 .padding(.top, 1)
             VStack(alignment: .leading, spacing: DesignTokens.Spacing.xs) {
-                Text(kind.title)
+                Text(l10n.t(kind.titleKey))
                     .font(.body.weight(.medium))
-                Text(kind.summary)
+                Text(l10n.t(kind.summaryKey))
                     .font(.caption)
                     .foregroundStyle(DesignTokens.Palette.secondaryLabel)
                     .fixedSize(horizontal: false, vertical: true)
@@ -64,29 +94,29 @@ struct PermissionRow: View {
             Spacer(minLength: DesignTokens.Spacing.sm)
             VStack(alignment: .trailing, spacing: DesignTokens.Spacing.sm) {
                 PermissionStatusBadge(state: state)
-                actionControl
+                actionControl(l10n)
             }
         }
         .padding(.vertical, DesignTokens.Spacing.xs)
     }
 
     @ViewBuilder
-    private var actionControl: some View {
+    private func actionControl(_ l10n: L10n) -> some View {
         switch state {
         case .notDetermined:
             HStack(spacing: DesignTokens.Spacing.sm) {
-                Button("Open Settings…") {
+                Button(l10n.t(.actionOpenSettings)) {
                     onOpenSettings()
                 }
                 .buttonStyle(.link)
 
-                Button("Allow…") {
+                Button(l10n.t(.actionAllow)) {
                     onRequest()
                 }
                 .disabled(isBusy)
             }
         case .granted, .denied, .unavailable:
-            Button("Open Settings…") {
+            Button(l10n.t(.actionOpenSettings)) {
                 onOpenSettings()
             }
         }

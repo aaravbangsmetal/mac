@@ -31,7 +31,7 @@ public struct NotchView: View {
         .padding(.top, model.hasHardwareNotch ? 0 : NotchLayout.pillTopGap)
         .allowsHitTesting(expanded)
         .accessibilityElement(children: expanded ? .contain : .ignore)
-        .accessibilityLabel(expanded ? "" : "Mac is \(phaseTitle(model.phase).lowercased())")
+        .accessibilityLabel(expanded ? "" : L10n.shared.t(.notchAccessibilityState, phaseTitle(model.phase).lowercased()))
     }
 
     @ViewBuilder
@@ -49,15 +49,18 @@ public struct NotchView: View {
     }
 }
 
+@MainActor
 private func phaseTitle(_ phase: NotchPhase) -> String {
+    let key: L10nKey
     switch phase {
-    case .idle: return "Idle"
-    case .listening: return "Listening"
-    case .thinking: return "Thinking"
-    case .acting: return "Acting"
-    case .speaking: return "Speaking"
-    case .failed: return "Failed"
+    case .idle: key = .phaseIdle
+    case .listening: key = .phaseListening
+    case .thinking: key = .phaseThinking
+    case .acting: key = .phaseActing
+    case .speaking: key = .phaseSpeaking
+    case .failed: key = .phaseFailed
     }
+    return L10n.shared.t(key)
 }
 
 private func phaseSymbol(_ phase: NotchPhase) -> String {
@@ -200,8 +203,8 @@ private struct ExpandedNotchContent: View {
                 .background(Color.white.opacity(0.2), in: Circle())
         }
         .buttonStyle(.plain)
-        .help("Stop")
-        .accessibilityLabel("Stop")
+        .help(L10n.shared.t(.actionStop))
+        .accessibilityLabel(L10n.shared.t(.actionStop))
     }
 
     private func stepRow(label: String, status: StepStatus?) -> some View {
@@ -216,7 +219,7 @@ private struct ExpandedNotchContent: View {
                 .truncationMode(.tail)
         }
         .accessibilityElement(children: .combine)
-        .accessibilityLabel("Step: \(label)")
+        .accessibilityLabel(L10n.shared.t(.notchStepAccessibility, label))
     }
 
     private func stepColor(_ status: StepStatus?) -> Color {
@@ -235,13 +238,13 @@ private struct ExpandedNotchContent: View {
                 .lineLimit(2)
                 .fixedSize(horizontal: false, vertical: true)
             if notice.open != nil {
-                Button("Open Settings") {
+                Button(L10n.shared.t(.actionOpenSettings)) {
                     relay.onOpenSettings?(notice.open)
                 }
                 .buttonStyle(.bordered)
                 .controlSize(.small)
                 .tint(.white)
-                .accessibilityLabel("Open Settings")
+                .accessibilityLabel(L10n.shared.t(.actionOpenSettings))
             }
         }
     }
@@ -253,7 +256,7 @@ private struct ExpandedNotchContent: View {
                 .foregroundStyle(Color.white)
                 .lineLimit(2)
                 .fixedSize(horizontal: false, vertical: true)
-                .accessibilityLabel("Permission needed: \(ConfirmationPrompt.question(for: confirmation))")
+                .accessibilityLabel(L10n.shared.t(.notchPermissionAccessibility, ConfirmationPrompt.question(for: confirmation)))
             ConfirmationButtons(confirmation: confirmation, relay: relay)
         }
     }
@@ -269,22 +272,22 @@ private struct ConfirmationButtons: View {
     var body: some View {
         HStack(spacing: 8) {
             Spacer(minLength: 0)
-            Button("Deny") {
+            Button(L10n.shared.t(.actionDeny)) {
                 relay.onDeny?(confirmation.id)
             }
             .buttonStyle(.bordered)
             .controlSize(.small)
             .keyboardShortcut(.cancelAction)
             .prefersDefaultFocus(true, in: focusScope)
-            .accessibilityLabel("Deny")
+            .accessibilityLabel(L10n.shared.t(.actionDeny))
 
-            Button("Allow") {
+            Button(L10n.shared.t(.actionAllow)) {
                 relay.onAllow?(confirmation.id)
             }
             .buttonStyle(.borderedProminent)
             .controlSize(.small)
             .keyboardShortcut(.defaultAction)
-            .accessibilityLabel("Allow")
+            .accessibilityLabel(L10n.shared.t(.actionAllow))
         }
         .focusScope(focusScope)
     }

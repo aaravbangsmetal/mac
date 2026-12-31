@@ -4,10 +4,10 @@ import SwiftUI
 @MainActor
 struct LanguagePicker: View {
     @Binding var language: String
-    var title: String = "Language"
+    var title: String?
 
     var body: some View {
-        Picker(title, selection: $language) {
+        Picker(title ?? L10n.shared.t(.settingsLanguage), selection: $language) {
             ForEach(options) { option in
                 Text(option.name).tag(option.code)
             }

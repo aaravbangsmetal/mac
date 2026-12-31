@@ -139,6 +139,26 @@ enum LocalizationChecks {
             try expectEqual(L10n(defaults: defaults).language, .japanese, "valid stored value is loaded")
         }
 
+        check("l10n.adopt-language-if-unset") {
+            let suite = "mac.l10n.adopt.checks.\(UUID().uuidString)"
+            guard let defaults = UserDefaults(suiteName: suite) else {
+                throw CheckFailure("could not create defaults suite")
+            }
+            defer { defaults.removePersistentDomain(forName: suite) }
+
+            let l10n = L10n(defaults: defaults)
+            try expect(l10n.adoptLanguageIfUnset(fromReplyLanguage: "fr-CA"), "unset interface adopts a matching language")
+            try expectEqual(l10n.language, .french, "matched language")
+            try expectEqual(defaults.string(forKey: L10n.defaultsKey), "fr", "adopted language persists")
+            try expect(!l10n.adoptLanguageIfUnset(fromReplyLanguage: "de"), "already stored interface is kept")
+            try expectEqual(l10n.language, .french, "existing interface language unchanged")
+
+            defaults.set("en", forKey: L10n.defaultsKey)
+            let explicit = L10n(defaults: defaults)
+            try expect(!explicit.adoptLanguageIfUnset(fromReplyLanguage: "de"), "explicit English is not overwritten")
+            try expectEqual(explicit.language, .english, "explicit English stays")
+        }
+
         check("l10n.interface-and-reply-language-are-independent") {
             let suite = "mac.l10n.checks.\(UUID().uuidString)"
             guard let defaults = UserDefaults(suiteName: suite) else {

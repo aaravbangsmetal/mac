@@ -73,6 +73,9 @@ public final class ElementStore {
     public private(set) var windowTitle: String?
     public private(set) var window: AXUIElement?
     public private(set) var isPopulated = false
+    /// Observation generation this table was read at. A different generation
+    /// after a window, app, display or scale change invalidates all entries.
+    public private(set) var generation: UInt64 = 0
 
     public init() {}
 
@@ -85,12 +88,17 @@ public final class ElementStore {
         isPopulated ? pid : nil
     }
 
+    public func isCurrent(generation: UInt64) -> Bool {
+        isPopulated && self.generation == generation
+    }
+
     public func replace(
         entries: [Entry],
         pid: pid_t,
         appName: String,
         windowTitle: String,
-        window: AXUIElement?
+        window: AXUIElement?,
+        generation: UInt64 = 0
     ) {
         let limited = Array(entries.prefix(Self.maxEntries))
         let reindexed = limited.enumerated().map { index, entry in
@@ -113,6 +121,7 @@ public final class ElementStore {
         self.appName = appName
         self.windowTitle = windowTitle
         self.window = window
+        self.generation = generation
         self.isPopulated = true
     }
 
@@ -123,6 +132,7 @@ public final class ElementStore {
         appName = nil
         windowTitle = nil
         window = nil
+        generation = 0
         isPopulated = false
     }
 

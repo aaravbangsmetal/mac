@@ -171,9 +171,22 @@ public struct ToolResult: @unchecked Sendable {
     public var ok: Bool
     public var output: [String: Any]
     public var error: String?
+<<<<<<< HEAD
     public var effect: EffectRecord?
 
     public init(ok: Bool, output: [String: Any] = [:], error: String? = nil, effect: EffectRecord? = nil) {
+=======
+    /// Structured evidence about the effect of a mutating tool, when one was
+    /// observed. Never holds screen content or typed text.
+    public var effect: [String: Any]?
+
+    public init(
+        ok: Bool,
+        output: [String: Any] = [:],
+        error: String? = nil,
+        effect: [String: Any]? = nil
+    ) {
+>>>>>>> 36668d5d9a0cb01d4b48c52228d7a2421de0dcb4
         self.ok = ok
         self.output = output
         self.error = error
@@ -186,7 +199,11 @@ public struct ToolResult: @unchecked Sendable {
             result["error"] = error
         }
         if let effect {
+<<<<<<< HEAD
             result["effect"] = effect.dictionary
+=======
+            result["effect"] = effect
+>>>>>>> 36668d5d9a0cb01d4b48c52228d7a2421de0dcb4
         }
         return result
     }
@@ -255,6 +272,9 @@ public final class OverlayBridge {
     public var pointHandler: ((_ x: Double, _ y: Double, _ label: String?) -> Void)?
     public var textHandler: ((_ text: String, _ x: Double?, _ y: Double?) -> Void)?
     public var markHandler: ((_ arguments: [String: Any]) -> Void)?
+    public var numberedTargetsHandler: ((_ targets: [[String: Any]]) -> Void)?
+    public var clearMarksHandler: (() -> Void)?
+    public var selectRegionHandler: ((_ timeoutMs: Int) async -> [String: Any]?)?
 
     private init() {}
 }

@@ -297,9 +297,11 @@ public enum AXSnapshotReader {
 @MainActor
 public final class ScreenReader {
     private let store: ElementStore
+    private let exclusions: PrivacyExclusions
 
-    public init(store: ElementStore) {
+    public init(store: ElementStore, exclusions: PrivacyExclusions = PrivacyExclusions()) {
         self.store = store
+        self.exclusions = exclusions
     }
 
     /// True when Accessibility gave us too little visible text to trust as the
@@ -313,12 +315,19 @@ public final class ScreenReader {
         return false
     }
 
-    public func read(app: String?, title: String?) async -> ToolResult {
+    public func read(app: String?, title: String?, generation: UInt64 = 0) async -> ToolResult {
         guard AX.isTrusted else {
             store.invalidate()
             return ToolResults.failure(
                 ToolErrorCode.accessibilityDenied,
                 "Accessibility permission is off. Allow Mac in System Settings › Privacy & Security › Accessibility."
+            )
+        }
+        if InputDriver.isSecureEventInputEnabled {
+            store.invalidate()
+            return ToolResults.failure(
+                ToolErrorCode.secureField,
+                "Secure keyboard entry is active; the screen cannot be read right now."
             )
         }
 
@@ -332,6 +341,13 @@ public final class ScreenReader {
             store.invalidate()
             return ToolResults.failure(ToolErrorCode.failed, "The screen could not be read.")
         }
+        if exclusions.isExcluded(appName: target.appName, bundleID: target.app.bundleIdentifier) {
+            store.invalidate()
+            return ToolResults.failure(
+                ToolErrorCode.targetExcluded,
+                "That app is excluded from observation. Nothing was read or captured."
+            )
+        }
 
         let snapshot = AXSnapshotReader.snapshot(for: target)
         var ocrLines: [PerceptionOCRLine] = []
@@ -341,16 +357,21 @@ public final class ScreenReader {
                interactiveCount: snapshot.interactiveCount,
                textLength: snapshot.text.count
            ),
-           let capture = await ScreenCapture.captureWindow(target) {
+           let capture = await ScreenCapture.captureWindow(target, exclusions: exclusions) {
             ocrLines = await OCRBridge.recognize(in: capture.image, imageFrame: capture.frame)
         }
         let focused = snapshot.candidates.contains { !$0.isSecure }
             ? AX.focusedUIElement(of: target.appElement)
             : nil
-        return result(for: snapshot, focused: focused, ocrLines: ocrLines)
+        return result(for: snapshot, focused: focused, ocrLines: ocrLines, generation: generation)
     }
 
-    private func result(for snapshot: AXSnapshot, focused: AXUIElement?, ocrLines: [PerceptionOCRLine]) -> ToolResult {
+    private func result(
+        for snapshot: AXSnapshot,
+        focused: AXUIElement?,
+        ocrLines: [PerceptionOCRLine],
+        generation: UInt64
+    ) -> ToolResult {
         let entries = snapshot.candidates.enumerated().map { index, candidate in
             ElementStore.Entry(
                 id: index + 1,
@@ -383,7 +404,8 @@ public final class ScreenReader {
             pid: snapshot.pid,
             appName: snapshot.appName,
             windowTitle: snapshot.windowTitle,
-            window: snapshot.window
+            window: snapshot.window,
+            generation: generation
         )
         let focusedID = focused.flatMap { element in
             entries.first { !$0.isSecure && CFEqual($0.element, element) }?.id
@@ -415,9 +437,24 @@ public final class ScreenReader {
     }
 
     /// Lightweight text used by `wait` for `expect_text` polling. Does not
-    /// touch the element store.
+    /// touch the element store. Returns nil when the screen cannot be
+    /// observed (no permission, secure input active or excluded target).
+    public func waitText() async -> String? {
+        if InputDriver.isSecureEventInputEnabled { return nil }
+        let front = AppResolver.frontmostOtherApp()
+        if let front, exclusions.isExcluded(appName: front.localizedName, bundleID: front.bundleIdentifier) {
+            return nil
+        }
+        guard AX.isTrusted || CGPreflightScreenCaptureAccess() else { return nil }
+        return await quickText()
+    }
+
     public func quickText() async -> String {
+        if InputDriver.isSecureEventInputEnabled { return "" }
         if AX.isTrusted, let front = AppResolver.frontmostOtherApp() {
+            if exclusions.isExcluded(appName: front.localizedName, bundleID: front.bundleIdentifier) {
+                return ""
+            }
             let appElement = AXUIElementCreateApplication(front.processIdentifier)
             AXUIElementSetMessagingTimeout(appElement, AX.messagingTimeout)
             if let window = AX.focusedWindow(of: appElement) {
@@ -444,7 +481,8 @@ public final class ScreenReader {
                 if CGPreflightScreenCaptureAccess(),
                    case .success(let captured) = await ScreenCapture.capture(
                     region: snapshot.windowFrame,
-                    promptIfDenied: false
+                    promptIfDenied: false,
+                    exclusions: exclusions
                    ) {
                     let recognized = await OCR.recognizeText(in: captured.image, fast: true)
                     return Self.mergeText(ax: snapshot.text, ocr: recognized)
@@ -452,11 +490,64 @@ public final class ScreenReader {
                 return snapshot.text
             }
         }
+        if let front = AppResolver.frontmostOtherApp(),
+           exclusions.isExcluded(appName: front.localizedName, bundleID: front.bundleIdentifier) {
+            return ""
+        }
         if CGPreflightScreenCaptureAccess(),
-           case .success(let captured) = await ScreenCapture.capture(region: nil, promptIfDenied: false) {
+           case .success(let captured) = await ScreenCapture.capture(
+            region: nil,
+            promptIfDenied: false,
+            exclusions: exclusions
+           ) {
             return await OCR.recognizeText(in: captured.image, fast: true)
         }
         return ""
+    }
+
+    // MARK: - Wait probes
+
+    /// Focused element metadata for the `focused` wait condition. Returns nil
+    /// when Accessibility cannot read the focused element.
+    public func waitFocused() async -> WaitFocusedObservation? {
+        guard AX.isTrusted, !InputDriver.isSecureEventInputEnabled else { return nil }
+        guard let front = AppResolver.frontmostOtherApp() else { return nil }
+        if exclusions.isExcluded(appName: front.localizedName, bundleID: front.bundleIdentifier) {
+            return nil
+        }
+        let appElement = AXUIElementCreateApplication(front.processIdentifier)
+        AXUIElementSetMessagingTimeout(appElement, AX.messagingTimeout)
+        guard let focused = AX.focusedUIElement(of: appElement) else { return nil }
+        AXUIElementSetMessagingTimeout(focused, AX.messagingTimeout)
+        let role = AX.stringAttribute(focused, AX.roleAttr) ?? ""
+        let subrole = AX.stringAttribute(focused, AX.subroleAttr)
+        let title = AX.stringAttribute(focused, AX.titleAttr)
+            ?? AX.stringAttribute(focused, AX.descriptionAttr)
+            ?? ""
+        let identifier = AX.stringAttribute(focused, AX.identifierAttr) ?? ""
+        let windowTitle: String
+        if let window = AX.focusedWindow(of: appElement) {
+            windowTitle = AX.title(of: window)
+        } else {
+            windowTitle = ""
+        }
+        return WaitFocusedObservation(
+            role: role,
+            shortRole: AX.shortRole(role: role, subrole: subrole),
+            title: title,
+            identifier: identifier,
+            windowTitle: windowTitle,
+            pid: front.processIdentifier
+        )
+    }
+
+    /// Reads the current string value of a `#N` field for `field_state`.
+    /// Returns nil for a missing reference, a secure field or an unreadable
+    /// value.
+    public func waitFieldValue(target: String) -> String? {
+        guard let entry = store.resolve(target), !entry.isSecure else { return nil }
+        if InputDriver.isSecureEventInputEnabled { return nil }
+        return AX.stringAttribute(entry.element, AX.valueAttr)
     }
 
     static func mergeText(ax: String, ocr: String) -> String {

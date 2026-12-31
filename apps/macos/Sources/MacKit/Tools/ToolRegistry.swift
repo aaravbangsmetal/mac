@@ -1,52 +1,117 @@
 import AppKit
+import ApplicationServices
+import CoreGraphics
 import Foundation
 
 /// Executes every tool in the catalog. Decisions belong to the engine; this
 /// type only performs the requested local action and returns a protocol-shaped
-/// result. Nothing here logs screen content, typed text, clipboard or output.
+/// result. It shares one `PerceptionHub` with the coordinator, checks the
+/// observation gate before screen-scoped work, revalidates approvals against
+/// the live target revision and never logs content.
 @MainActor
 public final class ToolRegistry: ToolExecuting {
     public let store: ElementStore
+    public let hub: PerceptionHub
     private let reader: ScreenReader
     private let ui: UITools
-    private var hub: PerceptionHub?
+    private let fileScopes: FileScopeStore
+    private var lastObservedGeneration: UInt64 = 0
 
-    public init() {
+    public init(hub: PerceptionHub? = nil, fileScopes: FileScopeStore = FileScopeStore()) {
+        let resolvedHub = hub ?? PerceptionHub()
+        self.hub = resolvedHub
+        self.fileScopes = fileScopes
         let store = ElementStore()
         self.store = store
-        self.reader = ScreenReader(store: store)
+        self.reader = ScreenReader(store: store, exclusions: resolvedHub.exclusions)
         self.ui = UITools(store: store)
+        self.lastObservedGeneration = resolvedHub.observation.generation
     }
 
+    /// Protocol entry point without execution context.
     public func execute(name: String, arguments: [String: Any]) async -> ToolResult {
+        await execute(name: name, arguments: arguments, context: nil)
+    }
+
+    /// Executes one tool call with optional approval context from the
+    /// coordinator. Approvals are validated against the current observation
+    /// immediately before dispatch; a changed target returns `target_changed`
+    /// without performing any effect.
+    public func execute(
+        name: String,
+        arguments: [String: Any],
+        context: ToolExecutionContext?
+    ) async -> ToolResult {
+        if Task.isCancelled {
+            return ToolResults.failure(ToolErrorCode.cancelled, "The action was cancelled.")
+        }
         let args = ToolArguments(arguments)
+        let observation = synchronizeObservation()
+        if let failure = ObservationGate.check(
+            tool: name,
+            observation: observation,
+            exclusions: hub.exclusions
+        ) {
+            return ToolResults.failure(failure.code, failure.message)
+        }
+        if let approval = context?.approval {
+            if let failure = ActionPolicy.failure(
+                approval,
+                name: name,
+                arguments: arguments,
+                current: currentRevision(from: observation)
+            ) {
+                return ToolResults.failure(
+                    failure.code,
+                    failure.message,
+                    extra: ["status": "target_changed"]
+                )
+            }
+        }
+
         switch name {
         case "screen_read":
-            return await screenRead(args)
+            return await screenRead(args, observation: observation)
         case "screen_shot":
             return await screenShot(args)
         case "screen_recall":
             return await ExtraTools.screenRecall(args)
         case "screen_zoom":
-            return await ExtraTools.screenZoom(args)
+            return await ExtraTools.screenZoom(args, exclusions: hub.exclusions)
         case "context_digest":
-            return await ExtraTools.contextDigest(hub: perceptionHub())
+            return await ExtraTools.contextDigest(hub: hub)
         case "browser_snapshot":
-            return await ExtraTools.browserSnapshot()
+            return await browserCall(name: name, arguments: arguments, observation: observation, context: context) {
+                await ExtraTools.browserSnapshot()
+            }
         case "browser_click":
-            return await ExtraTools.browserClick(args)
+            return await browserCall(name: name, arguments: arguments, observation: observation, context: context) {
+                await ExtraTools.browserClick(args)
+            }
         case "browser_focus":
-            return await ExtraTools.browserFocus(args)
+            return await browserCall(name: name, arguments: arguments, observation: observation, context: context) {
+                await ExtraTools.browserFocus(args)
+            }
         case "browser_type":
-            return await ExtraTools.browserType(args)
+            return await browserCall(name: name, arguments: arguments, observation: observation, context: context) {
+                await ExtraTools.browserType(args)
+            }
         case "browser_select":
-            return await ExtraTools.browserSelect(args)
+            return await browserCall(name: name, arguments: arguments, observation: observation, context: context) {
+                await ExtraTools.browserSelect(args)
+            }
         case "browser_scroll":
-            return await ExtraTools.browserScroll(args)
+            return await browserCall(name: name, arguments: arguments, observation: observation, context: context) {
+                await ExtraTools.browserScroll(args)
+            }
         case "browser_tabs":
-            return ExtraTools.browserTabs()
+            return await browserCall(name: name, arguments: arguments, observation: observation, context: context) {
+                ExtraTools.browserTabs()
+            }
         case "browser_tab_select":
-            return await ExtraTools.browserTabSelect(args)
+            return await browserCall(name: name, arguments: arguments, observation: observation, context: context) {
+                await ExtraTools.browserTabSelect(args)
+            }
         case "skills_list":
             return ExtraTools.skillsList()
         case "skills_get":
@@ -80,17 +145,29 @@ public final class ToolRegistry: ToolExecuting {
         case "mcp_list_tools":
             return await ExtraTools.mcpListTools(args)
         case "mcp_call":
-            return await ExtraTools.mcpCall(args)
+            let result = await ExtraTools.mcpCall(args)
+            if Task.isCancelled {
+                return ToolResults.failure(ToolErrorCode.cancelled, "The MCP call was cancelled.")
+            }
+            return result
         case "app_open":
             return await AppTools.open(args)
         case "open_url":
             return AppTools.openURL(args)
+        case "app_list":
+            return AppControlTools.listApps()
+        case "app_close":
+            return await AppControlTools.closeApp(args)
         case "window_list":
             return WindowTools.list()
         case "window_focus":
             return await WindowTools.focus(args)
         case "window_arrange":
             return await WindowTools.arrange(args)
+        case "window_close":
+            return await AppControlTools.closeWindow(args)
+        case "window_restore":
+            return await AppControlTools.restoreWindow(args)
         case "ui_click":
             return ui.click(args)
         case "ui_press":
@@ -107,17 +184,36 @@ public final class ToolRegistry: ToolExecuting {
             return ui.scroll(args)
         case "ui_move":
             return ui.move(args)
+        case "ui_toggle":
+            return await ControlTools.toggle(args, store: store)
+        case "ui_select":
+            return await ControlTools.select(args, store: store)
+        case "ui_expand":
+            return await ControlTools.expand(args, store: store)
+        case "ui_collapse":
+            return await ControlTools.collapse(args, store: store)
+        case "ui_drag":
+            return await GestureTools.drag(args, store: store)
+        case "ui_hold":
+            return await GestureTools.hold(args)
+        case "ui_move_relative":
+            return GestureTools.moveRelative(args)
+        case "draw_stroke":
+            return await GestureTools.drawStroke(args)
         case "wait":
-            let provider: @MainActor () async -> String = { [reader] in
-                await reader.quickText()
-            }
-            return await WaitTool.run(args: args, textProvider: provider)
+            return await WaitTool.run(args: args, providers: waitProviders())
         case "cursor_point":
             return OverlayTools.cursorPoint(args)
         case "draw_text":
             return OverlayTools.drawText(args)
         case "draw_mark":
             return OverlayTools.drawMark(args, store: store)
+        case "ui_select_region":
+            return await OverlayTools.selectRegion(args)
+        case "overlay_numbers":
+            return OverlayTools.overlayNumbers(args, store: store)
+        case "clear_marks":
+            return OverlayTools.clearMarks()
         case "clipboard_get":
             return ClipboardTool.get()
         case "clipboard_set":
@@ -131,18 +227,112 @@ public final class ToolRegistry: ToolExecuting {
             }
         case "shell_run":
             return await shellRun(args)
+        case "file_scope_set":
+            return await FileTools.scopeSet(args, scopes: fileScopes)
+        case "file_list":
+            return FileTools.list(args, scopes: fileScopes)
+        case "file_read":
+            return FileTools.read(args, scopes: fileScopes)
+        case "file_open":
+            return FileTools.open(args, scopes: fileScopes)
+        case "file_copy":
+            return await FileTools.copy(args, scopes: fileScopes)
+        case "file_clipboard_set":
+            return FileTools.clipboardSet(args, scopes: fileScopes)
         default:
             return ToolResult(ok: false, output: [:], error: ToolErrorCode.unknownTool)
         }
     }
 
+    // MARK: - Observation and approvals
+
+    /// Called by the coordinator when the shared hub reports a compact change.
+    public func observationDidChange(_ state: ObservationState, change: ObservationChange) {
+        lastObservedGeneration = state.generation
+        let invalidates = change.invalidatesReferences || change == .exclusionChanged
+        if invalidates || (store.isPopulated && store.generation != state.generation) {
+            store.invalidate()
+            OverlayBridge.shared.numberedTargetsHandler?([])
+        }
+    }
+
+    /// Current target revision for approval binding.
+    public func currentRevision() -> TargetRevision {
+        currentRevision(from: synchronizeObservation())
+    }
+
+    private func currentRevision(from state: ObservationState) -> TargetRevision {
+        TargetRevision(
+            frontmostPID: state.frontmostPID,
+            windowKey: state.windowKey,
+            observationGeneration: state.generation,
+            displayID: state.displayID,
+            scale: state.scale
+        )
+    }
+
+    private func synchronizeObservation() -> ObservationState {
+        let state = hub.refreshObservation()
+        lastObservedGeneration = state.generation
+        if store.isPopulated, store.generation != state.generation {
+            store.invalidate()
+            OverlayBridge.shared.numberedTargetsHandler?([])
+        }
+        return state
+    }
+
+    /// Generic policy check shared by browser actions: approval binding plus
+    /// generation stability across the asynchronous call.
+    private func browserCall(
+        name: String,
+        arguments: [String: Any],
+        observation: ObservationState,
+        context: ToolExecutionContext?,
+        operation: @escaping @MainActor () async -> ToolResult
+    ) async -> ToolResult {
+        if let failure = ActionPolicy.browserPrecondition(
+            approval: context?.approval,
+            name: name,
+            arguments: arguments,
+            current: currentRevision(from: observation)
+        ) {
+            return ToolResults.failure(failure.code, failure.message, extra: ["status": "target_changed"])
+        }
+        let before = observation.generation
+        let result = await operation()
+        if Task.isCancelled {
+            return ToolResults.failure(ToolErrorCode.cancelled, "The browser action was cancelled.")
+        }
+        let mutating: Set<String> = [
+            "browser_click", "browser_focus", "browser_type", "browser_select",
+            "browser_scroll", "browser_tab_select",
+        ]
+        if result.ok, mutating.contains(name) {
+            let after = hub.refreshObservation()
+            if after.generation != before {
+                return ToolResults.failure(
+                    ToolErrorCode.targetChanged,
+                    "The target window changed while the browser action ran. Take a fresh snapshot."
+                )
+            }
+        }
+        return result
+    }
+
     // MARK: - screen_read / screen_shot
 
-    private func screenRead(_ args: ToolArguments) async -> ToolResult {
+    private func screenRead(_ args: ToolArguments, observation: ObservationState) async -> ToolResult {
         do {
             let app = try args.optionalString("app")
             let title = try args.optionalString("title")
-            return await reader.read(app: app, title: title)
+            let result = await reader.read(app: app, title: title, generation: observation.generation)
+            if result.ok {
+                // A fresh snapshot invalidates any numbered overlay targets.
+                OverlayBridge.shared.numberedTargetsHandler?([])
+            } else {
+                store.invalidate()
+            }
+            return result
         } catch let failure as ToolFailure {
             store.invalidate()
             return ToolResults.failure(failure.code, failure.message)
@@ -170,7 +360,16 @@ public final class ToolRegistry: ToolExecuting {
             region = CGRect(x: x, y: y, width: w, height: h)
         }
 
-        switch await ScreenCapture.capture(region: region, promptIfDenied: true) {
+        switch await ScreenCapture.capture(
+            region: region,
+            promptIfDenied: true,
+            exclusions: hub.exclusions
+        ) {
+        case .failure(.blocked):
+            return ToolResults.failure(
+                ToolErrorCode.targetExcluded,
+                "The target is excluded from observation or Secure Input is active. Nothing was captured."
+            )
         case .failure(.permissionDenied):
             return ToolResults.failure(
                 ToolErrorCode.screenRecordingDenied,
@@ -194,12 +393,40 @@ public final class ToolRegistry: ToolExecuting {
         }
     }
 
-    /// Structural summaries use a hub without starting its observers.
-    private func perceptionHub() -> PerceptionHub {
-        if let hub { return hub }
-        let created = PerceptionHub()
-        hub = created
-        return created
+    // MARK: - wait providers
+
+    private func waitProviders() -> WaitProviders {
+        var providers = WaitProviders()
+        providers.text = { [reader] in await reader.waitText() }
+        providers.focused = { [reader] in await reader.waitFocused() }
+        providers.fieldValue = { [reader] target in reader.waitFieldValue(target: target) }
+        providers.windows = { WindowTools.waitWindows() }
+        providers.regionSignature = { [weak self] region in
+            guard let self else { return nil }
+            let state = self.hub.refreshObservation()
+            guard !state.excluded, !state.secureInputActive,
+                  CGPreflightScreenCaptureAccess() else { return nil }
+            switch await ScreenCapture.capture(
+                region: region,
+                promptIfDenied: false,
+                exclusions: self.hub.exclusions
+            ) {
+            case .success(let captured):
+                let boxed = UncheckedBox(captured.image)
+                return await Task.detached(priority: .utility) {
+                    ScreenSignature.from(cgImage: boxed.value)
+                }.value
+            default:
+                return nil
+            }
+        }
+        providers.generation = { [hub] in hub.refreshObservation().generation }
+        providers.targetAllowed = { [hub] in
+            let state = hub.refreshObservation()
+            return !state.excluded && !state.secureInputActive
+                && (state.accessibilityTrusted || state.screenRecordingAllowed)
+        }
+        return providers
     }
 
     // MARK: - shell_run
@@ -215,6 +442,9 @@ public final class ToolRegistry: ToolExecuting {
                 timeoutMs = value
             }
             let result = await ShellRunner.run(command: command, timeoutMilliseconds: timeoutMs)
+            if Task.isCancelled {
+                return ToolResults.failure(ToolErrorCode.cancelled, "The command was cancelled.")
+            }
             if result.launchFailed {
                 return ToolResults.failure(ToolErrorCode.failed, "The shell could not be started.")
             }

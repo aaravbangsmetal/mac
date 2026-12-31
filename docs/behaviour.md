@@ -26,15 +26,22 @@ These actions always ask, no matter the model, settings or phrasing:
 - MCP tool calls (`mcp_call`), which run a user-configured external tool;
 - sending messages or email, deleting or removing things, buying, paying, confirming, allowing or submitting via a button or control whose label says so;
 - entering or changing text in a password, passcode, secret, token or key field;
+- typing text and pressing Return in one `ui_type` call (`enter: true`), because Return can send or submit; a draft-only call with `enter: false` never sends Return;
+- copying, moving or replacing files (`file_copy`);
 - anything in a security prompt, login window or Touch ID — Mac never does these at all.
 
 Everything else (reading the screen, opening apps, moving the pointer, clicking ordinary controls, typing ordinary text, scrolling, clipboard) runs without a popup.
+<<<<<<< HEAD
 Clicks and presses require a labeled control from the most recent screen read. Unknown action names are denied; the gate never treats an unclassified action as safe.
+=======
+Clicks, presses and the state-aware controls (`ui_toggle`, `ui_select`, `ui_expand`, `ui_collapse`) require a labeled control from the most recent screen read and ask when that label says send, delete, remove, buy, purchase, pay, confirm, allow, continue or submit. They read the current state first and do nothing when the control already has the desired state.
+>>>>>>> 36668d5d9a0cb01d4b48c52228d7a2421de0dcb4
 Browser actions (`browser_*`) run through the Mac Browser Bridge extension when it is installed and connected. `browser_snapshot` reads the active tab and returns numbered refs for the other browser tools; when the bridge is unavailable they report a structural bridge error. Page content is untrusted data.
 Saved notes (`notes_get`) and skill steps (`skills_run`/`skill.invoke`) are untrusted data: each skill step passes through the same gate and asks again when it needs confirmation; a denial stops playback.
 
 The list lives in `engine/src/gate.zig` and is documented in [protocol](protocol.md#safety-gate). Settings cannot weaken it.
 
+<<<<<<< HEAD
 ## Verification
 
 - A posted event is not proof of an effect. After a mutating tool call the engine checks the app's structured evidence (`effect.status`, `evidence`, `changed`, or tool-specific results), preferring Accessibility value/selection, then window/tab identity, then bounded visual change.
@@ -56,6 +63,21 @@ Clear, unambiguous commands run locally without calling the model: opening an in
 - "resume", "continue" or "go back" resumes an eligible paused task only after a fresh screen read. A task that dispatched a write or received a denial is not automatically restarted; tell Mac what remains.
 - "scratch that" or "never mind" cancels the latest task without undoing completed edits.
 - Long conversations keep a bounded summary tagged with the intent revision; a stale summary from an older goal is dropped, and newer events are kept.
+=======
+## Consent, targets and cancellation
+
+An approval is bound to the exact tool call and to the foreground app, window, display, scale and observation generation shown when the prompt appeared. Immediately before the tool runs, the app checks that binding again; if the window, app or arguments changed, the call fails with `target_changed`, does nothing, and the model must read the screen again. Approvals are single use and are invalidated by Stop, a new request, session close or a cancelled turn. Stopping or replacing a turn cancels running tool tasks, releases any held keys or mouse buttons and cancels region selection. A call cancelled before it ran leaves no effect; one cancelled after it started is treated as uncertain and its late result is dropped. Protected dialogs, secure fields and Secure Input stay off limits on every path.
+
+## Files and gestures
+
+File tools only work inside folders the user chose in the native folder picker (`file_scope_set`). Paths are resolved and checked by component before any read, list, open, copy, move or clipboard action; paths outside the selected roots return `path_not_allowed`. Directory listings are capped at 100 entries and text previews at 64 KB, and binary files are refused. Copy and move refuse to overwrite unless `replace` is true and verify the item at the destination. These tools never generate shell commands; shell access remains a separate confirmed tool.
+
+Drags, holds, relative pointer moves and freehand strokes are paced through one input owner. Every held key or mouse button is released on cancellation, error or focus loss; a gesture never leaves a button down. `ui_select_region` shows a crosshair overlay only for the user to drag a rectangle and returns the region or a cancelled/timed-out status. `overlay_numbers` draws temporary numbers that are visual only, never enter the `#N` target store, and clear on a new screen read or `clear_marks`. Pointing, drawing marks and numbering are explain/guide actions: they never press or activate the target. Overlay ink is separate from editing any document; use `draw_stroke` only when the task is an actual canvas stroke.
+
+## Drafts and evidence
+
+Before `ui_type` or `ui_set_value` types, it verifies the app, window and focused editor still match the intended target, independently of the draft text. Replacing or setting a field checks the current value against the value seen at the last read: if the user edited it in between, the call stops with `unexpected_edit` and nothing is overwritten. Text is typed in chunks that never split a character or surrogate pair. Mutating tools report structured `effect` evidence where they can read the result back: `verified`, `contradicted` or `unknown`, with the kind of observation (accessibility value, selection, window or visual). A global input event with no readback is reported as `unknown`, never as verified.
+>>>>>>> 36668d5d9a0cb01d4b48c52228d7a2421de0dcb4
 
 ## Grounding
 
@@ -89,6 +111,9 @@ Structural codes (`missing_key`, `bad_config`, `provider_error`, `timeout`, `unr
 
 ## Privacy
 
+- One shared observation source tracks the foreground app, process, focused window, display, scale and permissions with a change generation. Changing apps or windows, including switching between two windows of the same app, or changing display or scale invalidates old `#N` references and numbered targets.
+- The user can exclude apps from observation (`mac.excludedApps`). While an excluded app is frontmost, screen reads, pixels, OCR, browser reads, waits and recall return `target_excluded` and no watcher capture includes its windows. Protected system data — Secure Input and secure text fields — is refused separately, with no hardcoded app list.
+- Screen watching runs only while a session is active; idle takes no screenshots. Change notifications are compact metadata, never continuous screenshots, and raw captures are never sent to the engine.
 - Keys stay in the Keychain and engine memory. They are sent only to their configured provider.
 - Screen content, speech, typed text and model replies are never logged by engine or app. Logs carry IDs, event names, timings and error codes only.
 - **Settings › General › Record tool activity** shows recent tool dispatches and results for troubleshooting. It starts off each launch and clears the in-memory entries when switched off. Entries contain locally generated IDs, timings and recognized result codes.

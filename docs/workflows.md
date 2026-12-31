@@ -22,4 +22,15 @@ All automation lives in `.github/workflows/` and uses only the repository token.
 |---|---|---|
 | `MAC_SIGN_IDENTITY` | `release`, `package (dry run)` | Optional Developer ID Application identity for signing. Without it bundles are ad-hoc signed. |
 
+Repository **variables** (not secrets) configure the update feed when set:
+
+| Variable | Used by | Purpose |
+|---|---|---|
+| `MAC_FEED_URL` | `release`, `package (dry run)` | HTTPS appcast URL written to the packaged bundle's `SUFeedURL`. |
+| `MAC_UPDATE_PUBLIC_KEY` | `release`, `package (dry run)` | Base64 EdDSA public key written to `SUPublicEDKey`. |
+
+Both must be set together and valid, or neither is written. Development bundles never include them.
+
+`scripts/check` also runs `scripts/check-strings` (report of hardcoded UI literals), `scripts/check-bundle-config` (dummy-bundle verification of update keys) and the full `mac-app-test` suite including the deterministic scenario checks. `scripts/scenarios` runs the suite and prints the scenario summary table.
+
 Never commit keys, certificates or feed secrets. Signing, notarisation and update keys stay in GitHub Secrets and are passed to scripts through the environment.

@@ -63,7 +63,13 @@ enum SettingsChecks {
             try expectEqual(message["language"] as? String, "fr", "language")
             try expectEqual(message["speak"] as? Bool, true, "speak is a boolean")
             try expect(message["speak"] is Bool, "speak must not be a number")
-            try expectEqual(Set(message.keys), ["type", "provider", "base_url", "model", "api_key", "language", "speak"], "configure fields")
+            try expectEqual(Set(message.keys), [
+                "type", "provider", "base_url", "model", "api_key", "language", "speak",
+                "cli_command", "cli_protocol", "fallback_provider", "fallback_model",
+                "fallback_base_url", "fallback_api_key",
+            ], "configure fields")
+            try expectEqual(message["cli_command"] as? String, "", "no CLI override by default")
+            try expectEqual(message["fallback_provider"] as? String, "", "no fallback by default")
 
             store.provider = "mock"
             store.speakAnswers = false

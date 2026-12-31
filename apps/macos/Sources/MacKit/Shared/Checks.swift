@@ -40,6 +40,7 @@ public final class CheckRunner {
     }
 }
 
+@MainActor
 public func check(_ name: String, _ body: @escaping () async throws -> Void) {
     CheckRunner.shared.add(name, body)
 }

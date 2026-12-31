@@ -268,7 +268,7 @@ final class MarkOverlay {
         let model = MarkModel()
         let view = MarkLayerView(model: model)
         let hosting = NSHostingView(rootView: view)
-        let desktop = ScreenGeometry.desktopFrame(NSScreen.screens.map(\.frame))
+        let desktop = OverlayGeometry.desktopFrame(NSScreen.screens.map(\.frame))
         let initialFrame = desktop.width > 0 && desktop.height > 0
             ? desktop
             : CGRect(x: 0, y: 0, width: 1, height: 1)
@@ -301,7 +301,7 @@ final class MarkOverlay {
     }
 
     private func refreshPanel() {
-        let frame = ScreenGeometry.desktopFrame(NSScreen.screens.map(\.frame))
+        let frame = OverlayGeometry.desktopFrame(NSScreen.screens.map(\.frame))
         guard frame.width > 0, frame.height > 0 else { return }
         if panel.frame != frame {
             panel.setFrame(frame, display: true)

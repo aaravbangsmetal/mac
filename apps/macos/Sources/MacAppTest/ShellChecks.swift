@@ -353,28 +353,28 @@ enum ShellChecks {
         check("shell.geometry.coordinates") {
             let primary = CGRect(x: 0, y: 0, width: 1440, height: 900)
             let right = CGRect(x: 1440, y: 0, width: 1920, height: 1080)
-            let desktop = ScreenGeometry.desktopFrame([primary, right])
+            let desktop = OverlayGeometry.desktopFrame([primary, right])
             try expectEqual(desktop, CGRect(x: 0, y: 0, width: 3360, height: 1080), "desktop union")
-            try expectEqual(ScreenGeometry.desktopFrame([]), .zero, "empty desktop frame")
-            try expectEqual(ScreenGeometry.desktopFrame([primary]), primary, "single screen frame")
+            try expectEqual(OverlayGeometry.desktopFrame([]), .zero, "empty desktop frame")
+            try expectEqual(OverlayGeometry.desktopFrame([primary]), primary, "single screen frame")
 
             let topLeft = CGPoint(x: 100, y: 50)
-            let appKit = ScreenGeometry.appKitPoint(fromTopLeft: topLeft, desktopFrame: desktop)
+            let appKit = OverlayGeometry.appKitPoint(fromTopLeft: topLeft, desktopFrame: desktop)
             try expectEqual(appKit, CGPoint(x: 100, y: 1030), "top-left to AppKit")
-            let roundTrip = ScreenGeometry.topLeftPoint(fromAppKit: appKit, desktopFrame: desktop)
+            let roundTrip = OverlayGeometry.topLeftPoint(fromAppKit: appKit, desktopFrame: desktop)
             try expectEqual(roundTrip, topLeft, "round trip")
             try expectEqual(
-                ScreenGeometry.topLeftPoint(fromAppKit: .zero, desktopFrame: desktop),
+                OverlayGeometry.topLeftPoint(fromAppKit: .zero, desktopFrame: desktop),
                 CGPoint(x: 0, y: 1080),
                 "bottom-left AppKit origin maps to bottom-left top-left point"
             )
 
             let rect = CGRect(x: 10, y: 20, width: 80, height: 24)
-            let appKitRect = ScreenGeometry.appKitRect(fromTopLeft: rect, desktopFrame: desktop)
+            let appKitRect = OverlayGeometry.appKitRect(fromTopLeft: rect, desktopFrame: desktop)
             try expectEqual(appKitRect, CGRect(x: 10, y: 1036, width: 80, height: 24), "rect conversion")
             try expectEqual(appKitRect.maxY, desktop.maxY - rect.minY, "rect top edge")
 
-            let panelOrigin = ScreenGeometry.panelOriginTopCenter(
+            let panelOrigin = OverlayGeometry.panelOriginTopCenter(
                 screenFrame: primary,
                 size: CGSize(width: 420, height: 100)
             )
@@ -384,7 +384,7 @@ enum ShellChecks {
 
             let cursorSize = CGSize(width: 64, height: 64)
             let hotspot = CGPoint(x: 22, y: 22)
-            let cursorOrigin = ScreenGeometry.cursorPanelOrigin(
+            let cursorOrigin = OverlayGeometry.cursorPanelOrigin(
                 topLeft: CGPoint(x: 200, y: 100),
                 desktopFrame: desktop,
                 panelSize: cursorSize,
@@ -394,11 +394,11 @@ enum ShellChecks {
             try expectEqual(cursorOrigin.x + hotspot.x, 200, "cursor hotspot x lands on the point")
             try expectEqual(
                 cursorOrigin.y + (cursorSize.height - hotspot.y),
-                ScreenGeometry.appKitPoint(fromTopLeft: CGPoint(x: 200, y: 100), desktopFrame: desktop).y,
+                OverlayGeometry.appKitPoint(fromTopLeft: CGPoint(x: 200, y: 100), desktopFrame: desktop).y,
                 "cursor hotspot y lands on the point"
             )
 
-            let cardOrigin = ScreenGeometry.answerCardOrigin(
+            let cardOrigin = OverlayGeometry.answerCardOrigin(
                 screenFrame: primary,
                 visibleFrame: CGRect(x: 0, y: 0, width: 1440, height: 875),
                 size: CGSize(width: 320, height: 120)
@@ -406,10 +406,10 @@ enum ShellChecks {
             try expectEqual(cardOrigin, CGPoint(x: 1104, y: 747), "answer card origin under the menu bar")
 
             let left = CGRect(x: -1920, y: 0, width: 1920, height: 1080)
-            let multi = ScreenGeometry.desktopFrame([primary, left])
+            let multi = OverlayGeometry.desktopFrame([primary, left])
             try expectEqual(multi, CGRect(x: -1920, y: 0, width: 3360, height: 1080), "union with a left display")
             try expectEqual(
-                ScreenGeometry.appKitPoint(fromTopLeft: .zero, desktopFrame: multi),
+                OverlayGeometry.appKitPoint(fromTopLeft: .zero, desktopFrame: multi),
                 CGPoint(x: -1920, y: 1080),
                 "negative-origin conversion"
             )

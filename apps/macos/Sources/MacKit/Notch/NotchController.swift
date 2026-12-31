@@ -342,7 +342,7 @@ public final class NotchController {
         let hasNotch = screen.safeAreaInsets.top > 0
         model.hasHardwareNotch = hasNotch
         let frameSize = NotchLayout.panelSize(for: state, hasHardwareNotch: hasNotch)
-        let origin = ScreenGeometry.panelOriginTopCenter(
+        let origin = OverlayGeometry.panelOriginTopCenter(
             screenFrame: screen.frame,
             size: frameSize
         )

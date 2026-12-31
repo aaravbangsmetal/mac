@@ -63,7 +63,7 @@ public final class OverlayController {
         } else {
             // First move begins where the real pointer is, so the visible
             // cursor glides in from where the user is looking.
-            origin = ScreenGeometry.topLeftPoint(
+            origin = OverlayGeometry.topLeftPoint(
                 fromAppKit: NSEvent.mouseLocation,
                 desktopFrame: desktop
             )
@@ -176,7 +176,7 @@ public final class OverlayController {
     // MARK: - Helpers
 
     private func desktopFrame() -> CGRect {
-        ScreenGeometry.desktopFrame(NSScreen.screens.map(\.frame))
+        OverlayGeometry.desktopFrame(NSScreen.screens.map(\.frame))
     }
 
     private func placeCursor(at point: CGPoint, desktop: CGRect) {

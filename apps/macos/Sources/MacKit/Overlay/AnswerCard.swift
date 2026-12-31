@@ -279,7 +279,7 @@ final class AnswerCard {
         let screens = NSScreen.screens
         let screen = NSScreen.main ?? screens.first
         guard let screen else { return }
-        let origin = ScreenGeometry.answerCardOrigin(
+        let origin = OverlayGeometry.answerCardOrigin(
             screenFrame: screen.frame,
             visibleFrame: screen.visibleFrame,
             size: size

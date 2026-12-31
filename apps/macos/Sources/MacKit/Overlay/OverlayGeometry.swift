@@ -3,7 +3,7 @@ import CoreGraphics
 /// Coordinate conversion between protocol/Quartz top-left screen points and
 /// AppKit bottom-left window coordinates. Conversions use the full desktop
 /// frame (the union of all screen frames) so multi-display setups round-trip.
-public enum ScreenGeometry {
+public enum OverlayGeometry {
     public static func desktopFrame(_ frames: [CGRect]) -> CGRect {
         guard var union = frames.first else { return .zero }
         for frame in frames.dropFirst() {

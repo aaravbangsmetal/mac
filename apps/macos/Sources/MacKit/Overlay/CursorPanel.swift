@@ -113,7 +113,7 @@ final class CursorPanel {
 
     /// Positions the panel so the arrow tip lands on a global top-left point.
     func setPosition(topLeft point: CGPoint, desktopFrame: CGRect) {
-        let origin = ScreenGeometry.cursorPanelOrigin(
+        let origin = OverlayGeometry.cursorPanelOrigin(
             topLeft: point,
             desktopFrame: desktopFrame,
             panelSize: Self.size,

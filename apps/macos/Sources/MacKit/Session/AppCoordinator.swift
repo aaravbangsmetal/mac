@@ -15,6 +15,10 @@ public final class AppCoordinator {
     public private(set) var state = SessionState()
     public private(set) var isRecordingSkill = false
     public private(set) var recordedStepCount = 0
+    /// Name of the skill replay currently running, if any.
+    public private(set) var activeSkillName: String?
+    /// Last structural skill notice from the engine for the Skills pane.
+    public private(set) var lastSkillNotice: SkillRunNotice?
 
     private let core = CoreClient()
     private let tools = ToolRegistry()
@@ -32,10 +36,13 @@ public final class AppCoordinator {
     @ObservationIgnored private var lineTask: Task<Void, Never>?
     @ObservationIgnored private var scheduledLine: String?
     @ObservationIgnored private var notchHiddenByUser = false
+    @ObservationIgnored private var turnCompletedOps: [String] = []
+    @ObservationIgnored private var turnFailedOp: String?
 
     public init() {}
 
     public var isSessionOpen: Bool { reducer.state.sessionOpen }
+    public var isSkillRunning: Bool { activeSkillName != nil }
 
     // MARK: - Lifecycle
 
@@ -139,6 +146,139 @@ public final class AppCoordinator {
         core.send(message)
     }
 
+    // MARK: - Skill replay
+
+    /// Asks the engine to replay a saved skill through the normal safety
+    /// gate. Validation happens here first: an unknown skill or a missing
+    /// parameter sends nothing, so zero actions run. Returns whether the
+    /// request was sent.
+    @discardableResult
+    public func invokeSkill(name: String, parameters: [String: String]) -> Bool {
+        guard started else { return false }
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let skill = SkillStore.shared.find(named: trimmed) else { return false }
+        guard SkillParameters.isComplete(skill: skill, values: parameters) else { return false }
+        ensureSessionStarted()
+        reducer.beginTurn()
+        state = reducer.state
+        publishNotch()
+        overlay.hideCursor()
+        activeSkillName = skill.name
+        lastSkillNotice = nil
+        resetTurnProgress()
+        core.send(SkillRunState.invocationMessage(name: skill.name, parameters: parameters))
+        try? SkillStore.shared.recordUse(id: skill.id)
+        return true
+    }
+
+    private func handleSkillNotice(_ fields: [String: Any]) {
+        guard let code = fields["code"] as? String, SkillRunState.isSkillNotice(code: code) else { return }
+        let message = fields["message"] as? String ?? ""
+        lastSkillNotice = SkillRunNotice(code: code, message: String(message.prefix(400)))
+    }
+
+    private func finishSkillTurn(status: String) {
+        guard activeSkillName != nil else { return }
+        activeSkillName = nil
+        if lastSkillNotice == nil {
+            lastSkillNotice = SkillRunNotice(
+                code: SkillRunState.fallbackNoticeCode(forTurnStatus: status),
+                message: ""
+            )
+        }
+    }
+
+    // MARK: - Task checkpoints
+
+    /// Prompts the model to read the current screen and continue from a saved
+    /// checkpoint without repeating completed steps. Only runs when the user
+    /// enabled checkpoints and explicitly asks to resume.
+    @discardableResult
+    public func resumeCheckpoint(id: UUID) -> Bool {
+        let store = TaskCheckpointStore.shared
+        guard store.isEnabled, let checkpoint = store.find(id: id) else { return false }
+        ensureSessionStarted()
+        sendTyped(Self.resumePrompt(checkpoint))
+        return true
+    }
+
+    /// Recent checkpoint for the current app when checkpoints are opted in.
+    public func recentCheckpoint(forApp app: String) -> TaskCheckpoint? {
+        guard TaskCheckpointStore.shared.isEnabled else { return nil }
+        return TaskCheckpointStore.shared.recent(forApp: app, limit: 1).first
+    }
+
+    @discardableResult
+    public func saveCheckpoint(
+        goal: String,
+        completedSteps: [String] = [],
+        remainingSteps: [String] = [],
+        targetApp: String = "",
+        targetTitle: String = "",
+        consent: Bool = true
+    ) -> TaskCheckpoint? {
+        try? TaskCheckpointStore.shared.save(
+            goal: goal,
+            completedSteps: completedSteps,
+            remainingSteps: remainingSteps,
+            targetApp: targetApp,
+            targetTitle: targetTitle,
+            consent: consent
+        )
+    }
+
+    public static func resumePrompt(_ checkpoint: TaskCheckpoint) -> String {
+        var parts = ["Continue the saved task: \(checkpoint.goal)."]
+        if !checkpoint.targetApp.isEmpty {
+            parts.append("Target app: \(checkpoint.targetApp).")
+        }
+        if !checkpoint.completedSteps.isEmpty {
+            parts.append("Already completed: \(checkpoint.completedSteps.joined(separator: "; ")).")
+        }
+        if !checkpoint.remainingSteps.isEmpty {
+            parts.append("Remaining: \(checkpoint.remainingSteps.joined(separator: "; ")).")
+        }
+        parts.append("Read the current screen first, confirm the state, and do not repeat completed steps.")
+        return parts.joined(separator: " ")
+    }
+
+    private func resetTurnProgress() {
+        turnCompletedOps = []
+        turnFailedOp = nil
+    }
+
+    /// Saves a structural checkpoint after a successful multi-step turn when
+    /// the user opted in. Only tool names and counts are stored — no speech,
+    /// typed text, replies or screen content.
+    private func finishTurnProgress(status: String) {
+        let ops = turnCompletedOps
+        let failed = turnFailedOp
+        resetTurnProgress()
+        guard status == "ok", ops.count >= 2 else { return }
+        let store = TaskCheckpointStore.shared
+        guard store.isEnabled else { return }
+        let app = NSWorkspace.shared.frontmostApplication?.localizedName ?? ""
+        var counts: [(name: String, count: Int)] = []
+        for op in ops {
+            if let index = counts.firstIndex(where: { $0.name == op }) {
+                counts[index].count += 1
+            } else {
+                counts.append((op, 1))
+            }
+        }
+        let completed = counts.map { $0.count == 1 ? $0.name : "\($0.name) x\($0.count)" }
+        let remaining = failed.map { ["Retry \($0)"] } ?? []
+        let goal = app.isEmpty ? "Completed a multi-step task" : "Task in \(app)"
+        _ = try? store.save(
+            goal: goal,
+            completedSteps: completed,
+            remainingSteps: remaining,
+            targetApp: app,
+            targetTitle: "",
+            consent: true
+        )
+    }
+
     // MARK: - Voice
 
     private func wireVoice() {
@@ -163,6 +303,7 @@ public final class AppCoordinator {
             self.state = self.reducer.state
             self.publishNotch()
             self.overlay.hideCursor()
+            self.resetTurnProgress()
             self.core.send(["type": "user.final", "text": text, "source": "voice"])
         }
 
@@ -268,6 +409,8 @@ public final class AppCoordinator {
         notchHiddenByUser = false
         reducer.markSessionStopped()
         state = reducer.state
+        finishSkillTurn(status: "cancelled")
+        resetTurnProgress()
         pendingConfirmationIDs.removeAll()
         stopPerceptionIfNeeded()
         publish()
@@ -285,6 +428,7 @@ public final class AppCoordinator {
         state = reducer.state
         publishNotch()
         overlay.hideCursor()
+        resetTurnProgress()
         core.send(["type": "user.final", "text": trimmed, "source": "typed"])
     }
 
@@ -343,6 +487,14 @@ public final class AppCoordinator {
             pendingConfirmationIDs.removeAll()
         }
         let effects = reducer.apply(message)
+        if message.type == "notice" {
+            handleSkillNotice(message.dictionary)
+        }
+        if message.type == "turn.done" {
+            let status = message.dictionary["status"] as? String ?? "ok"
+            finishSkillTurn(status: status)
+            finishTurnProgress(status: status)
+        }
         state = reducer.state
         syncPerception()
         publishNotch()
@@ -388,6 +540,11 @@ public final class AppCoordinator {
                 classification: classification,
                 session: recordingSession
             )
+            if result.ok {
+                self.turnCompletedOps.append(request.name)
+            } else if result.error != "declined_by_user" {
+                self.turnFailedOp = request.name
+            }
             var message = result.dictionary
             message["type"] = "tool.result"
             message["id"] = request.id

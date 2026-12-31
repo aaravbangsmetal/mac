@@ -22,11 +22,17 @@ It uses a `NotchShape` with concave top "ears" and convex bottom corners, both a
 
 The notch never shows long answers. The final answer appears on a floating answer card (see below) or, for short results, as one line of text that auto-dismisses; the notch returns to listening/idle.
 
-The notch is click-through except over its buttons. Clicking the notch toggles listening; right-click (or the menu bar item) offers **Settings…**, **Start/Stop Session**, **Quit Mac**.
+The notch is click-through except over its buttons. Clicking the notch toggles listening; right-click (or the menu bar item) offers the localized status menu described below.
+
+## Menu bar and typed input
+
+The status item menu is localized through the same catalog as every other surface. Its items are **Start Session** / **Stop Session**, **Type to Mac…**, **Settings…**, **Welcome…**, **Check for Updates…** (only when an update feed is configured) and **Quit Mac**. Left-clicking the status item toggles the session; right-clicking opens the menu. Titles refresh from the active interface language when the menu opens.
+
+**Type to Mac…** opens a small floating panel, 460 pt wide, that brings the app forward only while it is on screen and returns activation to the previous app when it closes. It has one focused request field with a placeholder, a caption that reads `Return to send · Esc to close`, plain **Cancel** and prominent **Send** buttons. Return submits the trimmed request; Esc, Cancel or closing the panel hides it. All of its text, including the accessibility label for the field and the window title, comes from the localization catalog. The application main menu carries localized **Edit** commands (Undo, Redo, Cut, Copy, Paste, Select All) so keyboard editing works in the typed input panel and Settings fields.
 
 ## Cursor
 
-Flash's cursor is a visible promise that it is acting on your Mac, not just answering.
+Mac's cursor is a visible promise that it is acting on your Mac, not just answering.
 
 - A small, crisp macOS-style pointer rendered in a separate click-through `NSPanel` across all spaces, excluded from captures.
 - Default size about 11–13 pt, no text label beside it. It moves to the target before an action with a short, smooth eased glide (about 80–160 ms) — never instant teleport, never sluggish.
@@ -49,6 +55,15 @@ Confirmations are native macOS buttons inside the expanded notch, not a separate
 
 Settings is a real window: `NSWindowController` with `.fullSizeContentView`, `NavigationSplitView` sidebar (`General`, `Brains`, `Voice`, `Memory`, `Skills`, `Connections`, `Permissions`, `About`), grouped `Form` panes with native controls, system materials and sidebar SF Symbol tiles. No custom chrome, no web styling. See [native-macos](native-macos.md#settings-window).
 
+- **General**: interface language (changes the catalog live), reply language, notch visibility and opt-in tool activity.
+- **Brains**: provider, endpoint, model and Keychain-backed key.
+- **Voice**: spoken replies, voice input, speech language and speech model packs.
+- **Memory**: opt-in screen memory retention, status and forget action.
+- **Skills**: record a routine, list saved routines, delete one.
+- **Connections**: browser bridge extension ID validation, native host install/remove and unpacked-extension steps.
+- **Permissions**: live state for Accessibility, Screen Recording, Microphone and Speech Recognition with exact System Settings links.
+- **About**: version, update check when a feed is configured, privacy summary and links.
+
 ## Onboarding
 
 A single welcoming window, four steps, all native: welcome, permissions (Microphone, Speech Recognition, Accessibility, Screen Recording with live status and buttons), provider setup (pick provider, paste key, pick model, test), done. It opens automatically on first launch and from the menu bar later.
@@ -61,9 +76,14 @@ A single welcoming window, four steps, all native: welcome, permissions (Microph
 - Type: semantic styles (`.headline`, `.callout`, `.body`, `.caption`); monospaced digits for timers.
 - Spacing: 4-pt grid; 8–12 pt inner padding; 16–24 pt section spacing; corner radii follow system controls (capsule for pills, `continuous` 12–16 pt for cards).
 
+## Localization
+
+The interface ships in eight languages (English, Hindi, Spanish, French, German, Japanese, Simplified Chinese and Portuguese — Brazil) from one Swift catalog. Every menu title, typed input label, button, notice and accessibility label uses `L10n` keys; speech language is stored separately from the interface language. `scripts/check-strings` reports any hardcoded literal in SwiftUI or AppKit text positions; see [localization](localization.md) for the catalog rules and checks.
+
 ## Accessibility
 
-- VoiceOver labels on all icon-only controls and the notch state changes (announce phase and answer once per turn).
-- Full keyboard access: ⌃⌥ toggles listening, Esc cancels, Return sends typed input, Tab reaches every control.
+- VoiceOver labels on all icon-only controls and the notch state changes (announce phase and answer once per turn). Labels are localized.
+- Full keyboard access: ⌃⌥ toggles listening, Esc cancels, Return sends typed input, Tab reaches every control. The typed input field takes focus when the panel opens, and the main menu supplies standard Edit shortcuts.
 - Reduce Motion removes springs; Reduce Transparency replaces materials with solid system backgrounds; Increase Contrast strengthens borders.
 - Motion/animation must never gate an action.
+- A manual VoiceOver, keyboard-only, Reduce Motion, multi-display and Spaces pass is separate from automatic checks; record real results in [evidence](evidence.md).

@@ -70,6 +70,9 @@ enum ScreenMemoryChecks {
         CheckRunner.shared.add("screen-memory.recall.format-and-caps") {
             try await recallFormatAndCaps()
         }
+        CheckRunner.shared.add("screen-memory.redactor.checkpoint-summaries") {
+            try await redactorCheckpointSummaries()
+        }
     }
 
     // MARK: - Helpers
@@ -1019,5 +1022,26 @@ enum ScreenMemoryChecks {
         recall.clear()
         let afterClear = await recall.recall(query: "ERROR", now: base.addingTimeInterval(10))
         try expectEqual(afterClear, "Nothing stored...", "clear empties memory")
+    }
+
+    /// Task checkpoint summaries reuse the screen-memory redactor, so the same
+    /// shapes must be masked before anything is stored or offered to a model.
+    @MainActor
+    private static func redactorCheckpointSummaries() async throws {
+        let samples: [(String, String)] = [
+            ("Finish report password: hunter2 and send", "hunter2"),
+            ("Login token=abc123 then continue", "abc123"),
+            ("Mail alice" + "@" + "example.com about the draft", "alice" + "@" + "example.com"),
+            ("Key sk" + "-1234567890abcdefTOKEN", "1234567890abcdefTOKEN"),
+            (["Bearer", "eyJhbGciOiJIUzI1NiJ9"].joined(separator: " ") + " call the API", "eyJhbGciOiJIUzI1NiJ9"),
+        ]
+        for (raw, secret) in samples {
+            let redacted = ScreenMemoryRedactor.redact(raw)
+            try expect(!redacted.contains(secret), "checkpoint-shaped secret removed")
+            try expect(redacted.contains(ScreenMemoryRedactor.placeholder), "redaction marker present")
+        }
+        let safe = "Scroll the report and open the summary"
+        try expectEqual(ScreenMemoryRedactor.redact(safe), safe, "ordinary summary left untouched")
+        try expectEqual(ScreenMemoryRedactor.redact(""), "", "empty text unchanged")
     }
 }

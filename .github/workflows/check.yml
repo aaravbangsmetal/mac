@@ -41,3 +41,5 @@ jobs:
           zig version
       - name: Check
         run: scripts/check
+      - name: Scenario summary
+        run: scripts/scenarios

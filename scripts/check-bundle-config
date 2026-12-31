@@ -1,0 +1,78 @@
+#!/bin/sh
+# Checks scripts/bundle update configuration validation with a dummy app.
+# No real Sparkle framework, signing identity or release credentials are used.
+set -eu
+cd "$(dirname "$0")/.."
+
+tmp="$(mktemp -d "${TMPDIR:-/tmp}/mac-bundle-config.XXXXXX")"
+trap 'rm -rf "$tmp"' EXIT
+
+# Minimal valid framework bundle so ad-hoc codesign --deep succeeds.
+mkdir -p "$tmp/Sparkle.framework/Versions/A/Resources"
+cp /usr/bin/true "$tmp/Sparkle.framework/Versions/A/Sparkle"
+ln -s A "$tmp/Sparkle.framework/Versions/Current"
+ln -s Versions/Current/Sparkle "$tmp/Sparkle.framework/Sparkle"
+ln -s Versions/Current/Resources "$tmp/Sparkle.framework/Resources"
+cat > "$tmp/Sparkle.framework/Versions/A/Resources/Info.plist" <<'EOF'
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+<key>CFBundleIdentifier</key><string>org.sparkle-project.Sparkle</string>
+<key>CFBundleExecutable</key><string>Sparkle</string>
+<key>CFBundlePackageType</key><string>FMWK</string>
+<key>CFBundleShortVersionString</key><string>2.11.2</string>
+<key>CFBundleVersion</key><string>2.11.2</string>
+</dict></plist>
+EOF
+
+printf '#!/bin/sh\nexit 0\n' > "$tmp/tool"
+chmod +x "$tmp/tool"
+
+key="$(openssl rand -base64 32)"
+short_key="$(openssl rand -base64 16)"
+feed="https://updates.example.com/appcast.xml?a=1&b=2"
+
+unset MAC_FEED_URL MAC_UPDATE_PUBLIC_KEY
+
+bundle() {
+  scripts/bundle "$tmp/Test.app" "$tmp/tool" io.test.bundle 1.0 1
+}
+
+expect_fail() {
+  label="$1"
+  shift
+  if "$@" >/dev/null 2>&1; then
+    echo "check-bundle-config: expected failure: $label" >&2
+    exit 1
+  fi
+}
+
+expect_fail "only feed URL" env MAC_FEED_URL="$feed" scripts/bundle "$tmp/Test.app" "$tmp/tool" io.test.bundle 1.0 1
+expect_fail "only public key" env MAC_UPDATE_PUBLIC_KEY="$key" scripts/bundle "$tmp/Test.app" "$tmp/tool" io.test.bundle 1.0 1
+expect_fail "insecure feed URL" env MAC_FEED_URL="http://updates.example.com/appcast.xml" MAC_UPDATE_PUBLIC_KEY="$key" scripts/bundle "$tmp/Test.app" "$tmp/tool" io.test.bundle 1.0 1
+expect_fail "reserved invalid host" env MAC_FEED_URL="https://updates.invalid/appcast.xml" MAC_UPDATE_PUBLIC_KEY="$key" scripts/bundle "$tmp/Test.app" "$tmp/tool" io.test.bundle 1.0 1
+expect_fail "missing host" env MAC_FEED_URL="https:///appcast.xml" MAC_UPDATE_PUBLIC_KEY="$key" scripts/bundle "$tmp/Test.app" "$tmp/tool" io.test.bundle 1.0 1
+expect_fail "malformed key" env MAC_FEED_URL="$feed" MAC_UPDATE_PUBLIC_KEY="not-base64" scripts/bundle "$tmp/Test.app" "$tmp/tool" io.test.bundle 1.0 1
+expect_fail "short key" env MAC_FEED_URL="$feed" MAC_UPDATE_PUBLIC_KEY="$short_key" scripts/bundle "$tmp/Test.app" "$tmp/tool" io.test.bundle 1.0 1
+
+# Without the variables, no update keys are written.
+bundle >/dev/null
+codesign --verify --deep --strict "$tmp/Test.app"
+for key_name in SUFeedURL SUPublicEDKey SUEnableAutomaticChecks; do
+  if /usr/libexec/PlistBuddy -c "Print :$key_name" "$tmp/Test.app/Contents/Info.plist" >/dev/null 2>&1; then
+    echo "check-bundle-config: $key_name written without env" >&2
+    exit 1
+  fi
+done
+
+# With both valid, all three keys are written with the exact values.
+MAC_FEED_URL="$feed" MAC_UPDATE_PUBLIC_KEY="$key" bundle >/dev/null
+codesign --verify --deep --strict "$tmp/Test.app"
+got_feed="$(/usr/libexec/PlistBuddy -c 'Print :SUFeedURL' "$tmp/Test.app/Contents/Info.plist")"
+got_key="$(/usr/libexec/PlistBuddy -c 'Print :SUPublicEDKey' "$tmp/Test.app/Contents/Info.plist")"
+got_auto="$(/usr/libexec/PlistBuddy -c 'Print :SUEnableAutomaticChecks' "$tmp/Test.app/Contents/Info.plist")"
+[ "$got_feed" = "$feed" ] || { echo "check-bundle-config: SUFeedURL mismatch" >&2; exit 1; }
+[ "$got_key" = "$key" ] || { echo "check-bundle-config: SUPublicEDKey mismatch" >&2; exit 1; }
+[ "$got_auto" = "true" ] || { echo "check-bundle-config: SUEnableAutomaticChecks mismatch" >&2; exit 1; }
+
+echo "check-bundle-config: ok"

@@ -1,0 +1,72 @@
+#!/usr/bin/env python3
+"""Report hardcoded user-facing literals in SwiftUI and AppKit UI positions.
+
+Scans the app shell and the UI-facing MacKit folders for string literals
+passed directly to text, button, menu, tooltip, title and accessibility
+APIs instead of going through L10n. Report-only by default; pass --strict to
+exit non-zero when any literal is found.
+"""
+
+import os
+import re
+import sys
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+SCAN_DIRS = [
+    "apps/macos/Sources/MacApp",
+    "apps/macos/Sources/MacKit/Settings",
+    "apps/macos/Sources/MacKit/Onboarding",
+    "apps/macos/Sources/MacKit/Notch",
+    "apps/macos/Sources/MacKit/Overlay",
+    "apps/macos/Sources/MacKit/Voice",
+    "apps/macos/Sources/MacKit/BrowserBridge",
+]
+
+PATTERNS = [
+    re.compile(r'\b(?:Text|Button|Label|Toggle|Section|TextField|SecureField|Picker)\(\s*"((?:[^"\\]|\\.)*)"'),
+    re.compile(r'\.(?:navigationTitle|accessibilityLabel|accessibilityHint|help)\(\s*"((?:[^"\\]|\\.)*)"'),
+    re.compile(r'NSMenuItem\(\s*title:\s*"((?:[^"\\]|\\.)*)"'),
+    re.compile(r'withTitle:\s*"((?:[^"\\]|\\.)*)"'),
+    re.compile(r'NSMenu\(\s*title:\s*"((?:[^"\\]|\\.)*)"'),
+    re.compile(r'\bwindow\.title\s*=\s*"((?:[^"\\]|\\.)*)"'),
+    re.compile(r'\btoolTip\s*=\s*"((?:[^"\\]|\\.)*)"'),
+    re.compile(r'\bprompt:\s*Text\(\s*"((?:[^"\\]|\\.)*)"'),
+]
+
+findings = []
+seen = set()
+for relative in SCAN_DIRS:
+    base = os.path.join(ROOT, relative)
+    if not os.path.isdir(base):
+        continue
+    for directory, _, names in os.walk(base):
+        for name in sorted(names):
+            if not name.endswith(".swift"):
+                continue
+            path = os.path.join(directory, name)
+            repo_path = os.path.relpath(path, ROOT)
+            with open(path, encoding="utf-8") as handle:
+                for number, line in enumerate(handle, start=1):
+                    stripped = line.strip()
+                    if stripped.startswith("//") or "l10n.t(" in line or "L10n.shared.t(" in line:
+                        continue
+                    for pattern in PATTERNS:
+                        for match in pattern.finditer(line):
+                            literal = match.group(1)
+                            if not literal.strip():
+                                continue
+                            key = (repo_path, number, literal)
+                            if key in seen:
+                                continue
+                            seen.add(key)
+                            findings.append(key)
+
+if findings:
+    print(f"strings: {len(findings)} hardcoded UI literal(s) outside L10n", file=sys.stderr)
+    for repo_path, number, literal in findings:
+        print(f"  {repo_path}:{number}: \"{literal}\"", file=sys.stderr)
+else:
+    print("strings: no hardcoded UI literals found")
+
+if "--strict" in sys.argv and findings:
+    sys.exit(1)

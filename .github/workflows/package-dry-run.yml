@@ -29,6 +29,8 @@ jobs:
       - name: Package
         env:
           MAC_SIGN_IDENTITY: ${{ secrets.MAC_SIGN_IDENTITY }}
+          MAC_FEED_URL: ${{ vars.MAC_FEED_URL }}
+          MAC_UPDATE_PUBLIC_KEY: ${{ vars.MAC_UPDATE_PUBLIC_KEY }}
           MAC_RELEASE_VERSION: ${{ inputs.version }}
           MAC_RELEASE_BUILD: ${{ inputs.build }}
         run: scripts/package "$MAC_RELEASE_VERSION" "$MAC_RELEASE_BUILD"

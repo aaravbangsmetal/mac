@@ -25,6 +25,8 @@ cd "$(dirname "$0")/.."
 scripts/build-engine -Doptimize=ReleaseSafe
 swift build -c release --package-path apps/macos
 bin="$(swift build -c release --package-path apps/macos --show-bin-path)"
+# MAC_FEED_URL and MAC_UPDATE_PUBLIC_KEY pass through the environment to
+# scripts/bundle, which validates both and writes them only when both are set.
 scripts/bundle "dist/Mac.app" "$bin/MacApp" io.github.aaravbangsmetal.mac "$version" "$build"
 
 rm -f "dist/Mac-${version}.zip"

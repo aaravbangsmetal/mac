@@ -1,0 +1,23 @@
+#!/bin/sh
+# Runs the deterministic scenario checks through mac-app-test and prints the
+# scenario summary table. Requires no account, microphone, network or desktop.
+set -eu
+cd "$(dirname "$0")/.."
+
+if [ ! -f engine/zig-out/lib/libmaccore.a ]; then
+  scripts/build-engine
+fi
+
+out="$(mktemp "${TMPDIR:-/tmp}/mac-scenarios.XXXXXX")"
+trap 'rm -f "$out"' EXIT
+
+status=0
+swift run --package-path apps/macos mac-app-test >"$out" 2>&1 || status=$?
+
+grep -E '^(ok|FAIL) scenario\.|^scenario summary|^scenario totals|^name |^scenario\.' "$out" || true
+
+if [ "$status" -ne 0 ]; then
+  echo "scenarios: mac-app-test failed; full output follows" >&2
+  cat "$out" >&2
+  exit "$status"
+fi

@@ -28,10 +28,13 @@ Other useful commands:
 |---|---|
 | `scripts/build-engine` | Builds `engine/zig-out/lib/libmaccore.a` (add `-Doptimize=ReleaseSafe` for release) |
 | `zig build test` (in `engine/`) | Engine tests only |
-| `swift run --package-path apps/macos mac-app-test` | App checks only |
+| `swift run --package-path apps/macos mac-app-test` | App checks only, including the deterministic `scenario.…` suite |
+| `scripts/scenarios` | Runs `mac-app-test` and prints the scenario summary table |
+| `scripts/check-strings` | Reports hardcoded UI literals outside the localization catalog (add `--strict` to fail) |
+| `scripts/check-bundle-config` | Verifies `scripts/bundle` update configuration rules with a dummy bundle |
 | `swift build --package-path apps/macos` | Build the Swift package |
 | `scripts/check --engine-only` | Header sync + Zig format/build/tests (no Mac app) |
-| `scripts/package 0.1.0 1` | Release bundle + zip in `dist/` |
+| `scripts/package 0.1.0 1` | Release bundle + zip in `dist/` (passes `MAC_FEED_URL` / `MAC_UPDATE_PUBLIC_KEY` when set) |
 
 ## Repository tour
 
@@ -53,8 +56,9 @@ Other useful commands:
 | `apps/macos/Sources/MacKit/Settings/` | Settings store, Keychain, Settings window and panes, permissions |
 | `apps/macos/Sources/MacKit/Onboarding/` | First-run onboarding |
 | `apps/macos/Sources/MacApp/` | `@main`, app delegate, menu bar, hotkey, typed input |
-| `apps/macos/Sources/MacAppTest/` | `mac-app-test` checks (`check("name") { ... }`) |
-| `docs/` | Architecture, protocol, behaviour, design, phases, decisions |
+| `apps/macos/Sources/MacAppTest/` | `mac-app-test` checks (`check("name") { ... }`), including `ScenarioChecks.swift` and pure scenario harness |
+| `tests/scenarios/` | Synthetic desktop fixture and deterministic scenario suite notes |
+| `docs/` | Architecture, protocol, behaviour, setup, design, phases, evidence, decisions |
 
 Before touching UI, read [docs/design.md](docs/design.md) and [docs/native-macos.md](docs/native-macos.md). Before touching the engine/app boundary, read [docs/protocol.md](docs/protocol.md).
 

@@ -25,11 +25,15 @@ Mac is an open-source, native macOS assistant that lives in the notch and uses t
 ## Commands
 
 - `scripts/build-engine`: build `libmaccore.a` (debug) into `engine/zig-out/lib/`.
-- `scripts/dev`: build the engine and the app, bundle `dist/Mac Dev.app`, and launch it. `scripts/dev --no-launch` stops before launching.
-- `scripts/check`: everything CI runs: Zig format, build and tests, the C header check, Swift build and `mac-app-test`.
+- `scripts/dev`: build the engine and the app, bundle `dist/Mac Dev.app`, and launch it. `scripts/dev --no-launch` stops before launching. It clears `MAC_FEED_URL` and `MAC_UPDATE_PUBLIC_KEY` so development bundles never carry release update configuration.
+- `scripts/check`: everything CI runs: docs links, string audit, Zig format/build/tests, the C header check, Swift build, `mac-app-test` (including the `scenario.…` checks), dev bundle without update keys, and `scripts/check-bundle-config`.
+- `scripts/scenarios`: run `mac-app-test` and print the deterministic scenario summary table (no account, microphone, network or personal desktop content).
+- `scripts/check-strings`: report hardcoded user-facing literals in SwiftUI/AppKit text positions outside `L10n` (report-only; `--strict` exits non-zero). See [localization](docs/localization.md).
+- `scripts/check-bundle-config`: verify `scripts/bundle` update configuration rules with a dummy bundle.
 - `zig build test` (from `engine/`): engine tests only.
-- `swift run --package-path apps/macos mac-app-test`: the app's checks.
-- `scripts/bundle <app> <executable> <bundle-id> <version> <build>`: shared by `dev` and `package`.
+- `swift run --package-path apps/macos mac-app-test`: the app's checks, including the deterministic `scenario.…` suite in `apps/macos/Sources/MacAppTest/ScenarioChecks.swift` and the fixture in `tests/scenarios/`.
+- `scripts/bundle <app> <executable> <bundle-id> <version> <build>`: shared by `dev` and `package`. Optional release update configuration comes from `MAC_FEED_URL` and `MAC_UPDATE_PUBLIC_KEY` (both valid or neither); see [updates](docs/updates.md).
+- `scripts/package <version> <build>`: release bundle and zip; passes update variables through to `scripts/bundle`.
 
 Don't invent commands. If you add one, document it here in the same PR.
 

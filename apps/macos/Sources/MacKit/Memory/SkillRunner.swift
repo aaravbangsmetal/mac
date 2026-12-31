@@ -23,9 +23,9 @@ public final class SkillRunner {
         }
     }
 
-    public static let maxSteps = 40
-    public static let numericKeys: Set<String> = ["x", "y", "amount", "ms", "timeout_ms"]
-    public static let booleanKeys: Set<String> = ["replace", "enter"]
+    public nonisolated static let maxSteps = 40
+    public nonisolated static let numericKeys: Set<String> = ["x", "y", "amount", "ms", "timeout_ms"]
+    public nonisolated static let booleanKeys: Set<String> = ["replace", "enter"]
 
     private let store: SkillStore
 
@@ -111,7 +111,7 @@ public final class SkillRunner {
     /// Replaces every `{{key}}` in `template` with `parameters[key]`.
     /// Placeholders without a parameter are kept in the output and listed
     /// in `missing` so the call can fail before anything runs.
-    static func substitute(_ template: String, parameters: [String: String]) -> Substitution {
+    nonisolated static func substitute(_ template: String, parameters: [String: String]) -> Substitution {
         guard template.contains("{{") else {
             return Substitution(value: template, missing: [])
         }
@@ -149,7 +149,7 @@ public final class SkillRunner {
 
     /// Converts a skill's string argument into the JSON-friendly type the
     /// engine tool catalog expects. Unrecognised values stay strings.
-    static func jsonValue(forKey key: String, raw: String) -> Any {
+    nonisolated static func jsonValue(forKey key: String, raw: String) -> Any {
         if numericKeys.contains(key) {
             let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
             if let integer = Int(trimmed) {

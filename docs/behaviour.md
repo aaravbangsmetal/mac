@@ -15,6 +15,8 @@ Mac is a quiet, fast assistant that acts with the computer. It speaks only when 
 6. The app shows the answer as text in the notch (and speaks it only when **Speak answers** is on).
 7. `turn.done` ends the turn. The session stays listening until stopped.
 
+Voice input uses on-device speech recognition. Typed input is available when the current language or device lacks on-device support.
+
 ## Asking first
 
 These actions always ask, no matter the model, settings or phrasing:
@@ -25,6 +27,7 @@ These actions always ask, no matter the model, settings or phrasing:
 - anything in a security prompt, login window or Touch ID — Mac never does these at all.
 
 Everything else (reading the screen, opening apps, moving the pointer, clicking ordinary controls, typing ordinary text, scrolling, clipboard) runs without a popup.
+Clicks and presses require a labeled control from the most recent screen read.
 
 The list lives in `engine/src/gate.zig` and is documented in [protocol](protocol.md#safety-gate). Settings cannot weaken it.
 

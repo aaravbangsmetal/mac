@@ -59,8 +59,8 @@ pub const tools = [_]Tool{
     .{
         .name = "ui_click",
         .label = "Click",
-        .description = "Click an element by #N target, or click a global screen point with x and y. Prefer a target from screen_read.",
-        .schema = "{\"type\":\"object\",\"properties\":{\"target\":{\"type\":\"string\",\"description\":\"Element reference such as #3 from the last screen_read.\"},\"x\":{\"type\":\"number\",\"description\":\"Global screen point x when clicking a point.\"},\"y\":{\"type\":\"number\",\"description\":\"Global screen point y when clicking a point.\"}}}",
+        .description = "Click a labeled element by #N target from the most recent screen_read.",
+        .schema = "{\"type\":\"object\",\"properties\":{\"target\":{\"type\":\"string\",\"description\":\"Labeled element reference such as #3 from the last screen_read.\"}},\"required\":[\"target\"]}",
     },
     .{
         .name = "ui_press",

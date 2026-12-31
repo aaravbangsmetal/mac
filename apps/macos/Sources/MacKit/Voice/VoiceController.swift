@@ -23,6 +23,7 @@ public final class VoiceController {
     public var onPartial: ((String) -> Void)?
     public var onFinal: ((String) -> Void)?
     public var onLevel: ((Float) -> Void)?
+    public var onFailure: ((String) -> Void)?
 
     public private(set) var phase: VoicePhase = .idle
     public private(set) var isListening = false
@@ -93,24 +94,45 @@ public final class VoiceController {
             }
             return
         }
-        guard authorized else { return }
-        guard let recognizer = makeRecognizer(), recognizer.isAvailable else {
-            endSession(error: "recognizer_unavailable", newPhase: .unavailable)
+        guard authorized else {
+            onFailure?("permission_denied")
             return
         }
-        self.recognizer = recognizer
-        isListening = true
+        recognizer = makeRecognizer()
+        startListeningPipeline(token: token)
+    }
+
+    private func startListeningPipeline(token: Int) {
+        guard let recognizer else {
+            endSession(error: SpeechRecognitionErrorCode.recognizerUnavailable.rawValue, newPhase: .unavailable)
+            return
+        }
+        // Live voice has no network opt-in or model-pack inference route.
+        let speechEngine = SpeechEnginePolicy.choose(
+            policy: SpeechEnginePolicy(locale: recognizer.locale.identifier),
+            requestedOnDeviceOnly: true,
+            hasModelPack: false,
+            appleOnDeviceAvailable: recognizer.supportsOnDeviceRecognition
+        )
+        guard speechEngine == .appleOnDevice else {
+            endSession(error: SpeechRecognitionErrorCode.onDeviceUnsupported.rawValue, newPhase: .unavailable)
+            return
+        }
+        guard recognizer.isAvailable else {
+            endSession(error: SpeechRecognitionErrorCode.recognizerUnavailable.rawValue, newPhase: .unavailable)
+            return
+        }
         do {
-            try startRecognitionPipeline(token: token)
+            try startRecognitionPipeline(recognizer: recognizer, token: token)
+            isListening = true
             phase = .listening
             lastError = nil
-            restartAttempts = 0
         } catch {
             endSession(error: "audio_unavailable", newPhase: .unavailable)
         }
     }
 
-    private func startRecognitionPipeline(token: Int) throws {
+    private func startRecognitionPipeline(recognizer: SFSpeechRecognizer, token: Int) throws {
         let engine = AVAudioEngine()
         let inputNode = engine.inputNode
         let format = inputNode.outputFormat(forBus: 0)
@@ -122,9 +144,7 @@ public final class VoiceController {
         request.shouldReportPartialResults = true
         request.addsPunctuation = true
         request.taskHint = .dictation
-        if recognizer?.supportsOnDeviceRecognition == true {
-            request.requiresOnDeviceRecognition = true
-        }
+        request.requiresOnDeviceRecognition = true
 
         pipeline += 1
         let pipelineID = pipeline
@@ -149,15 +169,15 @@ public final class VoiceController {
         } catch {
             throw VoiceSetupError.audioUnavailable
         }
-        startRecognitionTask(with: request, token: token, pipelineID: pipelineID)
+        startRecognitionTask(with: request, recognizer: recognizer, token: token, pipelineID: pipelineID)
     }
 
     private func startRecognitionTask(
         with request: SFSpeechAudioBufferRecognitionRequest,
+        recognizer: SFSpeechRecognizer,
         token: Int,
         pipelineID: Int
     ) {
-        guard let recognizer else { return }
         task?.cancel()
         task = recognizer.recognitionTask(with: request) { [weak self] result, error in
             let text = result?.bestTranscription.formattedString ?? ""
@@ -240,17 +260,7 @@ public final class VoiceController {
         Task { @MainActor [weak self] in
             try? await Task.sleep(for: Self.restartDelay)
             guard let self, token == self.generation, self.isListening else { return }
-            guard let recognizer = self.recognizer, recognizer.isAvailable else {
-                self.endSession(error: "recognizer_unavailable", newPhase: .unavailable)
-                return
-            }
-            do {
-                try self.startRecognitionPipeline(token: token)
-                self.phase = .listening
-                self.lastError = nil
-            } catch {
-                self.endSession(error: "audio_unavailable", newPhase: .unavailable)
-            }
+            self.startListeningPipeline(token: token)
         }
     }
 
@@ -263,6 +273,9 @@ public final class VoiceController {
         restartAttempts = 0
         lastLevelEmit = 0
         onLevel?(0)
+        if let error {
+            onFailure?(error)
+        }
     }
 
     private func teardownAudio() {

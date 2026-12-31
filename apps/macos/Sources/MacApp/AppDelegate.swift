@@ -22,6 +22,7 @@ private func macHotKeyCallback(
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var coordinator: AppCoordinator?
+    private var updater: UpdaterController?
     private var statusItem: NSStatusItem?
     private var sessionMenuItem: NSMenuItem?
     private let statusMenu = NSMenu()
@@ -42,6 +43,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         self.coordinator = coordinator
         coordinator.start()
 
+        startUpdaterIfConfigured()
         installMainMenu()
         installStatusItem()
         installHotKey()
@@ -52,6 +54,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        updater?.stop()
         removeHotKey()
         coordinator?.stop()
     }
@@ -73,6 +76,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         existing.activate(options: [.activateAllWindows])
         NSApp.terminate(nil)
         return true
+    }
+
+    private func startUpdaterIfConfigured() {
+        #if !DEBUG
+        let updater = UpdaterController.shared
+        guard let feedHost = updater.feedURL?.host?.lowercased(),
+              feedHost.split(separator: ".").last != "invalid",
+              let publicKey = Bundle.main.object(forInfoDictionaryKey: "SUPublicEDKey") as? String,
+              Data(base64Encoded: publicKey)?.count == 32 else {
+            return
+        }
+
+        updater.start()
+        self.updater = updater
+        #endif
     }
 
     // MARK: - Status item and menu
@@ -131,6 +149,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         )
         welcome.target = self
         statusMenu.addItem(welcome)
+
+        if updater != nil {
+            let updates = NSMenuItem(
+                title: "Check for Updates…",
+                action: #selector(checkForUpdates(_:)),
+                keyEquivalent: ""
+            )
+            updates.target = self
+            statusMenu.addItem(updates)
+        }
 
         statusMenu.addItem(.separator())
 
@@ -199,6 +227,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     @objc private func openWelcome(_ sender: Any?) {
         NSApp.activate(ignoringOtherApps: true)
         OnboardingController.show()
+    }
+
+    @objc private func checkForUpdates(_ sender: Any?) {
+        updater?.checkForUpdates()
     }
 
     @objc private func quitMac(_ sender: Any?) {

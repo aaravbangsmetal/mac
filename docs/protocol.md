@@ -157,7 +157,7 @@ Every tool call carries `name` and an `arguments` object. The engine defines the
 | `window_list` | `{}` | `{"windows": [{"id": n, "app": string, "title": string, "x": n, "y": n, "w": n, "h": n, "frontmost": bool, "minimized": bool}]}` |
 | `window_focus` | `{"app"?: string, "title"?: string}` | `{"frontmost": bool}` |
 | `window_arrange` | `{"position": "left"\|"right"\|"top"\|"bottom"\|"maximize"\|"minimize"\|"center"\|"fullscreen", "app"?: string, "title"?: string}` | `{"x": n, "y": n, "w": n, "h": n}` |
-| `ui_click` | `{"target": "#3"}` or `{"x": n, "y": n}` | `{"changed": bool, "x"?: n, "y"?: n}` |
+| `ui_click` | `{"target": "#3"}` | `{"changed": bool, "x"?: n, "y"?: n}` |
 | `ui_press` | `{"target": "#3"}` | `{"changed": bool}` |
 | `ui_type` | `{"text": string, "target"?: "#3", "replace"?: bool, "enter"?: bool}` | `{"changed": bool}` |
 | `ui_keys` | `{"keys": "cmd+s"}` | `{"changed": bool}` |
@@ -194,6 +194,7 @@ Coordinates are global macOS screen points. For `screen_shot`, image pixels are 
 The engine checks every `tool.call` before it is emitted. Rules live in `engine/src/gate.zig`:
 
 - **deny** (hard, no confirmation): catastrophic shell commands (`rm -rf /`, `rm -rf ~`, `sudo rm`, `mkfs`, `dd … of=/dev/…`, `diskutil eraseDisk`, fork bombs).
+- **deny** `ui_click` and `ui_press` unless the target resolves to a labeled control in the latest screen read.
 - **ask** (send `confirm`, wait for `permission.decision`):
   - every `shell_run` call;
   - `ui_click` / `ui_press` whose target element's title matches send, delete, remove, buy, purchase, pay, confirm, allow, continue or submit (whole words, case-insensitive);

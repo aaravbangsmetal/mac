@@ -1,7 +1,13 @@
 const std = @import("std");
+const builtin = @import("builtin");
 
 pub fn build(b: *std.Build) void {
-    const target = b.standardTargetOptions(.{});
+    // Match the Swift package's deployment floor when building on a newer Mac.
+    const default_target: std.Target.Query = if (builtin.os.tag == .macos)
+        .{ .os_version_min = .{ .semver = .{ .major = 26, .minor = 0, .patch = 0 } } }
+    else
+        .{};
+    const target = b.standardTargetOptions(.{ .default_target = default_target });
     const optimize = b.standardOptimizeOption(.{});
 
     const mod = b.addModule("maccore", .{

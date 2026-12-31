@@ -99,6 +99,20 @@ public final class AppCoordinator {
             self.state = self.reducer.state
             self.notch.setLevel(self.reducer.state.level)
         }
+
+        voice.onFailure = { [weak self] code in
+            guard let self, self.reducer.state.sessionOpen else { return }
+            let message = switch code {
+            case "on_device_unsupported": "On-device speech recognition is unavailable for this language."
+            case "permission_denied": "Allow microphone and Speech Recognition access in Settings."
+            default: "Voice input is unavailable. You can still type a request."
+            }
+            var notice: [String: Any] = ["type": "notice", "code": code, "message": message]
+            if code == "permission_denied" {
+                notice["open"] = "permissions"
+            }
+            self.handle(RawMessage(notice))
+        }
     }
 
     // MARK: - Session actions

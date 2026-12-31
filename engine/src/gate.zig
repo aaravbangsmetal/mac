@@ -188,13 +188,15 @@ pub fn evaluate(name: []const u8, arguments_json: []const u8, screen: *const Scr
 
     const is_click = std.mem.eql(u8, name, "ui_click") or std.mem.eql(u8, name, "ui_press");
     if (is_click) {
-        if (obj == null) return .{ .action = .ask, .reason = "Confirm this button" };
-        if (jsonString(obj.?.get("target"))) |target| {
-            if (screen.titleForTarget(target)) |title| {
-                if (titleHasKeyword(title, &ask_click_keywords)) {
-                    return .{ .action = .ask, .reason = "Press a button that may send, delete or pay" };
-                }
-            }
+        // A coordinate or unclassified target could activate a control that
+        // requires confirmation or belongs to protected system UI.
+        const unverified: Decision = .{ .action = .deny, .reason = "Read the screen and choose a labeled control by number." };
+        const click_args = obj orelse return unverified;
+        const target = jsonString(click_args.get("target")) orelse return unverified;
+        const title = screen.titleForTarget(target) orelse return unverified;
+        if (std.mem.trim(u8, title, &std.ascii.whitespace).len == 0) return unverified;
+        if (titleHasKeyword(title, &ask_click_keywords)) {
+            return .{ .action = .ask, .reason = "Press a button that may send, delete or pay" };
         }
         return allow_decision;
     }
@@ -391,7 +393,9 @@ fn testMap() !ScreenMap {
         \\ {"id":4,"role":"AXTextField","title":"Search","value":"","x":10,"y":110,"w":80,"h":24},
         \\ {"id":5,"role":"AXSecureTextField","title":"Password","value":"","x":10,"y":140,"w":80,"h":24},
         \\ {"id":6,"role":"AXTextField","title":"API Key","value":"","x":10,"y":170,"w":80,"h":24},
-        \\ {"id":7,"role":"AXButton","title":"Sender","value":"","x":10,"y":200,"w":80,"h":24}
+        \\ {"id":7,"role":"AXButton","title":"Sender","value":"","x":10,"y":200,"w":80,"h":24},
+        \\ {"id":8,"role":"AXButton","title":"","value":"","x":10,"y":230,"w":80,"h":24},
+        \\ {"id":9,"role":"AXButton","title":"  ","value":"","x":10,"y":260,"w":80,"h":24}
         \\]}
     );
     try std.testing.expect(ok);
@@ -405,7 +409,6 @@ test "gate allows ordinary actions" {
     try std.testing.expectEqual(Action.allow, evaluate("screen_shot", "{}", &map).action);
     try std.testing.expectEqual(Action.allow, evaluate("app_open", "{\"name\":\"Notes\"}", &map).action);
     try std.testing.expectEqual(Action.allow, evaluate("ui_click", "{\"target\":\"#2\"}", &map).action);
-    try std.testing.expectEqual(Action.allow, evaluate("ui_click", "{\"x\":100,\"y\":200}", &map).action);
     try std.testing.expectEqual(Action.allow, evaluate("ui_click", "{\"target\":\"#7\"}", &map).action); // Sender is not Send
     try std.testing.expectEqual(Action.allow, evaluate("ui_press", "{\"target\":\"#4\"}", &map).action);
     try std.testing.expectEqual(Action.allow, evaluate("ui_type", "{\"text\":\"hi\",\"target\":\"#4\"}", &map).action);
@@ -433,9 +436,30 @@ test "gate asks for dangerous buttons and protected fields" {
     try std.testing.expect(!titleHasKeyword("Senders", &ask_click_keywords));
     try std.testing.expect(titleHasKeyword("Passcode", &ask_field_keywords));
     try std.testing.expect(titleHasKeyword("Secret token", &ask_field_keywords));
+}
 
-    // Unknown targets allow; old references are invalid after a new read.
-    try std.testing.expectEqual(Action.allow, evaluate("ui_press", "{\"target\":\"#99\"}", &map).action);
+test "gate denies clicks and presses without a labeled numbered target" {
+    var map = try testMap();
+    defer map.deinit();
+
+    try std.testing.expectEqual(Action.deny, evaluate("ui_click", "{\"x\":100,\"y\":200}", &map).action);
+    for ([_][]const u8{ "ui_click", "ui_press" }) |name| {
+        const unverified_arguments = [_][]const u8{
+            "{}",
+            "[]",
+            "{\"target\":2}",
+            "{\"target\":\"2\"}",
+            "{\"target\":\"#99\"}",
+            "{\"target\":\"#8\"}",
+            "{\"target\":\"#9\"}",
+        };
+        for (unverified_arguments) |args| {
+            try std.testing.expectEqual(Action.deny, evaluate(name, args, &map).action);
+        }
+    }
+
+    map.clear();
+    try std.testing.expectEqual(Action.deny, evaluate("ui_click", "{\"target\":\"#2\"}", &map).action);
 }
 
 test "gate denies catastrophic shell commands" {

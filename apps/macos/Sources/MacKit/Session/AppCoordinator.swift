@@ -8,8 +8,13 @@ import Observation
 @MainActor
 @Observable
 public final class AppCoordinator {
+    /// One coordinator per app process, shared by the shell and settings UI.
+    public static let shared = AppCoordinator()
+
     /// Observable presentation state for the notch and overlays.
     public private(set) var state = SessionState()
+    public private(set) var isRecordingSkill = false
+    public private(set) var recordedStepCount = 0
 
     private let core = CoreClient()
     private let tools = ToolRegistry()
@@ -17,6 +22,11 @@ public final class AppCoordinator {
     private let notch = NotchController()
     private let overlay = OverlayController.shared
 
+    @ObservationIgnored private let recorder = SkillRecorder()
+    @ObservationIgnored private let perception = PerceptionHub()
+    @ObservationIgnored private var recordingState = SkillRecordingState()
+    @ObservationIgnored private var pendingConfirmationIDs: Set<String> = []
+    @ObservationIgnored private var perceptionRunning = false
     @ObservationIgnored private var reducer = SessionReducer()
     @ObservationIgnored private var started = false
     @ObservationIgnored private var lineTask: Task<Void, Never>?
@@ -56,8 +66,68 @@ public final class AppCoordinator {
         lineTask = nil
         scheduledLine = nil
         SettingsStore.shared.onChange = nil
+        stopPerceptionIfNeeded()
         voice.stop()
         core.stop()
+    }
+
+    // MARK: - Skill recording
+
+    /// Starts a new recording draft. Starting again discards the previous one.
+    public func beginSkillRecording() {
+        let session = recorder.beginRecording()
+        recordingState.begin(session: session)
+        syncSkillRecordingState()
+    }
+
+    /// Discards the draft and leaves recording mode.
+    public func cancelSkillRecording() {
+        recorder.cancelRecording()
+        recordingState.cancel()
+        syncSkillRecordingState()
+    }
+
+    /// Saves the recorded draft under `name`. Recording ends whether validation
+    /// and saving succeed or fail.
+    @discardableResult
+    public func finishSkillRecording(named name: String, summary: String = "") throws -> Skill {
+        let session = recordingState.end()
+        syncSkillRecordingState()
+        guard let session else {
+            throw SkillError.emptySteps
+        }
+        let steps = recorder.finishRecording(session: session) ?? []
+        let draft = try SkillRecordingState.makeSkill(name: name, summary: summary, steps: steps)
+        return try SkillStore.shared.save(draft)
+    }
+
+    private func syncSkillRecordingState() {
+        let recording = recordingState.isRecording
+        let count = recordingState.recordedSteps
+        if isRecordingSkill != recording {
+            isRecordingSkill = recording
+        }
+        if recordedStepCount != count {
+            recordedStepCount = count
+        }
+    }
+
+    private func recordCompletedTool(
+        request: ToolCallRequest,
+        result: ToolResult,
+        classification: SkillRecorder.Classification,
+        session: UUID?
+    ) {
+        guard let session else { return }
+        let appended = recorder.recordCompletedTool(
+            request,
+            result: result,
+            classification: classification,
+            session: session
+        )
+        guard appended else { return }
+        recordingState.noteStep(recorded: true)
+        syncSkillRecordingState()
     }
 
     private func sendConfigure() {
@@ -123,16 +193,20 @@ public final class AppCoordinator {
             reducer.markSessionStarted()
             state = reducer.state
             publishNotch()
+            startPerceptionIfNeeded()
             core.send(["type": "session.start"])
             voice.start()
         }
     }
 
     /// Stops the session, ends voice capture and clears transient overlays.
+    /// Screen memory is left as it is; it expires on its own settings.
     public func endSession() {
         voice.stop()
         reducer.markSessionStopped()
         state = reducer.state
+        pendingConfirmationIDs.removeAll()
+        stopPerceptionIfNeeded()
         publish()
         overlay.clearEphemeral()
         core.send(["type": "session.stop"])
@@ -171,6 +245,7 @@ public final class AppCoordinator {
     private func ensureSessionStarted() {
         guard !reducer.state.sessionOpen else { return }
         reducer.markSessionStarted()
+        startPerceptionIfNeeded()
         core.send(["type": "session.start"])
     }
 
@@ -196,8 +271,15 @@ public final class AppCoordinator {
 
     private func handle(_ message: RawMessage) {
         guard started else { return }
+        if message.type == "confirm", let id = message.dictionary["id"] as? String {
+            pendingConfirmationIDs.insert(id)
+        }
+        if message.type == "turn.done" {
+            pendingConfirmationIDs.removeAll()
+        }
         let effects = reducer.apply(message)
         state = reducer.state
+        syncPerception()
         publishNotch()
         for effect in effects {
             perform(effect)
@@ -227,15 +309,65 @@ public final class AppCoordinator {
     /// Runs one tool call and always answers the engine with a matching
     /// `tool.result`, even if the registry fails or the turn was cancelled.
     private func executeTool(_ request: ToolCallRequest) {
+        let recordingSession = recordingState.session
+        let classification: SkillRecorder.Classification =
+            pendingConfirmationIDs.remove(request.id) != nil ? .providerConfirmed : .providerAllowed
         Task { @MainActor [weak self] in
             guard let self else { return }
             let result = await ToolTraceRecorder.shared.record {
                 await self.tools.execute(name: request.name, arguments: request.arguments)
             }
+            self.recordCompletedTool(
+                request: request,
+                result: result,
+                classification: classification,
+                session: recordingSession
+            )
             var message = result.dictionary
             message["type"] = "tool.result"
             message["id"] = request.id
             self.core.send(message)
+            if request.name == "screen_read", result.ok, result.error == nil {
+                self.captureScreenMemory(from: result.output)
+            }
+        }
+    }
+
+    /// Screen memory is opt-in inside the manager, which rejects disabled
+    /// stores, sensitive snapshots and blank text itself. Failures are ignored
+    /// so capture never changes the tool result sent to the engine.
+    private func captureScreenMemory(from output: [String: Any]) {
+        let app = output["app"] as? String ?? ""
+        let title = output["title"] as? String ?? ""
+        let text = output["text"] as? String ?? ""
+        guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+        Task {
+            _ = try? await ScreenMemoryManager.shared.capture {
+                ScreenMemorySnapshot(app: app, title: title, text: text, isSensitive: false)
+            }
+        }
+    }
+
+    // MARK: - Perception
+
+    private func startPerceptionIfNeeded() {
+        guard !perceptionRunning else { return }
+        perceptionRunning = true
+        BrowserTabs.wakeChromiumAccessibility()
+        perception.start()
+    }
+
+    private func stopPerceptionIfNeeded() {
+        guard perceptionRunning else { return }
+        perceptionRunning = false
+        perception.stop()
+    }
+
+    private func syncPerception() {
+        if reducer.state.sessionOpen {
+            startPerceptionIfNeeded()
+        } else {
+            stopPerceptionIfNeeded()
         }
     }
 

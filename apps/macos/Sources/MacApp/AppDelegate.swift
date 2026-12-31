@@ -39,7 +39,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     func applicationDidFinishLaunching(_ notification: Notification) {
         if activateExistingInstanceAndTerminate() { return }
 
-        let coordinator = AppCoordinator()
+        let coordinator = AppCoordinator.shared
         self.coordinator = coordinator
         coordinator.start()
 

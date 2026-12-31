@@ -24,8 +24,8 @@
 //!   finished items carrying a result/output/error become `tool_result`;
 //!   tool-output streams such as `item/commandExecution/outputDelta` are
 //!   ignored rather than mistaken for reply text
-//! - turn end: `turn/completed`, `turn/finished`, `turn/done`, or a response
-//!   whose `result` contains a `turn` field
+//! - turn end: `turn/completed` with the final status in `params.turn.status`.
+//!   A successful response to `turn/start` only acknowledges the request.
 //! - errors: a response with `error`, or methods `error`, `*/error`,
 //!   `*/failed`
 //! - responses to other requests are `.ignored`
@@ -296,11 +296,18 @@ fn normalizeMethod(alloc: Allocator, method: []const u8, params: ?std.json.Objec
         }
     }
 
-    if (std.mem.eql(u8, method, "turn/completed") or
-        std.mem.eql(u8, method, "turn/finished") or
-        std.mem.eql(u8, method, "turn/done"))
-    {
-        return .turn_done;
+    if (std.mem.eql(u8, method, "turn/completed")) {
+        const p = params orelse return .ignored;
+        const turn = json_util.getObject(p, "turn") orelse return .ignored;
+        const status = json_util.getString(turn, "status") orelse return .ignored;
+        if (std.mem.eql(u8, status, "completed")) return .turn_done;
+        if (std.mem.eql(u8, status, "interrupted")) {
+            return .{ .error_code = try alloc.dupe(u8, "cancelled") };
+        }
+        if (std.mem.eql(u8, status, "failed")) {
+            return .{ .error_code = try alloc.dupe(u8, "provider_error") };
+        }
+        return .ignored;
     }
 
     if (methodLooksLikeError(method)) {
@@ -338,12 +345,6 @@ pub fn normalizeLine(alloc: Allocator, line: []const u8) ParseError!CliEvent {
     if (root.get("error")) |err_value| {
         if (!json_util.isNull(err_value)) {
             return .{ .error_code = try json_util.errorCode(alloc, err_value) };
-        }
-    }
-
-    if (root.get("result")) |result| {
-        if (json_util.asObject(result)) |robj| {
-            if (robj.get("turn") != null) return .turn_done;
         }
     }
 
@@ -413,11 +414,21 @@ test "normalizeLine maps turn completion and responses" {
     const done = try normalizeLine(alloc, "{\"jsonrpc\":\"2.0\",\"method\":\"turn/completed\",\"params\":{\"turn\":{\"status\":\"completed\"}}}");
     try std.testing.expect(done == .turn_done);
 
-    const finished = try normalizeLine(alloc, "{\"method\":\"turn/finished\"}");
-    try std.testing.expect(finished == .turn_done);
+    const result_turn = try normalizeLine(alloc, "{\"id\":9,\"result\":{\"turn\":{\"id\":\"t1\",\"status\":\"inProgress\"}}}");
+    try std.testing.expect(result_turn == .ignored);
 
-    const result_turn = try normalizeLine(alloc, "{\"jsonrpc\":\"2.0\",\"id\":9,\"result\":{\"turn\":{\"id\":\"t1\"}}}");
-    try std.testing.expect(result_turn == .turn_done);
+    const failed = try normalizeLine(alloc, "{\"method\":\"turn/completed\",\"params\":{\"turn\":{\"status\":\"failed\"}}}");
+    defer failed.free(alloc);
+    try std.testing.expect(failed == .error_code);
+    try std.testing.expectEqualStrings("provider_error", failed.error_code);
+
+    const interrupted = try normalizeLine(alloc, "{\"method\":\"turn/completed\",\"params\":{\"turn\":{\"status\":\"interrupted\"}}}");
+    defer interrupted.free(alloc);
+    try std.testing.expect(interrupted == .error_code);
+    try std.testing.expectEqualStrings("cancelled", interrupted.error_code);
+
+    const missing_status = try normalizeLine(alloc, "{\"method\":\"turn/completed\",\"params\":{\"turn\":{}}}");
+    try std.testing.expect(missing_status == .ignored);
 
     const init_result = try normalizeLine(alloc, "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"userAgent\":\"x\"}}");
     try std.testing.expect(init_result == .ignored);

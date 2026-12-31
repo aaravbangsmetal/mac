@@ -84,13 +84,15 @@ while (lb.nextLine(alloc)) |maybe| {
    - Spawn the user's installed CLI for the chosen route, wire stdin/stdout/
      stderr pipes, feed stdout bytes into a `LineBuffer`, and write each builder
      result plus `\n` to stdin.
-   - **codex app-server route**: start the process, send
-     `encodeInitialize(alloc, 1)`, wait for the initialize result, optionally
-     `encodeThreadStart`, then per user message `encodeUserTurn(alloc, id,
-     thread_id, text)`. Normalize every stdout line with
-     `codex_protocol.normalizeLine`; remember `threadId` from responses.
-     Map `CliEvent.tool_call` into the engine's safety gate and catalog, and
-     ignore tool output streams (already filtered by the codec).
+   - **codex app-server route**: send `encodeInitialize(alloc, 1)`, wait
+     for the matching successful response, and send
+     `encodeNotification(alloc, "initialized", null)`. Start or resume a
+     thread, then send `encodeUserTurn(alloc, id, thread_id, text)`. Match
+     acknowledgement IDs and terminal notification thread/turn IDs in the
+     transport. `codex_protocol.normalizeLine` ends a turn only when the
+     completion notification reports its terminal status.
+     Tool telemetry can describe actions the server already ran. Only
+     requests for Mac-owned tools can enter the engine gate as new calls.
    - **Claude stream-json route**: send `encodeUserMessage(alloc, text)` + `\n`
      per turn and use `claude_stream.parseLineInto` because one assistant line
      may contain both text and tool-use blocks. Capture the session id from

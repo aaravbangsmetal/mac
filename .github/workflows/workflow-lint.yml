@@ -1,0 +1,44 @@
+name: workflow lint
+
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/**'
+      - '.github/labeler.yml'
+      - '.github/labels.yml'
+      - 'scripts/**'
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/**'
+      - 'scripts/**'
+
+permissions:
+  contents: read
+
+jobs:
+  yaml:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Validate workflow YAML
+        run: |
+          python3 -m pip install --quiet pyyaml
+          python3 - <<'PY'
+          import glob
+          import sys
+          import yaml
+          bad = False
+          for path in sorted(glob.glob('.github/workflows/*.yml')):
+              try:
+                  with open(path, encoding='utf-8') as handle:
+                      data = yaml.safe_load(handle)
+                  if not isinstance(data, dict) or 'jobs' not in data:
+                      print(f'{path}: missing jobs')
+                      bad = True
+              except Exception as error:
+                  print(f'{path}: {error}')
+                  bad = True
+          sys.exit(1 if bad else 0)
+          PY
+          echo "workflows yaml ok"

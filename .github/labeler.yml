@@ -1,0 +1,32 @@
+engine:
+  - changed-files:
+      - any-glob-to-any-file: 'engine/**'
+      - any-glob-to-any-file: 'include/**'
+
+app:
+  - changed-files:
+      - any-glob-to-any-file: 'apps/macos/**'
+
+tools:
+  - changed-files:
+      - any-glob-to-any-file: 'apps/macos/Sources/MacKit/Tools/**'
+
+settings:
+  - changed-files:
+      - any-glob-to-any-file: 'apps/macos/Sources/MacKit/Settings/**'
+      - any-glob-to-any-file: 'apps/macos/Sources/MacKit/Onboarding/**'
+      - any-glob-to-any-file: 'apps/macos/Sources/MacKit/Design/**'
+
+voice:
+  - changed-files:
+      - any-glob-to-any-file: 'apps/macos/Sources/MacKit/Voice/**'
+
+docs:
+  - changed-files:
+      - any-glob-to-any-file: 'docs/**'
+      - any-glob-to-any-file: '*.md'
+
+ci:
+  - changed-files:
+      - any-glob-to-any-file: '.github/**'
+      - any-glob-to-any-file: 'scripts/**'

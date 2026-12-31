@@ -1,0 +1,49 @@
+#!/usr/bin/env python3
+"""Verify that relative markdown links point at files that exist."""
+
+import os
+import re
+import subprocess
+import sys
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+LINK = re.compile(r"!?\[[^\]]*\]\(([^)\s]+)\)")
+FENCE = re.compile(r"```.*?```", re.S)
+
+try:
+    tracked = subprocess.check_output(
+        ["git", "ls-files", "*.md"], cwd=ROOT, text=True
+    ).splitlines()
+except Exception:
+    tracked = []
+for base, _, names in os.walk(ROOT):
+    for name in names:
+        if name.endswith(".md"):
+            path = os.path.relpath(os.path.join(base, name), ROOT)
+            if path not in tracked and not path.startswith((".context", "dist", ".build")):
+                tracked.append(path)
+
+bad = []
+for rel in sorted(set(tracked)):
+    path = os.path.join(ROOT, rel)
+    if not os.path.isfile(path):
+        continue
+    text = FENCE.sub("", open(path, encoding="utf-8").read())
+    for match in LINK.finditer(text):
+        target = match.group(1).strip()
+        if not target or target.startswith(("#", "http://", "https://", "mailto:", "<")):
+            continue
+        if "{{" in target or "..." in target:
+            continue
+        target = target.split("#", 1)[0]
+        if not target:
+            continue
+        resolved = os.path.normpath(os.path.join(os.path.dirname(path), target))
+        if not os.path.exists(resolved):
+            bad.append(f"{rel}: missing link target {target}")
+
+if bad:
+    for line in bad:
+        print(line, file=sys.stderr)
+    sys.exit(1)
+print(f"docs: {len(set(tracked))} files, all relative links resolve")

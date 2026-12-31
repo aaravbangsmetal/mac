@@ -1,0 +1,39 @@
+name: package (dry run)
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Version without the leading v
+        required: true
+        default: '0.1.0'
+      build:
+        description: Build number
+        required: false
+        default: '1'
+
+permissions:
+  contents: read
+
+jobs:
+  package:
+    runs-on: macos-26
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: 0.17.1
+      - name: Check
+        run: scripts/check
+      - name: Package
+        env:
+          MAC_SIGN_IDENTITY: ${{ secrets.MAC_SIGN_IDENTITY }}
+        run: scripts/package "${{ inputs.version }}" "${{ inputs.build }}"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Mac-${{ inputs.version }}-${{ inputs.build }}
+          path: |
+            dist/Mac-*.zip
+            dist/Mac-*.zip.sha256
+          if-no-files-found: error

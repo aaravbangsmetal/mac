@@ -1,0 +1,51 @@
+- name: bug
+  color: d73a4a
+  description: Something in Mac is broken or behaves badly
+- name: enhancement
+  color: a2eeef
+  description: A new capability or improvement
+- name: documentation
+  color: 0075ca
+  description: Docs and guides
+- name: good first issue
+  color: 7057ff
+  description: Good entry point for a new contributor
+- name: help wanted
+  color: 008672
+  description: Maintainers welcome a contributor here
+- name: question
+  color: d876e3
+  description: A question about using or building Mac
+- name: engine
+  color: 0e8a16
+  description: Zig engine and C ABI
+- name: app
+  color: 1d76db
+  description: Native Swift app
+- name: tools
+  color: 5319e7
+  description: macOS accessibility, input, capture and OCR tools
+- name: settings
+  color: fbca04
+  description: Settings, onboarding, design and permissions
+- name: voice
+  color: e99695
+  description: Voice capture and speech
+- name: docs
+  color: 0075ca
+  description: Documentation
+- name: ci
+  color: bfd4f2
+  description: Scripts, workflows and releases
+- name: release
+  color: c5def5
+  description: Release checklist and publishing
+- name: stale
+  color: eeeeee
+  description: Inactive for a while
+- name: pinned
+  color: 000000
+  description: Exempt from stale closing
+- name: security
+  color: b60205
+  description: Security-related

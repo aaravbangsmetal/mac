@@ -258,6 +258,12 @@ const TurnJob = struct {
     cfg_language: []u8,
     cfg_trusted_state: []u8 = &.{},
     cfg_session_id: []u8 = &.{},
+    cfg_cli_command: []u8 = &.{},
+    cfg_cli_protocol: []u8 = &.{},
+    cfg_fallback_provider: []u8 = &.{},
+    cfg_fallback_base_url: []u8 = &.{},
+    cfg_fallback_model: []u8 = &.{},
+    cfg_fallback_api_key: []u8 = &.{},
     conversation: ?*Conversation,
     screen_map: gate.ScreenMap,
     early_opened: std.ArrayList([]u8) = .empty,
@@ -279,6 +285,12 @@ const TurnJob = struct {
             .model = self.cfg_model,
             .api_key = self.cfg_api_key,
             .language = self.cfg_language,
+            .cli_command = self.cfg_cli_command,
+            .cli_protocol = self.cfg_cli_protocol,
+            .fallback_provider = self.cfg_fallback_provider,
+            .fallback_base_url = self.cfg_fallback_base_url,
+            .fallback_model = self.cfg_fallback_model,
+            .fallback_api_key = self.cfg_fallback_api_key,
         };
     }
 };
@@ -321,10 +333,20 @@ pub const Engine = struct {
     cfg_apps: std.ArrayList([]u8) = .empty,
     cfg_trusted_state: []u8 = &.{},
     cfg_session_id: []u8 = &.{},
+    cfg_cli_command: []u8 = &.{},
+    cfg_cli_protocol: []u8 = &.{},
+    cfg_fallback_provider: []u8 = &.{},
+    cfg_fallback_base_url: []u8 = &.{},
+    cfg_fallback_model: []u8 = &.{},
+    cfg_fallback_api_key: []u8 = &.{},
 
     conversation: ?*Conversation = null,
     screen_map: gate.ScreenMap = undefined,
     last_partial: []u8 = &.{},
+    last_partial_utterance: []u8 = &.{},
+    last_partial_revision: ?u64 = null,
+    last_final_utterance: []u8 = &.{},
+    last_final_revision: ?u64 = null,
 
     /// App names already emitted as early `app_open` calls in this generation.
     early_emitted: std.ArrayList([]u8) = .empty,
@@ -423,6 +445,14 @@ pub const Engine = struct {
         freeOwned(self.alloc, &self.cfg_language);
         freeOwned(self.alloc, &self.cfg_trusted_state);
         freeOwned(self.alloc, &self.cfg_session_id);
+        freeOwned(self.alloc, &self.cfg_cli_command);
+        freeOwned(self.alloc, &self.cfg_cli_protocol);
+        freeOwned(self.alloc, &self.cfg_fallback_provider);
+        freeOwned(self.alloc, &self.cfg_fallback_base_url);
+        freeOwned(self.alloc, &self.cfg_fallback_model);
+        freeOwned(self.alloc, &self.cfg_fallback_api_key);
+        freeOwned(self.alloc, &self.last_partial_utterance);
+        freeOwned(self.alloc, &self.last_final_utterance);
         self.mutex.unlock(self.io);
 
         self.http_client.deinit();
@@ -655,8 +685,8 @@ pub const Engine = struct {
             .configure => |cfg| self.handleConfigure(cfg),
             .session_start => self.handleSessionStart(),
             .session_stop => self.handleSessionStop(),
-            .user_partial => |text| self.handleUserPartial(text),
-            .user_final => |final| self.handleUserFinal(final.text),
+            .user_partial => |partial| self.handleUserPartial(partial),
+            .user_final => |final| self.handleUserFinalMessage(final),
             .user_interrupt => self.handleUserInterrupt(),
             .tool_result => |tr| self.handleToolResult(tr),
             .permission_decision => |pd| self.handlePermissionDecision(pd),
@@ -680,6 +710,12 @@ pub const Engine = struct {
         if (cfg.speak) |v| self.cfg_speak = v;
         if (cfg.trusted_state) |v| self.replaceOwned(&self.cfg_trusted_state, v);
         if (cfg.session_id) |v| self.replaceOwned(&self.cfg_session_id, v);
+        if (cfg.cli_command) |v| self.replaceOwned(&self.cfg_cli_command, v);
+        if (cfg.cli_protocol) |v| self.replaceOwned(&self.cfg_cli_protocol, v);
+        if (cfg.fallback_provider) |v| self.replaceOwned(&self.cfg_fallback_provider, v);
+        if (cfg.fallback_base_url) |v| self.replaceOwned(&self.cfg_fallback_base_url, v);
+        if (cfg.fallback_model) |v| self.replaceOwned(&self.cfg_fallback_model, v);
+        if (cfg.fallback_api_key) |v| self.replaceOwned(&self.cfg_fallback_api_key, v);
         if (cfg.apps) |apps| self.replaceAppsLocked(apps);
         if (provider_changed) self.cli_cache.invalidate();
         const ev = protocol.encodeConfigured(
@@ -726,10 +762,28 @@ pub const Engine = struct {
         self.sendStateLocked(null, .idle);
     }
 
-    fn handleUserPartial(self: *Engine, text: []const u8) void {
+    fn handleUserPartial(self: *Engine, partial: protocol.UserPartial) void {
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
         if (self.closed) return;
+        // Stale or duplicate transcript revisions for the same utterance are
+        // dropped before any early action or steering note is considered.
+        if (partial.utterance_id) |uid| {
+            if (uid.len > 0) {
+                const same = std.mem.eql(u8, self.last_partial_utterance, uid);
+                if (same) {
+                    if (self.last_partial_revision) |prev| {
+                        if (partial.utterance_revision) |rev| {
+                            if (rev <= prev) return;
+                        }
+                    }
+                } else {
+                    self.replaceOwned(&self.last_partial_utterance, uid);
+                }
+                self.last_partial_revision = partial.utterance_revision;
+            }
+        }
+        const text = partial.text;
         const copy = self.alloc.dupe(u8, text) catch return;
         if (self.last_partial.len > 0) self.alloc.free(self.last_partial);
         self.last_partial = copy;
@@ -880,6 +934,36 @@ pub const Engine = struct {
             .recent_scroll = recent,
             .early_opened = early,
         });
+    }
+
+    /// Dedupes repeated final boundaries from the same utterance before the
+    /// ordinary final-request handling starts a turn.
+    fn handleUserFinalMessage(self: *Engine, final: protocol.UserFinal) void {
+        if (final.utterance_id) |uid| {
+            if (uid.len > 0) {
+                var duplicate = false;
+                {
+                    self.mutex.lockUncancelable(self.io);
+                    defer self.mutex.unlock(self.io);
+                    if (self.closed) return;
+                    if (std.mem.eql(u8, self.last_final_utterance, uid)) {
+                        if (self.last_final_revision) |prev| {
+                            if (final.utterance_revision) |rev| {
+                                if (rev <= prev) duplicate = true;
+                            } else {
+                                duplicate = true;
+                            }
+                        }
+                    }
+                    if (!duplicate) {
+                        self.replaceOwned(&self.last_final_utterance, uid);
+                        self.last_final_revision = final.utterance_revision;
+                    }
+                }
+                if (duplicate) return;
+            }
+        }
+        self.handleUserFinal(final.text);
     }
 
     fn handleUserFinal(self: *Engine, text: []const u8) void {
@@ -1171,6 +1255,18 @@ pub const Engine = struct {
         errdefer self.alloc.free(trusted_copy);
         const sid_copy = try self.alloc.dupe(u8, self.cfg_session_id);
         errdefer self.alloc.free(sid_copy);
+        const cli_command_copy = try self.alloc.dupe(u8, self.cfg_cli_command);
+        errdefer self.alloc.free(cli_command_copy);
+        const cli_protocol_copy = try self.alloc.dupe(u8, self.cfg_cli_protocol);
+        errdefer self.alloc.free(cli_protocol_copy);
+        const fallback_provider_copy = try self.alloc.dupe(u8, self.cfg_fallback_provider);
+        errdefer self.alloc.free(fallback_provider_copy);
+        const fallback_base_copy = try self.alloc.dupe(u8, self.cfg_fallback_base_url);
+        errdefer self.alloc.free(fallback_base_copy);
+        const fallback_model_copy = try self.alloc.dupe(u8, self.cfg_fallback_model);
+        errdefer self.alloc.free(fallback_model_copy);
+        const fallback_key_copy = try self.alloc.dupe(u8, self.cfg_fallback_api_key);
+        errdefer self.alloc.free(fallback_key_copy);
 
         var early_list: std.ArrayList([]u8) = .empty;
         errdefer {
@@ -1234,6 +1330,12 @@ pub const Engine = struct {
             .cfg_language = lang_copy,
             .cfg_trusted_state = trusted_copy,
             .cfg_session_id = sid_copy,
+            .cfg_cli_command = cli_command_copy,
+            .cfg_cli_protocol = cli_protocol_copy,
+            .cfg_fallback_provider = fallback_provider_copy,
+            .cfg_fallback_base_url = fallback_base_copy,
+            .cfg_fallback_model = fallback_model_copy,
+            .cfg_fallback_api_key = fallback_key_copy,
             .conversation = conv,
             .screen_map = map_copy,
             .early_opened = early_list,
@@ -1330,6 +1432,12 @@ fn cleanupTurnJob(job: *TurnJob) void {
     freeOwned(alloc, &job.cfg_language);
     freeOwned(alloc, &job.cfg_trusted_state);
     freeOwned(alloc, &job.cfg_session_id);
+    freeOwned(alloc, &job.cfg_cli_command);
+    freeOwned(alloc, &job.cfg_cli_protocol);
+    freeOwned(alloc, &job.cfg_fallback_provider);
+    freeOwned(alloc, &job.cfg_fallback_base_url);
+    freeOwned(alloc, &job.cfg_fallback_model);
+    freeOwned(alloc, &job.cfg_fallback_api_key);
     for (job.early_opened.items) |name| alloc.free(name);
     job.early_opened.deinit(alloc);
     if (job.local_steps) |steps| {

@@ -512,25 +512,22 @@ public final class SettingsStore {
             "speak": speakAnswers,
         ]
         let trimmedCommand = cliCommand.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !trimmedCommand.isEmpty {
-            message["cli_command"] = trimmedCommand
-        }
-        if !cliProtocol.isEmpty {
-            message["cli_protocol"] = cliProtocol
-        }
         let trimmedFallback = fallbackProvider.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !trimmedFallback.isEmpty {
-            message["fallback_provider"] = trimmedFallback
-            message["fallback_model"] = fallbackModel
-            let fallbackProfile = profile(for: trimmedFallback)
-            let fallbackBase = fallbackProfile.baseURL.isEmpty
+        let fallbackProfile = profile(for: trimmedFallback)
+        let fallbackBase = trimmedFallback.isEmpty
+            ? ""
+            : (fallbackProfile.baseURL.isEmpty
                 ? Self.defaultBaseURL(for: trimmedFallback)
-                : fallbackProfile.baseURL
-            if !fallbackBase.isEmpty {
-                message["fallback_base_url"] = fallbackBase
-            }
-            message["fallback_api_key"] = apiKey(for: trimmedFallback) ?? ""
-        }
+                : fallbackProfile.baseURL)
+        // Always include the optional route fields: an omitted field keeps
+        // the engine's previous value, while an empty string clears it. This
+        // is what lets removing a CLI override or fallback take effect.
+        message["cli_command"] = trimmedCommand
+        message["cli_protocol"] = cliProtocol
+        message["fallback_provider"] = trimmedFallback
+        message["fallback_model"] = trimmedFallback.isEmpty ? "" : fallbackModel
+        message["fallback_base_url"] = fallbackBase
+        message["fallback_api_key"] = trimmedFallback.isEmpty ? "" : (apiKey(for: trimmedFallback) ?? "")
         return message
     }
 

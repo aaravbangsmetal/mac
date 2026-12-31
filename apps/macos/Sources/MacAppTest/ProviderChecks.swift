@@ -200,9 +200,15 @@ enum ProviderChecks {
             let plain = store.configureMessage()
             try expectEqual(
                 Set(plain.keys),
-                Set(["type", "provider", "base_url", "model", "api_key", "language", "speak"]),
+                Set([
+                    "type", "provider", "base_url", "model", "api_key", "language", "speak",
+                    "cli_command", "cli_protocol", "fallback_provider", "fallback_model",
+                    "fallback_base_url", "fallback_api_key",
+                ]),
                 "plain configure fields"
             )
+            try expectEqual(plain["cli_command"] as? String, "", "no cli_command override clears")
+            try expectEqual(plain["fallback_provider"] as? String, "", "no fallback clears")
 
             // Fallback adds its own endpoint, model and key, never the primary key.
             try expect(store.saveKey("primary-placeholder"), "save primary key")
@@ -238,9 +244,9 @@ enum ProviderChecks {
             store.provider = "cursor"
             store.providerDidChange(from: "anthropic", to: "cursor")
             let cliPlain = store.configureMessage()
-            try expect(cliPlain["cli_command"] == nil, "no cli_command without override")
-            try expect(cliPlain["cli_protocol"] == nil, "no cli_protocol without override")
-            try expect(cliPlain["fallback_provider"] == nil, "no fallback without configuration")
+            try expectEqual(cliPlain["cli_command"] as? String, "", "empty cli_command clears override")
+            try expectEqual(cliPlain["cli_protocol"] as? String, "", "empty cli_protocol clears override")
+            try expectEqual(cliPlain["fallback_provider"] as? String, "", "empty fallback clears old fallback")
             store.cliCommand = "/opt/cursor-agent"
             store.cliProtocol = "acp"
             let cliOverridden = store.configureMessage()

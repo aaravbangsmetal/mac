@@ -64,6 +64,25 @@ pub const Configure = struct {
     /// Optional app-supplied state snapshot for the prompt, treated as data.
     trusted_state: ?[]const u8 = null,
     session_id: ?[]const u8 = null,
+    /// Optional CLI executable override for CLI routes (empty clears).
+    cli_command: ?[]const u8 = null,
+    /// Optional CLI protocol override: "app-server", "stream-json" or "acp".
+    cli_protocol: ?[]const u8 = null,
+    /// Optional user-configured fallback route (empty clears each field).
+    fallback_provider: ?[]const u8 = null,
+    fallback_base_url: ?[]const u8 = null,
+    fallback_model: ?[]const u8 = null,
+    fallback_api_key: ?[]const u8 = null,
+};
+
+pub const UserPartial = struct {
+    text: []const u8,
+    session_id: ?[]const u8 = null,
+    turn: ?u64 = null,
+    utterance_revision: ?u64 = null,
+    utterance_id: ?[]const u8 = null,
+    stable_prefix: ?[]const u8 = null,
+    final: ?bool = null,
 };
 
 pub const UserFinal = struct {
@@ -73,6 +92,8 @@ pub const UserFinal = struct {
     turn: ?u64 = null,
     utterance_revision: ?u64 = null,
     utterance_id: ?[]const u8 = null,
+    stable_prefix: ?[]const u8 = null,
+    final: ?bool = null,
 };
 
 pub const ToolResult = struct {
@@ -110,7 +131,7 @@ pub const Inbound = union(enum) {
     configure: Configure,
     session_start,
     session_stop,
-    user_partial: []const u8,
+    user_partial: UserPartial,
     user_final: UserFinal,
     user_interrupt,
     tool_result: ToolResult,
@@ -146,13 +167,27 @@ pub fn parseInbound(arena: Allocator, bytes: []const u8) error{OutOfMemory}!?Inb
         out.apps = stringArrayField(arena, obj, "apps") catch return error.OutOfMemory;
         out.trusted_state = stringField(obj, "trusted_state");
         out.session_id = stringField(obj, "session_id");
+        out.cli_command = stringField(obj, "cli_command");
+        out.cli_protocol = stringField(obj, "cli_protocol");
+        out.fallback_provider = stringField(obj, "fallback_provider");
+        out.fallback_base_url = stringField(obj, "fallback_base_url");
+        out.fallback_model = stringField(obj, "fallback_model");
+        out.fallback_api_key = stringField(obj, "fallback_api_key");
         return .{ .configure = out };
     }
     if (std.mem.eql(u8, typ, "session.start")) return .session_start;
     if (std.mem.eql(u8, typ, "session.stop")) return .session_stop;
     if (std.mem.eql(u8, typ, "user.partial")) {
         const text = stringField(obj, "text") orelse return null;
-        return .{ .user_partial = text };
+        return .{ .user_partial = .{
+            .text = text,
+            .session_id = stringField(obj, "session_id"),
+            .turn = uintField(obj, "turn"),
+            .utterance_revision = uintField(obj, "revision") orelse uintField(obj, "utterance_revision"),
+            .utterance_id = stringField(obj, "utterance_id"),
+            .stable_prefix = stringField(obj, "stable_prefix"),
+            .final = boolField(obj, "final"),
+        } };
     }
     if (std.mem.eql(u8, typ, "user.final")) {
         const text = stringField(obj, "text") orelse return null;
@@ -162,8 +197,10 @@ pub fn parseInbound(arena: Allocator, bytes: []const u8) error{OutOfMemory}!?Inb
             .source = source,
             .session_id = stringField(obj, "session_id"),
             .turn = uintField(obj, "turn"),
-            .utterance_revision = uintField(obj, "utterance_revision"),
+            .utterance_revision = uintField(obj, "revision") orelse uintField(obj, "utterance_revision"),
             .utterance_id = stringField(obj, "utterance_id"),
+            .stable_prefix = stringField(obj, "stable_prefix"),
+            .final = boolField(obj, "final"),
         } };
     }
     if (std.mem.eql(u8, typ, "user.interrupt")) return .user_interrupt;
@@ -542,7 +579,7 @@ test "parse user.final, partial, interrupt, session and unknown" {
     try std.testing.expectEqualStrings("typed", typed.user_final.source);
 
     const partial = (try parseInbound(a, "{\"type\":\"user.partial\",\"text\":\"open the\"}")).?;
-    try std.testing.expectEqualStrings("open the", partial.user_partial);
+    try std.testing.expectEqualStrings("open the", partial.user_partial.text);
 
     const intr = (try parseInbound(a, "{\"type\":\"user.interrupt\"}")).?;
     try std.testing.expect(intr == .user_interrupt);
@@ -662,6 +699,10 @@ test "compatibility: old-format messages decode without new fields" {
     try std.testing.expect(fin.turn == null);
     try std.testing.expect(fin.utterance_revision == null);
     try std.testing.expect(fin.session_id == null);
+    try std.testing.expect(fin.stable_prefix == null);
+    try std.testing.expect(fin.final == null);
+    try std.testing.expect(cfg.cli_command == null);
+    try std.testing.expect(cfg.fallback_provider == null);
 
     const tr = (try parseInbound(a, "{\"type\":\"tool.result\",\"id\":\"call_1\",\"ok\":true,\"output\":{\"changed\":true}}")).?.tool_result;
     try std.testing.expect(tr.turn == null);
@@ -687,12 +728,37 @@ test "parse new task, target and effect fields" {
     try std.testing.expectEqualStrings("front: Notes", cfg.trusted_state.?);
     try std.testing.expectEqualStrings("s1", cfg.session_id.?);
 
+    const routed = (try parseInbound(a,
+        \\{"type":"configure","cli_command":"/opt/cursor-agent","cli_protocol":"acp","fallback_provider":"gemini","fallback_base_url":"https://g.example/v1","fallback_model":"gm","fallback_api_key":"fk"}
+    )).?.configure;
+    try std.testing.expectEqualStrings("/opt/cursor-agent", routed.cli_command.?);
+    try std.testing.expectEqualStrings("acp", routed.cli_protocol.?);
+    try std.testing.expectEqualStrings("gemini", routed.fallback_provider.?);
+    try std.testing.expectEqualStrings("https://g.example/v1", routed.fallback_base_url.?);
+    try std.testing.expectEqualStrings("gm", routed.fallback_model.?);
+    try std.testing.expectEqualStrings("fk", routed.fallback_api_key.?);
+
     const fin = (try parseInbound(a,
-        \\{"type":"user.final","text":"do it","session_id":"s1","turn":3,"utterance_revision":2,"utterance_id":"u9"}
+        \\{"type":"user.final","text":"do it","session_id":"s1","turn":3,"utterance_revision":2,"utterance_id":"u9","stable_prefix":"do","final":true}
     )).?.user_final;
     try std.testing.expectEqual(@as(u64, 3), fin.turn.?);
     try std.testing.expectEqual(@as(u64, 2), fin.utterance_revision.?);
     try std.testing.expectEqualStrings("u9", fin.utterance_id.?);
+    try std.testing.expectEqualStrings("do", fin.stable_prefix.?);
+    try std.testing.expectEqual(true, fin.final.?);
+
+    // Swift voice routing sends `revision`; old senders may use `utterance_revision`.
+    const rev_final = (try parseInbound(a,
+        \\{"type":"user.final","text":"go","utterance_id":"u10","revision":4,"stable_prefix":"g","final":true}
+    )).?.user_final;
+    try std.testing.expectEqual(@as(u64, 4), rev_final.utterance_revision.?);
+    const rev_partial = (try parseInbound(a,
+        \\{"type":"user.partial","text":"go th","utterance_id":"u10","revision":3,"stable_prefix":"go","final":false}
+    )).?.user_partial;
+    try std.testing.expectEqual(@as(u64, 3), rev_partial.utterance_revision.?);
+    try std.testing.expectEqualStrings("u10", rev_partial.utterance_id.?);
+    try std.testing.expectEqualStrings("go", rev_partial.stable_prefix.?);
+    try std.testing.expectEqual(false, rev_partial.final.?);
 
     const tr = (try parseInbound(a,
         \\{"type":"tool.result","id":"call_2","ok":true,"output":{"changed":true},"session_id":"s1","turn":4,"action_id":"call_2","observation_id":"call_1","confirmation_id":"call_2","target_token":"tok_1","effect":{"dispatch":"sent","status":"verified","evidence":"ax_value","changed":true}}

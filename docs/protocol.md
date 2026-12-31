@@ -9,10 +9,16 @@ Unknown message types are ignored. Unknown fields are ignored. All IDs are opaqu
 ### `configure`
 
 ```json
-{"type":"configure","provider":"openai","base_url":"https://api.openai.com/v1","model":"gpt-4.1-mini","api_key":"sk-...","language":"en","speak":false,"apps":["Notes","Safari"],"trusted_state":"Frontmost: Notes — Draft","session_id":"s_1"}
+{"type":"configure","provider":"openai","base_url":"https://api.openai.com/v1","model":"gpt-4.1-mini","api_key":"sk-...","language":"en","speak":false,"apps":["Notes","Safari"],"trusted_state":"Frontmost: Notes — Draft","session_id":"s_1","cli_command":"/opt/cursor-agent","cli_protocol":"acp","fallback_provider":"gemini","fallback_base_url":"https://generativelanguage.googleapis.com/v1beta","fallback_model":"gemini-2.5-flash","fallback_api_key":"..."}
 ```
 
-All fields except `type` are optional. Omitted fields keep their current value; an empty string clears a field. `provider` is one of `openai` (any OpenAI-compatible chat-completions endpoint), `anthropic`, `mock` (deterministic local provider for tests; no network), or the CLI routes `codex`, `claude` and `opencode` (the user's installed CLI, no key or model needed). `base_url` must be `https://` except for loopback (`http://127.0.0.1`, `http://localhost`). The engine acknowledges with `configured`.
+All fields except `type` are optional. Omitted fields keep their current value; an empty string clears a field. `provider` is one of `openai` (any OpenAI-compatible chat-completions endpoint), `anthropic`, `gemini`, `grok`, `mock` (deterministic local provider for tests; no network), or a CLI route (`codex`, `claude`, `opencode`, `cursor`, `kiro`, `antigravity`, `pi`, `freebuff`; the user's installed CLI, no key or model needed). `base_url` must be `https://` except for loopback (`http://127.0.0.1`, `http://localhost`). The engine acknowledges with `configured` and a `route.ready` event carrying the route's requirements and capabilities.
+
+Optional route fields for CLI overrides and a user-configured fallback:
+
+- `cli_command`: single-token executable override for CLI routes; empty clears it.
+- `cli_protocol`: `app-server`, `stream-json` or `acp`; empty clears it.
+- `fallback_provider`, `fallback_base_url`, `fallback_model`, `fallback_api_key`: a fallback route used only when the primary fails before emitting any output; empty clears a field. The app sends all of these on every configure message so removing an override or fallback takes effect.
 
 Additive fields for local routing and contextual state:
 
@@ -44,7 +50,7 @@ Cancels any active turn, clears the conversation and screen context, and emits `
 {"type":"user.partial","text":"open the"}
 ```
 
-Latest partial transcript. Stored for steering; does not start a model call. Partials starting with a correction cue (`actually`, `instead`, `wait, actually`, …) suppress early actions.
+Latest partial transcript. Stored for steering; does not start a model call. Partials starting with a correction cue (`actually`, `instead`, `wait, actually`, …) suppress early actions. Optional additive fields: `utterance_id` (string), `revision` (or `utterance_revision`; non-negative integer), `stable_prefix` (string) and `final` (boolean). The engine ignores a stale revision for the same `utterance_id`.
 
 ### `user.final`
 
@@ -52,7 +58,7 @@ Latest partial transcript. Stored for steering; does not start a model call. Par
 {"type":"user.final","text":"open Notes and write hello","source":"voice"}
 ```
 
-`source` is `voice` or `typed`. Optional additive correlation fields: `session_id` (string), `turn` (non-negative integer), `utterance_revision` (non-negative integer) and `utterance_id` (string); older senders may omit them.
+`source` is `voice` or `typed`. Optional additive correlation fields: `session_id` (string), `turn` (non-negative integer), `utterance_revision` or `revision` (non-negative integer), `utterance_id` (string), `stable_prefix` (string) and `final` (boolean); older senders may omit them. A repeated final for the same `utterance_id` at the same or an older revision is ignored.
 
 The final text is classified before acting:
 
@@ -218,7 +224,7 @@ Every tool call carries `name` and an `arguments` object. The engine defines the
 
 | Tool | Arguments | Result (`output`) |
 |---|---|---|
-| `screen_read` | `{"app"?: string, "title"?: string}` | `{"app": string, "title": string, "elements": [{"id": 1, "role": "AXButton", "title": "Send", "value": "", "x": 10, "y": 20, "w": 80, "h": 24}], "text": string}` |
+| `screen_read` | `{"app"?: string, "title"?: string}` | `{"app": string, "title": string, "window_identity": string, "target_token": string, "focused"?: n, "elements": [{"id": 1, "role": "AXButton", "title": "Send", "value": "", "current_value": "", "actions": [string], "x": 10, "y": 20, "w": 80, "h": 24, "state": string, "selected"?: bool, "expanded"?: bool, "checked"?: bool}], "text": string}` |
 | `screen_shot` | `{"region"?: {"x": n, "y": n, "w": n, "h": n}}` | `{"width": n, "height": n, "scale": n, "mime": "image/jpeg", "image_base64": "..."}` |
 | `screen_recall` | `{"query": string}` | `{"text": string}` |
 | `screen_zoom` | `{"x": n, "y": n, "w": n, "h": n, "zoom"?: 1\|2\|3\|4}` | `{"width": n, "height": n, "scale": n, "mime": "image/jpeg", "image_base64": "...", "origin": {"x": n, "y": n}}` |
@@ -234,7 +240,7 @@ Every tool call carries `name` and an `arguments` object. The engine defines the
 | `ui_keys` | `{"keys": "cmd+s"}` | `{"changed": bool}` |
 | `ui_focus` | `{"target": "#3"}` | `{"focused": bool}` |
 | `ui_set_value` | `{"target": "#3", "value": string}` | `{"changed": bool}` |
-| `ui_scroll` | `{"direction": "up"\|"down"\|"left"\|"right", "amount"?: n}` | `{"changed": bool}` |
+| `ui_scroll` | `{"direction": "up"\|"down"\|"left"\|"right", "amount"?: n, "target"?: "#3"}` | `{"changed": bool, "targeted"?: true, "verified"?: bool}` |
 | `ui_move` | `{"x": n, "y": n}` | `{"moved": bool}` |
 | `wait` | `{"ms"?: n, "timeout_ms"?: n, "poll_ms"?: n, "expect_text"?: string, "gone_text"?: string, "expect_role"?: string, "expect_title"?: string, "expect_focus"?: string, "field"?: "#N", "value"?: string, "expect_window"?: string, "expect_app"?: string, "stable_ms"?: n, "region"?: {"x": n, "y": n, "w": n, "h": n}}` | `{"status": "satisfied"\|"timed_out"\|"target_changed"\|"cancelled"\|"unavailable", "waited_ms": n, "matched"?: bool}` |
 | `cursor_point` | `{"x": n, "y": n, "label"?: string}` | `{"pointed": true}` |
@@ -251,8 +257,8 @@ Every tool call carries `name` and an `arguments` object. The engine defines the
 | `browser_scroll` | `{"dx"?: n, "dy"?: n}` | same observation shape as `browser_click` |
 | `browser_wait` | `{"timeout_ms"?: n, "expect_text"?: string, "gone_text"?: string, "expect_url_contains"?: string, "stable_ms"?: n}` | `{"status": "satisfied"\|"timed_out"\|"page_changed"\|"cancelled", "waited_ms": n, "tabId"?: n, "documentId"?: string, "snapshotId"?: n, "url"?: string}` |
 | `browser_status` | `{}` | `{"hostRegistered": bool, "hostRunning": bool, "connected": bool, "activePage": bool, "version"?: string, "error"?: string}` |
-| `browser_tabs` | `{}` | `{"text": string, "tabs": [{"app": string, "window": string, "title": string, "selected": bool}]}` |
-| `browser_tab_select` | `{"app"?: string, "title": string}` | `{"selected": bool, "verified": bool, "tabId"?: n, "documentId"?: string, "snapshotId"?: n}` |
+| `browser_tabs` | `{}` | `{"text": string, "tabs": [{"ref": string, "app": string, "window": string, "title": string, "selected": bool}]}` |
+| `browser_tab_select` | `{"ref"?: string, "title"?: string, "app"?: string, "window"?: string}` | `{"selected": bool, "verified": bool, "tabId"?: n, "documentId"?: string, "snapshotId"?: n}` |
 | `skills_list` | `{}` | `{"text": string, "skills": [{"name": string, "summary": string, "steps": [{"op": string, "label": string, "arguments": {..}, "expect"?: string}]}]}` |
 | `skills_get` | `{"name": string}` | `{"found": bool, "name": string, "summary": string, "parameters": [string], "steps": [{"op": string, "label": string, "arguments": {..}, "expect"?: string}], "text": string}` |
 | `skills_run` | `{"name": string, "parameters"?: object}` | Engine-interpreted: runs the saved skill stepwise through the gate, never forwarded to the app as a raw tool call. |

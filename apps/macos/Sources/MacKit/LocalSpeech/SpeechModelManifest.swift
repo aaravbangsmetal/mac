@@ -20,6 +20,42 @@ public struct SpeechModelPack: Codable, Equatable, Identifiable, Sendable {
     public var downloadURL: URL
     public var license: String?
 
+    /// Optional local runner contract. A pack without a runtime installs and
+    /// verifies files only and cannot be selected for streaming.
+    public var runtime: String?
+    /// Relative path inside the pack directory to the executable runner.
+    public var runner: String?
+    /// Fixed arguments passed to the runner before its environment contract.
+    public var runnerArgs: [String]?
+    /// Preferred PCM sample rate for the runner. Nil means 16 kHz.
+    public var sampleRate: Int?
+    /// Wire protocol spoken on stdin/stdout. Only `jsonl` is supported.
+    public var wireProtocol: String?
+
+    /// Default runner input rate when `sample_rate` is absent.
+    public static let defaultSampleRate = 16000
+    public static let minimumSampleRate = 8000
+    public static let maximumSampleRate = 96000
+    public static let maximumRunnerArguments = 32
+    public static let maximumRunnerArgumentLength = 256
+    public static let supportedWireProtocol = "jsonl"
+
+    enum CodingKeys: String, CodingKey {
+        case id
+        case name
+        case version
+        case language
+        case approxBytes
+        case sha256
+        case downloadURL
+        case license
+        case runtime
+        case runner
+        case runnerArgs = "runner_args"
+        case sampleRate = "sample_rate"
+        case wireProtocol = "protocol"
+    }
+
     public init(
         id: String,
         name: String,
@@ -28,7 +64,12 @@ public struct SpeechModelPack: Codable, Equatable, Identifiable, Sendable {
         approxBytes: Int64,
         sha256: String,
         downloadURL: URL,
-        license: String? = nil
+        license: String? = nil,
+        runtime: String? = nil,
+        runner: String? = nil,
+        runnerArgs: [String]? = nil,
+        sampleRate: Int? = nil,
+        wireProtocol: String? = nil
     ) {
         self.id = id
         self.name = name
@@ -38,6 +79,65 @@ public struct SpeechModelPack: Codable, Equatable, Identifiable, Sendable {
         self.sha256 = sha256
         self.downloadURL = downloadURL
         self.license = license
+        self.runtime = runtime
+        self.runner = runner
+        self.runnerArgs = runnerArgs
+        self.sampleRate = sampleRate
+        self.wireProtocol = wireProtocol
+    }
+
+    /// True when the manifest declares everything needed to run the pack.
+    public var supportsStreaming: Bool {
+        runtime == "command" && runner != nil && (wireProtocol ?? Self.supportedWireProtocol) == Self.supportedWireProtocol
+    }
+
+    /// Effective runner sample rate, defaulting to 16 kHz.
+    public var effectiveSampleRate: Int {
+        sampleRate ?? Self.defaultSampleRate
+    }
+
+    /// A runner path stays inside its pack directory: relative, bounded and
+    /// made of plain path components with no traversal or hidden escapes.
+    public static func isValidRunnerPath(_ path: String) -> Bool {
+        guard !path.isEmpty, path.count <= 160 else { return false }
+        guard !path.hasPrefix("/"), !path.hasPrefix("~"), !path.contains("\\"), !path.contains("\0") else { return false }
+        let components = path.split(separator: "/", omittingEmptySubsequences: false)
+        guard !components.isEmpty else { return false }
+        for component in components {
+            guard !component.isEmpty, component != ".", component != ".." else { return false }
+            for scalar in component.unicodeScalars {
+                switch scalar.value {
+                case 48...57, 65...90, 97...122, 45, 46, 95:
+                    continue
+                default:
+                    return false
+                }
+            }
+        }
+        return true
+    }
+
+    private func validateRunnerFields() throws {
+        let hasAnyRunnerField = runtime != nil || runner != nil || runnerArgs != nil || sampleRate != nil || wireProtocol != nil
+        guard hasAnyRunnerField else { return }
+        guard runtime == "command" else { throw SpeechModelError.invalidPack }
+        guard let runner, Self.isValidRunnerPath(runner) else { throw SpeechModelError.invalidPack }
+        if let runnerArgs {
+            guard runnerArgs.count <= Self.maximumRunnerArguments else { throw SpeechModelError.invalidPack }
+            for argument in runnerArgs {
+                guard argument.count <= Self.maximumRunnerArgumentLength, !argument.contains("\0") else {
+                    throw SpeechModelError.invalidPack
+                }
+            }
+        }
+        if let sampleRate {
+            guard (Self.minimumSampleRate...Self.maximumSampleRate).contains(sampleRate) else {
+                throw SpeechModelError.invalidPack
+            }
+        }
+        guard (wireProtocol ?? Self.supportedWireProtocol) == Self.supportedWireProtocol else {
+            throw SpeechModelError.invalidPack
+        }
     }
 
     /// Letters, digits, `-` and `_` only, non-empty and bounded in length.
@@ -90,6 +190,7 @@ public struct SpeechModelPack: Codable, Equatable, Identifiable, Sendable {
         guard Self.isValidSHA256(sha256) else { throw SpeechModelError.invalidPack }
         guard approxBytes >= 0, approxBytes <= Self.maxApproxBytes else { throw SpeechModelError.invalidPack }
         guard Self.isValidDownloadURL(downloadURL) else { throw SpeechModelError.invalidPack }
+        try validateRunnerFields()
     }
 }
 

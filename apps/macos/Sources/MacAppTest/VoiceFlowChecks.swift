@@ -16,6 +16,7 @@ enum VoiceFlowChecks {
         registerAudioLevelChecks()
         registerInstantCommandChecks()
         registerControllerChecks()
+        registerUnifiedPipelineChecks()
     }
 
     // MARK: - VAD
@@ -574,17 +575,16 @@ enum VoiceFlowChecks {
 
     @MainActor
     private static func registerControllerChecks() {
-        check("voice.controller routes explicit session transcripts to the engine") {
-            let controller = VoiceFlowController(
-                vadConfig: VADConfig(sampleRate: 48_000),
-                transcriptMode: .engineRouted
-            )
+        check("voice.controller uses one unified transcript pipeline") {
+            let controller = VoiceFlowController(vadConfig: VADConfig(sampleRate: 48_000))
             var partials: [String] = []
             var finals: [String] = []
             var commands: [InstantCommand] = []
+            var events: [VoiceTranscriptEvent] = []
             controller.onPartial = { partials.append($0) }
             controller.onFinal = { finals.append($0) }
             controller.onCommand = { commands.append($0) }
+            controller.onTranscript = { events.append($0) }
 
             let samples = sineFrame(frequency: 440, amplitude: 0.15, sampleRate: 48_000, count: 960)
             for frame in 0..<11 {
@@ -593,21 +593,26 @@ enum VoiceFlowChecks {
             try expect(controller.currentLevel > 0, "capture frames update the meter")
             try expect(controller.isSpeaking, "VAD uses the capture sample rate")
 
-            controller.processPartial("open Calculator", at: 250)
-            controller.processPartial("open  Calculator", at: 5_500)
-            try expectEqual(partials, ["open Calculator"], "repeated partials are deduplicated")
-            try expect(finals.isEmpty, "only the recognizer final starts an engine turn")
-
-            controller.processFinal("Open Calculator.")
-            controller.processFinal("  ")
+            controller.processPartial("scroll down", at: 250)
+            try expectEqual(partials, ["scroll down"], "partial forwarded once")
+            try expectEqual(commands, [.scroll(direction: .down)], "instant command parsed by the one pipeline")
+            controller.processPartial("scroll down", at: 300)
+            try expectEqual(partials, ["scroll down"], "unchanged partial is deduplicated")
             controller.processFinal("Scroll down.")
-            try expectEqual(finals, ["Open Calculator.", "Scroll down."], "commands reach the engine as text")
-            try expect(commands.isEmpty, "local commands are bypassed")
+            try expectEqual(commands, [.scroll(direction: .down)], "final does not repeat the command")
+            try expect(finals.isEmpty, "instant commands never reach the engine")
+            try expectEqual(events.filter { $0.isFinal }.count, 0, "instant commands do not emit engine finals")
 
-            controller.processPartial("scroll down", at: 6_000)
+            controller.processPartial("what is on my screen", at: 1_000)
+            try expectEqual(partials.last, "what is on my screen", "plain request partial")
+            controller.processFinal("What is on my screen?")
+            try expectEqual(finals, ["What is on my screen?"], "plain request final once")
+            try expectEqual(events.filter { $0.isFinal }.count, 1, "one final boundary event")
+            try expectEqual(events.last?.utteranceID, events.dropLast().last?.utteranceID, "partial and final share an utterance ID")
+
             controller.reset()
             controller.processPartial("scroll down", at: 0)
-            try expectEqual(partials, ["open Calculator", "scroll down", "scroll down"], "reset discards partial history")
+            try expectEqual(commands.filter { $0 == .scroll(direction: .down) }.count, 2, "reset allows the same command in a new session")
             try expectEqual(controller.currentLevel, 0, "reset clears the meter")
         }
 
@@ -914,10 +919,10 @@ enum VoiceFlowChecks {
             controller.onWake = { wakes += 1 }
             controller.onFinal = { finals.append($0) }
 
-            controller.notePlayback(level: 0.9, at: 0)
             controller.processPartial("hey mac open Safari", at: 0)
             try expectEqual(wakes, 1, "woke on the partial")
             try expect(controller.isAwake, "awake while addressing")
+            controller.notePlayback(level: 0.9, at: 0)
             controller.reset()
             try expect(!controller.isAwake, "reset returns to wake-required mode")
             try expect(!controller.echoGuard.isPlayingBack(at: 50), "reset clears playback tracking")
@@ -929,6 +934,201 @@ enum VoiceFlowChecks {
             try expectEqual(wakes, 2, "wake works again after reset")
             controller.processFinal("hey mac tell me a joke")
             try expectEqual(finals, ["tell me a joke"], "final after reset")
+        }
+    }
+
+    // MARK: - Unified pipeline checks
+
+    @MainActor
+    private static func registerUnifiedPipelineChecks() {
+        check("voice.unified silence commit merges late recognizer final") {
+            let controller = VoiceFlowController()
+            var finals: [String] = []
+            var events: [VoiceTranscriptEvent] = []
+            controller.onFinal = { finals.append($0) }
+            controller.onTranscript = { events.append($0) }
+
+            controller.processPartial("what time is it", at: 0)
+            controller.processPartial("what time is it", at: 450)
+            try expectEqual(finals, ["what time is it"], "silence endpoint commits one final")
+            let partial = events.first { !$0.isFinal }
+            let final = events.first { $0.isFinal }
+            try expectEqual(partial?.utteranceID, final?.utteranceID, "commit keeps the utterance ID")
+            try expect((final?.revision ?? 0) > (partial?.revision ?? 0), "final revision follows partial revision")
+            try expectEqual(final?.stablePrefix, "what time is it", "final carries the full stable prefix")
+
+            controller.processFinal("what time is it", at: 470)
+            controller.processFinal("What time is it?", at: 490)
+            controller.processFinal("what time is it please", at: 520)
+            try expectEqual(finals.count, 1, "late final and its punctuation/extension are ignored")
+            try expectEqual(events.filter { $0.isFinal }.count, 1, "only one final boundary emitted")
+
+            controller.processPartial("what time is it", at: 600)
+            try expectEqual(finals.count, 1, "late partial of a committed utterance is ignored")
+        }
+
+        check("voice.unified stable partial revisions suppress wild rewrites") {
+            let controller = VoiceFlowController()
+            var partials: [String] = []
+            var events: [VoiceTranscriptEvent] = []
+            controller.onPartial = { partials.append($0) }
+            controller.onTranscript = { events.append($0) }
+
+            controller.processPartial("open the settings", at: 0)
+            try expectEqual(partials, ["open the settings"], "first partial emitted")
+            try expectEqual(controller.partialRevision, 1, "first revision")
+            try expectEqual(controller.stablePrefix, "", "first partial has no proven stable prefix")
+
+            controller.processPartial("open the settings and save", at: 300)
+            try expectEqual(partials.count, 2, "pure extension emitted")
+            try expectEqual(controller.partialRevision, 2, "revision increments on emission")
+            try expectEqual(controller.stablePrefix, "open the settings", "stable prefix grows with the extension")
+
+            controller.processPartial("open the sett", at: 350)
+            try expectEqual(partials.count, 2, "shrink without silence is suppressed")
+            controller.processPartial("open the set", at: 400)
+            try expectEqual(partials.count, 2, "repeated wild revision is still suppressed")
+
+            controller.processPartial("open the settings again", at: 700)
+            try expectEqual(partials.count, 3, "revision after a pause is emitted")
+            try expectEqual(controller.partialRevision, 3, "revision counter increments")
+            try expect(events.count == 3, "one event per emitted partial")
+            try expect(events.allSatisfy { $0.kind == .partial }, "no final without a boundary")
+        }
+
+        check("voice.unified wake gating and side conversation") {
+            let prefs = VoicePreferences(ignoreSideConversation: true)
+            let controller = VoiceFlowController(
+                alwaysListening: !prefs.requiresWake,
+                ignoresSideConversation: prefs.ignoreSideConversation
+            )
+            var wakes = 0
+            var partials: [String] = []
+            var finals: [String] = []
+            var commands: [InstantCommand] = []
+            controller.onWake = { wakes += 1 }
+            controller.onPartial = { partials.append($0) }
+            controller.onFinal = { finals.append($0) }
+            controller.onCommand = { commands.append($0) }
+            try expect(!controller.isAwake, "side-conversation mode needs the wake phrase")
+
+            controller.processPartial("what time is it", at: 0)
+            try expect(partials.isEmpty, "background speech is ignored")
+            controller.processFinal("open Safari", at: 100)
+            try expect(commands.isEmpty && finals.isEmpty, "unaddressed final never acts")
+            try expectEqual(wakes, 0, "no wake from unaddressed speech")
+
+            controller.processPartial("hey mac open calculator", at: 200)
+            try expectEqual(wakes, 1, "wake phrase opens one utterance")
+            try expectEqual(controller.isAwake, true, "addressed utterance is awake")
+            try expectEqual(partials, ["open calculator"], "wake phrase is removed")
+            try expectEqual(commands, [.openApp("calculator")], "addressed command runs once")
+            controller.processFinal("Hey Mac, open the calculator.", at: 400)
+            try expectEqual(commands, [.openApp("calculator")], "final does not repeat the command")
+            try expectEqual(controller.isAwake, false, "wake is required again after the final")
+
+            controller.processPartial("what time is it", at: 500)
+            try expectEqual(partials, ["open calculator"], "side conversation after wake is ignored")
+
+            controller.processPartial("stop talking", at: 800)
+            controller.processFinal("stop listening", at: 900)
+            try expectEqual(commands, [.openApp("calculator"), .stopListening], "direct stop controls work without wake")
+            try expectEqual(finals, [], "stop controls are not sent as requests")
+        }
+
+        check("voice.unified playback echo and direct stop during playback") {
+            let controller = VoiceFlowController()
+            var bargeIns = 0
+            var stopSpeaking = 0
+            var commands: [InstantCommand] = []
+            var partials: [String] = []
+            var finals: [String] = []
+            controller.onBargeIn = { bargeIns += 1 }
+            controller.onStopSpeaking = { stopSpeaking += 1 }
+            controller.onCommand = { commands.append($0) }
+            controller.onPartial = { partials.append($0) }
+            controller.onFinal = { finals.append($0) }
+
+            let silence = [Float](repeating: 0, count: 320)
+            let echoFrame = frame(forNormalizedLevel: 0.45)
+            let speechFrame = frame(forNormalizedLevel: 0.95)
+            let playback: Float = 0.5
+            var time = 0.0
+
+            @MainActor func feed(_ samples: [Float], playbackLevel: Float?) {
+                if let playbackLevel {
+                    controller.notePlayback(level: playbackLevel, at: time)
+                }
+                controller.processAudio(samples: samples, sampleRate: 16000, at: time)
+                time += 20
+            }
+
+            for _ in 0..<10 { feed(echoFrame, playbackLevel: playback) }
+            try expectEqual(bargeIns, 0, "echo never barges in")
+            controller.processPartial("quiet", at: time)
+            controller.processFinal("stop talking", at: time + 1)
+            try expectEqual(stopSpeaking, 0, "playback echo transcript cannot trigger a local action")
+            try expect(partials.isEmpty && finals.isEmpty, "echo transcript is not forwarded")
+
+            for _ in 0..<25 { feed(silence, playbackLevel: playback) }
+            for _ in 0..<10 { feed(speechFrame, playbackLevel: playback) }
+            try expectEqual(bargeIns, 1, "real speech over playback barges in once")
+            controller.processPartial("stop talking", at: time + 20)
+            try expectEqual(stopSpeaking, 1, "user stop control works after barge-in during playback")
+            controller.processPartial("stop talking", at: time + 60)
+            controller.processFinal("stop talking", at: time + 80)
+            try expectEqual(stopSpeaking, 1, "stop-speaking fires at most once per utterance")
+            try expect(commands.isEmpty && finals.isEmpty, "local stop is never sent to the engine")
+        }
+
+        check("voice.unified visible name correction feeds commands and text") {
+            let controller = VoiceFlowController()
+            var partials: [String] = []
+            var finals: [String] = []
+            var commands: [InstantCommand] = []
+            controller.textCorrector = { text in
+                VisibleNameCorrector.correct(text: text, visibleText: "System Settings Notes Safari")
+            }
+            controller.onPartial = { partials.append($0) }
+            controller.onFinal = { finals.append($0) }
+            controller.onCommand = { commands.append($0) }
+
+            controller.processPartial("open nots", at: 0)
+            try expectEqual(partials, ["open Notes"], "misheard word corrected to visible label casing")
+            try expectEqual(commands, [.openApp("Notes")], "command carries the visible name")
+            controller.processFinal("Open nots.", at: 100)
+            try expectEqual(commands, [.openApp("Notes")], "final does not duplicate the command")
+            try expect(finals.isEmpty, "command text never reaches the engine")
+
+            controller.processPartial("show me system setings", at: 1_000)
+            try expectEqual(partials.last, "show me System Settings", "near-match corrected in a request")
+            controller.processFinal("Show me system setings", at: 1_100)
+            try expectEqual(finals, ["Show me System Settings"], "final text carries the correction")
+        }
+
+        check("voice.unified direct stop returns to standby without wake") {
+            let controller = VoiceFlowController(alwaysListening: false)
+            var wakes = 0
+            var commands: [InstantCommand] = []
+            controller.onWake = { wakes += 1 }
+            controller.onCommand = { commands.append($0) }
+
+            controller.processPartial("stop listening", at: 0)
+            try expectEqual(commands, [.stopListening], "stop listening bypasses wake gating once")
+            try expect(!controller.isAwake, "stop listening returns to standby")
+            controller.processFinal("stop listening", at: 50)
+            try expectEqual(commands.filter { $0 == .stopListening }.count, 1, "late final does not repeat stop listening")
+
+            controller.processPartial("hey mac open calculator", at: 100)
+            try expectEqual(wakes, 1, "addressed after standby")
+            try expect(controller.isAwake, "awake while addressed")
+            try expectEqual(commands, [.stopListening, .openApp("calculator")], "command runs once after wake")
+            controller.processFinal("hey mac open calculator", at: 200)
+            try expectEqual(commands.count, 2, "final does not repeat the command")
+            try expect(!controller.isAwake, "wake is required again")
+
+            controller.processPartial("what time is it", at: 300)
+            try expect(!controller.isAwake, "standby requires wake again")
         }
     }
 

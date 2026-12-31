@@ -13,8 +13,10 @@ public enum VoicePhase: String, Sendable, Equatable, CaseIterable {
 /// Microphone capture, speech recognition and optional spoken replies.
 ///
 /// Only the app side of voice lives here: the engine receives transcript text
-/// through `onFinal`/`user.final` and decides what to do. Transcript text is
-/// handed to callbacks and never logged; `lastError` carries stable codes only.
+/// through `onFinal`/`user.final` and decides what to do. Transcript events
+/// carry an utterance ID, revision, stable prefix and final boundary through
+/// `onTranscript`; transcript text is handed to callbacks and never logged;
+/// `lastError` and `lastBackendIssue` carry stable codes only.
 @MainActor
 @Observable
 public final class VoiceController {
@@ -23,21 +25,38 @@ public final class VoiceController {
     public var onPartial: ((String) -> Void)?
     public var onSteer: ((String) -> Void)?
     public var onFinal: ((String) -> Void)?
+    public var onTranscript: ((VoiceTranscriptEvent) -> Void)?
     public var onCommand: ((InstantCommand) -> Void)?
+    public var onStopListening: (() -> Void)?
     public var onWake: (() -> Void)?
     public var onBargeIn: (() -> Void)?
     public var onLevel: ((Float) -> Void)?
     public var onFailure: ((String) -> Void)?
 
+    /// Optional provider of visible on-screen text (titles/OCR). When set, a
+    /// small set of misheard words is corrected to visible spellings. Nil is a
+    /// no-op; the text is never stored or logged.
+    public var visibleTextProvider: (() -> String?)?
+
     public private(set) var phase: VoicePhase = .idle
     public private(set) var isListening = false
     public var lastError: String?
+    /// Separate status of installed, compatible, loaded and active speech
+    /// backends, plus the latest reason a fallback happened.
+    public private(set) var backendStatus = SpeechBackendStatus()
+    /// Reason the last backend could not start or was swapped out.
+    public private(set) var lastBackendIssue: SpeechBackendReason?
+    /// True when the selected microphone could not be opened and the system
+    /// default input was used instead.
+    public private(set) var audioDeviceFallback = false
 
-    @ObservationIgnored private var recognizer: SFSpeechRecognizer?
+    @ObservationIgnored private let defaults: UserDefaults
+    @ObservationIgnored private let installer: SpeechModelInstaller
     @ObservationIgnored private var audioEngine: AVAudioEngine?
-    @ObservationIgnored private var request: SFSpeechAudioBufferRecognitionRequest?
-    @ObservationIgnored private var task: SFSpeechRecognitionTask?
+    @ObservationIgnored private var backend: StreamingSpeechBackend?
     @ObservationIgnored private var flow: VoiceFlowController?
+    @ObservationIgnored private var router: SpeechBackendRouter?
+    @ObservationIgnored private var activeBackendKind: SpeechEngineKind?
     @ObservationIgnored private let synthesizer = AVSpeechSynthesizer()
 
     @ObservationIgnored private var tapInstalled = false
@@ -46,6 +65,9 @@ public final class VoiceController {
     @ObservationIgnored private var restartAttempts = 0
     @ObservationIgnored private var lastLevelEmitMs: Double = 0
     @ObservationIgnored private var playbackTask: Task<Void, Never>?
+    @ObservationIgnored private var backendFinishing = false
+    @ObservationIgnored private var didFallbackFromPack = false
+    @ObservationIgnored private var appliedInputDeviceUID = ""
 
     private static let maximumRestartAttempts = 5
     private static let restartDelay: Duration = .milliseconds(300)
@@ -53,7 +75,10 @@ public final class VoiceController {
     private static let playbackLevel: Float = 0.6
     private static let playbackTick: Duration = .milliseconds(50)
 
-    public init() {}
+    public init(defaults: UserDefaults = .standard) {
+        self.defaults = defaults
+        self.installer = SpeechModelInstaller()
+    }
 
     // MARK: Permission
 
@@ -71,6 +96,18 @@ public final class VoiceController {
         return true
     }
 
+    /// Pure permission outcome: missing microphone always blocks; missing
+    /// Speech permission blocks only when the Apple backend needs it.
+    public nonisolated static func permissionErrorCode(
+        microphoneGranted: Bool,
+        speechGranted: Bool,
+        speechRequired: Bool
+    ) -> String? {
+        if !microphoneGranted { return "permission_denied" }
+        if speechRequired && !speechGranted { return "permission_denied" }
+        return nil
+    }
+
     // MARK: Listening
 
     /// Starts a listening session. Returns immediately; permission prompts and
@@ -80,9 +117,12 @@ public final class VoiceController {
         generation += 1
         let token = generation
         lastError = nil
+        lastBackendIssue = nil
+        didFallbackFromPack = false
+        restartAttempts = 0
         phase = .requesting
         Task { @MainActor [weak self] in
-            await self?.beginSession(token: token)
+            await self?.prepareAndStartSession(token: token)
         }
     }
 
@@ -93,95 +133,211 @@ public final class VoiceController {
         endSession(error: nil, newPhase: .idle)
     }
 
-    private func beginSession(token: Int) async {
-        let authorized = await requestPermissions()
-        guard token == generation else {
-            // stop() raced the permission prompts.
-            if !isListening, phase == .unavailable {
-                phase = .idle
-                lastError = nil
-            }
-            return
+    /// Applies listening preference changes while a session is open. Changing
+    /// the microphone restarts capture once; the in-progress utterance is
+    /// discarded so a device swap cannot duplicate a final.
+    public func preferencesDidChange() {
+        let preferences = VoicePreferences(defaults: defaults)
+        if isListening, let flow {
+            flow.configure(
+                alwaysListening: !preferences.requiresWake,
+                ignoresSideConversation: preferences.ignoreSideConversation
+            )
         }
-        guard authorized else {
-            onFailure?("permission_denied")
-            return
+        if preferences.inputDeviceUID != appliedInputDeviceUID {
+            audioDevicePreferenceChanged()
         }
-        recognizer = makeRecognizer()
-        startListeningPipeline(token: token)
     }
 
-    private func startListeningPipeline(token: Int) {
-        guard let recognizer else {
-            endSession(error: SpeechRecognitionErrorCode.recognizerUnavailable.rawValue, newPhase: .unavailable)
-            return
+    /// Restarts the current capture pipeline with the selected input device
+    /// when the preference changed.
+    public func audioDevicePreferenceChanged() {
+        guard isListening, phase == .listening else { return }
+        teardownAudio()
+        let token = generation
+        Task { @MainActor [weak self] in
+            await self?.prepareAndStartSession(token: token)
         }
-        // Live voice has no network opt-in or model-pack inference route.
-        let speechEngine = SpeechEnginePolicy.choose(
-            policy: SpeechEnginePolicy(locale: recognizer.locale.identifier),
-            requestedOnDeviceOnly: true,
-            hasModelPack: false,
-            appleOnDeviceAvailable: recognizer.supportsOnDeviceRecognition
+    }
+
+    private func prepareAndStartSession(token: Int) async {
+        let preferences = VoicePreferences(defaults: defaults)
+        let language = storedLanguage()
+        let localeID = Self.recognizerLocale(for: language).identifier
+        let appleAvailable = AppleSpeechBackend.appleOnDeviceAvailable(localeIdentifier: localeID)
+        let router = SpeechBackendRouter(
+            installer: installer,
+            preference: preferences.speechEngine,
+            locale: localeID,
+            appleOnDeviceAvailable: appleAvailable
         )
-        guard speechEngine == .appleOnDevice else {
-            endSession(error: SpeechRecognitionErrorCode.onDeviceUnsupported.rawValue, newPhase: .unavailable)
+        self.router = router
+        let selection = router.select()
+        backendStatus = router.status()
+        if selection.reason != nil || !didFallbackFromPack {
+            lastBackendIssue = selection.reason
+        }
+
+        guard let selectionKind = selection.backend else {
+            let code = selection.reason?.errorCode ?? SpeechBackendErrorCode.recognizerUnavailable.rawValue
+            endSession(error: code, newPhase: .unavailable)
             return
         }
-        guard recognizer.isAvailable else {
-            endSession(error: SpeechRecognitionErrorCode.recognizerUnavailable.rawValue, newPhase: .unavailable)
+        if selectionKind == .modelPack, didFallbackFromPack {
+            let code = (selection.reason ?? .unavailable).errorCode
+            endSession(error: code, newPhase: .unavailable)
             return
         }
+
+        let microphoneGranted = await Self.requestMicrophoneIfNeeded() == .granted
+        guard token == generation else { return }
+        let speechRequired = selectionKind == .appleOnDevice
+        let speechGranted = speechRequired ? (await Self.requestSpeechIfNeeded() == .granted) : true
+        guard token == generation else { return }
+
+        if let errorCode = Self.permissionErrorCode(
+            microphoneGranted: microphoneGranted,
+            speechGranted: speechGranted,
+            speechRequired: speechRequired
+        ) {
+            endSession(error: errorCode, newPhase: .unavailable)
+            return
+        }
+
+        let backend: StreamingSpeechBackend
+        switch selectionKind {
+        case .appleOnDevice:
+            backend = AppleSpeechBackend(locale: localeID)
+        case .modelPack:
+            guard let pack = selection.pack else {
+                endSession(error: SpeechBackendErrorCode.packUnavailable.rawValue, newPhase: .unavailable)
+                return
+            }
+            backend = LocalPackSpeechBackend(pack: pack, packDirectory: installer.directory, locale: localeID)
+        case .appleNetwork:
+            endSession(error: SpeechBackendErrorCode.onDeviceUnsupported.rawValue, newPhase: .unavailable)
+            return
+        }
+
+        activeBackendKind = selectionKind
         do {
-            try startRecognitionPipeline(recognizer: recognizer, token: token)
+            try startListeningPipeline(token: token, backend: backend, preferences: preferences)
             isListening = true
             phase = .listening
             lastError = nil
+            restartAttempts = 0
+            router.markActive(selectionKind)
+            backendStatus = router.status()
         } catch {
-            endSession(error: "audio_unavailable", newPhase: .unavailable)
+            if let backendError = error as? VoiceSetupError, case .backend(let backendCode) = backendError {
+                teardownAudio()
+                let mapped = backendCode == SpeechBackendErrorCode.notAuthorized.rawValue
+                    ? "permission_denied"
+                    : backendCode
+                if activeBackendKind == .modelPack,
+                   preferences.speechEngine == .automatic,
+                   AppleSpeechBackend.appleOnDeviceAvailable(localeIdentifier: localeID),
+                   !didFallbackFromPack {
+                    didFallbackFromPack = true
+                    let reason = SpeechBackendReason(rawValue: backendCode) ?? .packRuntimeMissing
+                    lastBackendIssue = reason
+                    router.noteReason(reason)
+                    phase = .requesting
+                    onLevel?(0)
+                    Task { @MainActor [weak self] in
+                        await self?.prepareAndStartSession(token: token)
+                    }
+                    return
+                }
+                endSession(error: mapped, newPhase: .unavailable)
+                return
+            }
+            teardownAudio()
+            endSession(error: Self.errorCode(for: error), newPhase: .unavailable)
         }
     }
 
-    private func startRecognitionPipeline(recognizer: SFSpeechRecognizer, token: Int) throws {
+    private func startListeningPipeline(
+        token: Int,
+        backend: StreamingSpeechBackend,
+        preferences: VoicePreferences
+    ) throws {
         let engine = AVAudioEngine()
+        appliedInputDeviceUID = preferences.inputDeviceUID
+        let deviceApplied = AudioInputDevices.apply(uid: preferences.inputDeviceUID, to: engine)
+        audioDeviceFallback = !deviceApplied && !preferences.inputDeviceUID.isEmpty
         let inputNode = engine.inputNode
         let format = inputNode.outputFormat(forBus: 0)
         guard format.sampleRate > 0, format.channelCount > 0 else {
             throw VoiceSetupError.audioUnavailable
         }
-
-        let request = SFSpeechAudioBufferRecognitionRequest()
-        request.shouldReportPartialResults = true
-        request.addsPunctuation = true
-        request.taskHint = .dictation
-        request.requiresOnDeviceRecognition = true
+        let sampleRate = format.sampleRate
 
         pipeline += 1
         let pipelineID = pipeline
+        self.backend = backend
+        backendFinishing = false
 
-        let sampleRate = format.sampleRate
         let flow = VoiceFlowController(
             vadConfig: VADConfig(sampleRate: sampleRate),
-            transcriptMode: .engineRouted
+            alwaysListening: !preferences.requiresWake,
+            ignoresSideConversation: preferences.ignoreSideConversation
         )
+        flow.textCorrector = { [weak self] text in
+            self?.applyVisibleCorrection(to: text) ?? text
+        }
         flow.onPartial = { [weak self] text in self?.onPartial?(text) }
         flow.onSteer = { [weak self] text in self?.onSteer?(text) }
         flow.onFinal = { [weak self] text in self?.onFinal?(text) }
-        flow.onCommand = { [weak self] command in self?.onCommand?(command) }
+        flow.onTranscript = { [weak self] event in self?.onTranscript?(event) }
+        flow.onCommand = { [weak self] command in self?.handleFlowCommand(command) }
         flow.onWake = { [weak self] in self?.onWake?() }
         flow.onBargeIn = { [weak self] in self?.handleBargeIn() }
+        flow.onStopSpeaking = { [weak self] in self?.stopSpeaking() }
+        flow.onEndpointCommit = { [weak self] in self?.finishBackendForEndpoint() }
         self.flow = flow
 
+        do {
+            try backend.start(
+                locale: backend.locale,
+                onPartial: { [weak self] text in
+                    guard let self, token == self.generation, pipelineID == self.pipeline, self.isListening else { return }
+                    self.restartAttempts = 0
+                    self.flow?.processPartial(text, at: Self.uptimeMs())
+                },
+                onFinal: { [weak self] text in
+                    guard let self, token == self.generation, pipelineID == self.pipeline, self.isListening else { return }
+                    self.restartAttempts = 0
+                    self.backendFinishing = false
+                    self.flow?.processFinal(text)
+                    guard token == self.generation, pipelineID == self.pipeline, self.isListening else { return }
+                    // Continuous listening: a finished recognition task cannot
+                    // be reused, so start a fresh one while the session stays open.
+                    self.scheduleRestart(token: token)
+                },
+                onError: { [weak self] code in
+                    guard let self, token == self.generation, pipelineID == self.pipeline, self.isListening else { return }
+                    self.backendFinishing = false
+                    self.handleBackendFailure(code: code, token: token)
+                }
+            )
+        } catch let error as SpeechBackendError {
+            throw VoiceSetupError.backend(error.code)
+        } catch {
+            throw VoiceSetupError.backend(SpeechBackendErrorCode.recognitionFailed.rawValue)
+        }
+
         inputNode.installTap(onBus: 0, bufferSize: 1024, format: format) { [weak self] buffer, _ in
-            request.append(buffer)
             let samples = Self.samples(from: buffer)
             let timeMs = Self.uptimeMs()
             Task { @MainActor [weak self] in
-                self?.handleAudio(samples, sampleRate: sampleRate, at: timeMs, token: token, pipelineID: pipelineID)
+                guard let self, token == self.generation, pipelineID == self.pipeline, self.isListening else { return }
+                self.backend?.append(samples: samples, sampleRate: sampleRate)
+                self.handleAudio(samples, sampleRate: sampleRate, at: timeMs, token: token, pipelineID: pipelineID)
             }
         }
 
         audioEngine = engine
-        self.request = request
         tapInstalled = true
         lastLevelEmitMs = 0
 
@@ -191,32 +347,25 @@ public final class VoiceController {
         } catch {
             throw VoiceSetupError.audioUnavailable
         }
-        startRecognitionTask(with: request, recognizer: recognizer, token: token, pipelineID: pipelineID)
     }
 
-    private func startRecognitionTask(
-        with request: SFSpeechAudioBufferRecognitionRequest,
-        recognizer: SFSpeechRecognizer,
-        token: Int,
-        pipelineID: Int
-    ) {
-        task?.cancel()
-        task = recognizer.recognitionTask(with: request) { [weak self] result, error in
-            let text = result?.bestTranscription.formattedString ?? ""
-            let isFinal = result?.isFinal ?? false
-            let hasResult = result != nil
-            let failure = Self.failureKind(for: error)
-            Task { @MainActor [weak self] in
-                self?.handleRecognition(
-                    text: text,
-                    isFinal: isFinal,
-                    hasResult: hasResult,
-                    failure: failure,
-                    token: token,
-                    pipelineID: pipelineID
-                )
-            }
+    private func finishBackendForEndpoint() {
+        guard let backend, !backendFinishing else { return }
+        backendFinishing = true
+        backend.finish()
+    }
+
+    private func handleFlowCommand(_ command: InstantCommand) {
+        if command == .stopListening, let onStopListening {
+            onStopListening()
+        } else {
+            onCommand?(command)
         }
+    }
+
+    private func applyVisibleCorrection(to text: String) -> String {
+        guard let visible = visibleTextProvider?(), !visible.isEmpty else { return text }
+        return VisibleNameCorrector.correct(text: text, visibleText: visible)
     }
 
     private func handleAudio(
@@ -233,46 +382,53 @@ public final class VoiceController {
         onLevel?(flow.currentLevel)
     }
 
-    private func handleRecognition(
-        text: String,
-        isFinal: Bool,
-        hasResult: Bool,
-        failure: RecognitionFailure,
-        token: Int,
-        pipelineID: Int
-    ) {
-        guard token == generation, pipelineID == pipeline, isListening else { return }
+    private func handleBackendFailure(code: String, token: Int) {
+        guard token == generation, isListening else { return }
 
-        if hasResult, !text.isEmpty, !isFinal {
-            restartAttempts = 0
-            flow?.processPartial(text, at: Self.uptimeMs())
-        }
-
-        if isFinal {
-            restartAttempts = 0
-            flow?.processFinal(text)
-            guard token == generation, pipelineID == pipeline, isListening else { return }
-            // Continuous listening: a finalized task cannot be reused, so
-            // start a fresh one while the session stays open.
-            scheduleRestart(token: token)
-            return
-        }
-
-        guard failure != .none, failure != .cancelled else { return }
-
-        if AVCaptureDevice.authorizationStatus(for: .audio) != .authorized
-            || SFSpeechRecognizer.authorizationStatus() != .authorized {
+        let speechRequired = activeBackendKind == .appleOnDevice
+        let micAuthorized = AVCaptureDevice.authorizationStatus(for: .audio) == .authorized
+        let speechAuthorized = !speechRequired || SFSpeechRecognizer.authorizationStatus() == .authorized
+        if Self.permissionErrorCode(
+            microphoneGranted: micAuthorized,
+            speechGranted: speechAuthorized,
+            speechRequired: speechRequired
+        ) != nil {
             endSession(error: "permission_denied", newPhase: .unavailable)
             return
         }
-        guard let recognizer, recognizer.isAvailable else {
-            endSession(error: "recognizer_unavailable", newPhase: .unavailable)
+        if code == SpeechBackendErrorCode.notAuthorized.rawValue
+            || code == SpeechBackendErrorCode.onDeviceUnsupported.rawValue
+            || code == SpeechBackendErrorCode.recognizerUnavailable.rawValue {
+            endSession(error: code, newPhase: .unavailable)
+            return
+        }
+
+        // A local pack that fails at runtime returns to Apple on-device when
+        // the preference is Automatic and Apple is available, with a visible
+        // reason; it never loops back to the broken pack.
+        if activeBackendKind == .modelPack,
+           VoicePreferences(defaults: defaults).speechEngine == .automatic,
+           AppleSpeechBackend.appleOnDeviceAvailable(
+               localeIdentifier: Self.recognizerLocale(for: storedLanguage()).identifier
+           ),
+           !didFallbackFromPack {
+            didFallbackFromPack = true
+            let reason = SpeechBackendReason(rawValue: code) ?? .packRuntimeMissing
+            lastBackendIssue = reason
+            router?.noteReason(reason)
+            teardownAudio()
+            phase = .listening
+            onLevel?(0)
+            Task { @MainActor [weak self] in
+                await self?.prepareAndStartSession(token: token)
+            }
             return
         }
 
         restartAttempts += 1
+        let normalized = SpeechBackendErrorCode(rawValue: code)?.rawValue ?? SpeechBackendErrorCode.recognitionFailed.rawValue
         guard restartAttempts <= Self.maximumRestartAttempts else {
-            endSession(error: "recognition_failed", newPhase: .unavailable)
+            endSession(error: normalized, newPhase: .unavailable)
             return
         }
         scheduleRestart(token: token)
@@ -290,7 +446,7 @@ public final class VoiceController {
         Task { @MainActor [weak self] in
             try? await Task.sleep(for: Self.restartDelay)
             guard let self, token == self.generation, self.isListening else { return }
-            self.startListeningPipeline(token: token)
+            await self.prepareAndStartSession(token: token)
         }
     }
 
@@ -302,6 +458,12 @@ public final class VoiceController {
         lastError = error
         restartAttempts = 0
         lastLevelEmitMs = 0
+        backendFinishing = false
+        didFallbackFromPack = false
+        router?.markActive(nil)
+        if let router {
+            backendStatus = router.status()
+        }
         onLevel?(0)
         if let error {
             onFailure?(error)
@@ -318,10 +480,8 @@ public final class VoiceController {
         }
         tapInstalled = false
         audioEngine = nil
-        request?.endAudio()
-        request = nil
-        task?.cancel()
-        task = nil
+        backend?.cancel()
+        backend = nil
         flow = nil
     }
 
@@ -334,7 +494,7 @@ public final class VoiceController {
         guard !trimmed.isEmpty else { return }
         stopSpeaking()
         let utterance = AVSpeechUtterance(string: trimmed)
-        if let voice = Self.voice(for: SettingsStore.shared.language) {
+        if let voice = Self.voice(for: storedLanguage()) {
             utterance.voice = voice
         }
         utterance.rate = AVSpeechUtteranceDefaultSpeechRate
@@ -397,14 +557,17 @@ public final class VoiceController {
         }
     }
 
-    // MARK: Recognition setup
+    // MARK: Recognition helpers
 
-    private func makeRecognizer() -> SFSpeechRecognizer? {
-        let locale = Self.recognizerLocale(for: SettingsStore.shared.language)
-        if let recognizer = SFSpeechRecognizer(locale: locale) {
-            return recognizer
-        }
-        return SFSpeechRecognizer(locale: Locale(identifier: "en-US"))
+    private func storedLanguage() -> String {
+        let value = defaults.string(forKey: SettingsDefaultsKey.language) ?? "en"
+        return value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "en" : value
+    }
+
+    /// Whether Apple on-device recognition supports `language`. Reads system
+    /// capabilities only and never prompts.
+    public nonisolated static func appleOnDeviceAvailable(language: String) -> Bool {
+        AppleSpeechBackend.appleOnDeviceAvailable(localeIdentifier: recognizerLocale(for: language).identifier)
     }
 
     /// Whether on-device speech recognition supports `language`.
@@ -457,25 +620,19 @@ public final class VoiceController {
         return Array(UnsafeBufferPointer(start: channels[0], count: frameCount))
     }
 
-    private nonisolated static func failureKind(for error: (any Error)?) -> RecognitionFailure {
-        guard let error else { return .none }
-        let nsError = error as NSError
-        if nsError.domain == NSCocoaErrorDomain, nsError.code == NSUserCancelledError {
-            return .cancelled
+    private static func errorCode(for error: Error) -> String {
+        if let setup = error as? VoiceSetupError {
+            switch setup {
+            case .audioUnavailable: return "audio_unavailable"
+            case .backend(let code): return code
+            }
         }
-        if nsError.domain == NSURLErrorDomain, nsError.code == NSURLErrorCancelled {
-            return .cancelled
-        }
-        if nsError.domain == "kAFAssistantErrorDomain", nsError.code == 216 {
-            return .cancelled
-        }
-        return .other
+        return "recognition_failed"
     }
 
-    private enum RecognitionFailure: Sendable {
-        case none
-        case cancelled
-        case other
+    private enum VoiceSetupError: Error {
+        case audioUnavailable
+        case backend(String)
     }
 
     private enum PermissionOutcome: Sendable {
@@ -501,6 +658,13 @@ public final class VoiceController {
         }
     }
 
+    private static func requestSpeechIfNeeded() async -> PermissionOutcome {
+        let status = SFSpeechRecognizer.authorizationStatus()
+        if status == .authorized { return .granted }
+        if status != .notDetermined { return .notGranted }
+        return await speechPermission()
+    }
+
     private static func microphonePermission() async -> PermissionOutcome {
         let status = AVCaptureDevice.authorizationStatus(for: .audio)
         if status == .authorized { return .granted }
@@ -513,7 +677,10 @@ public final class VoiceController {
         return granted ? .granted : .notGranted
     }
 
-    private enum VoiceSetupError: Error {
-        case audioUnavailable
+    private static func requestMicrophoneIfNeeded() async -> PermissionOutcome {
+        let status = AVCaptureDevice.authorizationStatus(for: .audio)
+        if status == .authorized { return .granted }
+        if status != .notDetermined { return .notGranted }
+        return await microphonePermission()
     }
 }

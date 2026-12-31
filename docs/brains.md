@@ -130,6 +130,28 @@ Each model call sends:
 
 Tool results are appended as provider-native tool messages. A `screen_shot` or `screen_zoom` result is converted into a text note plus an image attachment for the next request — raw base64 never goes into text context.
 
+## Speech
+
+Speech is decided locally before the engine sees a request, and each decision has one owner:
+
+- **Swift (`VoiceFlowController`)**: audio framing, VAD, echo guard, barge-in, wake-phrase gating, stable partial revisions, silence endpoint candidates, instant command parsing, visible-name correction and direct stop controls.
+- **Swift (`VoiceController`, `LocalSpeech/*`)**: captures microphone audio, selects a backend through `SpeechBackendRouter`, and sends transcript events to the app shell. Backends are Apple on-device speech or an installed local model pack runner; audio never goes to Apple's network recognizer from live voice.
+- **Zig (engine)**: decides intent, gates actions and replaces turns. It receives at most one `user.final` per utterance and never has to parse wake phrases, stop controls or instant commands.
+
+Transcript messages keep the existing shapes and add optional correlation fields: `utterance_id` (stable from first partial to final), `revision` (increases for every emitted partial and once for the final), `stable_prefix` (leading words confirmed by a later revision) and `final` (false on partials, true on the final boundary). `VoiceRouting.partialMessage` / `finalMessage` build them, and `VoiceTranscriptGate` is a defensive gate that rejects stale revisions and repeated finals. Older engines ignore the extra fields.
+
+Behaviour:
+
+- Stable revisions: a partial emits on first text, pure extension, stable-prefix growth or a change after 220 ms of quiet; shrinking or rewritten tails before a pause are held back.
+- Silence commit: the endpoint emits a final after enough unchanged text; a late recognizer final for the same utterance is merged and ignored. A new speech onset starts a fresh utterance, so a repeated identical request still works.
+- Wake mode (off by default): "Require wake phrase" and "Only respond when addressed" require the wake phrase per utterance; the wake phrase is stripped. Stop controls and stop-listening work without it, and explicit stop returns to standby.
+- Echo: while speech output is playing, recognized text is treated as playback echo and cannot trigger commands or turns unless a real barge-in occurred. Direct "stop talking" / "quiet" / "shush" controls and stop-listening are local when playback is not echo-only, so the user can stop Mac while it speaks.
+- Visible names: if the app supplies visible title/OCR text, small mishearings of words four letters or longer within two edits are corrected to the visible spelling and casing. No visible text is stored or logged.
+- Backend selection: Automatic prefers Apple on-device and falls back to a compatible installed local pack; explicit Apple or Local only uses that backend. Settings shows installed, compatible, loaded and active backends separately with a stable reason code when unavailable. A local pack that fails while Automatic falls back to Apple on-device with a visible reason rather than looping.
+- Listening preferences: microphone selection falls back to the system default with a notice; "Only respond when addressed" disables open-mic listening and requires the wake phrase. Action feedback is off by default and speaks only fixed state words. The optional speaker filter stores numeric voice features in `~/Library/Application Support/Mac/voice-profile.json` and is advisory only, never permission to act.
+
+Speech stays locale-independent for the interface: every new voice setting and status string has translations in all eight UI languages. See [local-speech](local-speech.md) for the backend protocol, manifest fields and runner contract.
+
 ## Prompt rules
 
 - You are Mac, a macOS assistant that acts with tools. Work silently: never narrate or list a plan; reply only with a short final answer once the work is done (under 25 words unless asked for detail).

@@ -19,35 +19,15 @@ Mac's direct-download build updates itself with [Sparkle](https://github.com/spa
 
 Lifecycle:
 
-1. On launch the app calls `UpdaterController.shared.start()`.
-2. `start()` reads `SUFeedURL` from the main bundle's Info.plist and accepts it only if it is an absolute HTTPS URL with a host. If the key is missing or invalid (development and test bundles), `start()` is a no-op: no updater is created and no misconfiguration alert appears.
-3. Otherwise it creates `SPUStandardUpdaterController(startingUpdater: true, updaterDelegate: self, userDriverDelegate: nil)` once and applies `automaticallyChecksForUpdates` (default `true`).
+1. After the single-instance check, the app delegate starts the updater in release builds whose Info.plist declares an absolute HTTPS `SUFeedURL` outside the reserved `.invalid` domain and a `SUPublicEDKey` that decodes from Base64 to 32 bytes.
+2. The app shows **Check for Updates…** in the status-item menu once the updater is configured. Debug builds and bundles without the required update configuration skip startup and omit the command.
+3. On startup, `UpdaterController` creates `SPUStandardUpdaterController(startingUpdater: true, updaterDelegate: self, userDriverDelegate: nil)` once and applies `automaticallyChecksForUpdates` (default `true`).
 4. Sparkle asks the delegate for the feed via `feedURLString(for:)`, which returns the same validated Info.plist value. No feed URL is hardcoded in source.
 5. Sparkle fetches the feed and drives its standard update UI. The delegate records:
    - `availableUpdateVersion` from `updater(_:didFindValidUpdate:)` (display version string);
    - `lastCheckedAt` and `lastError` from `updater(_:didFinishUpdateCycleFor:error:)`. `lastError` is only `"domain(code)"` (or `nil` on success) — never a URL, message or user content.
-6. `checkForUpdates()` calls `controller?.checkForUpdates(nil)` only when the controller exists and `updater.canCheckForUpdates == true`. Otherwise it sets `lastCheckBlocked = true`, which the menu can surface.
-7. On terminate the app calls `UpdaterController.shared.stop()`, which turns off automatic checks and releases the controller.
-
-### Wiring in the app shell (not done in this PR)
-
-These files belong to the app shell and scripts work, so they are listed here for the integrator:
-
-- App delegate, on launch (after the app has finished launching):
-  ```swift
-  UpdaterController.shared.start()
-  ```
-  and on termination:
-  ```swift
-  UpdaterController.shared.stop()
-  ```
-  If the app has an automatic-updates setting, set `UpdaterController.shared.automaticallyChecksForUpdates` before `start()`.
-- Menu: add **Check for Updates…** to the app menu (or status menu) whose action calls:
-  ```swift
-  UpdaterController.shared.checkForUpdates()
-  ```
-  A menu item can be enabled only when `UpdaterController.shared.feedURL != nil`; otherwise keep it disabled or hidden.
-- `MacAppTest/Main.swift` must call `UpdatesChecks.register()` before `CheckRunner.shared.runAll()` so the update checks run.
+6. **Check for Updates…** calls `UpdaterController.checkForUpdates()`, which calls `controller?.checkForUpdates(nil)` only when the controller exists and `updater.canCheckForUpdates == true`. Otherwise it sets `lastCheckBlocked = true`.
+7. On termination the app delegate stops the updater it started. This turns off automatic checks and releases the Sparkle controller.
 
 ## Feed parsing and policy API
 
@@ -60,7 +40,7 @@ These files belong to the app shell and scripts work, so they are listed here fo
 - `UpdatePolicy.eligible(item:currentVersion:currentBuild:minimumOS:osVersion:)` requires an HTTPS download URL, a parseable `sparkle:minimumSystemVersion` (1–3 numeric parts, defaulting to `minimumOS`), an OS at least `max(minimumOS, item minimum)`, and either a newer short version (or build when no short version) or a newer build number. `minimumOS` is the app's deployment floor.
 - `InstallChannel` is `.direct` or `.mas`; `UpdatePolicy.updatesAllowed(for:)` is `true` only for `.direct`.
 - `ReleaseNotes.changelogSection(for:from:)` extracts the body under `## [version]`, `## version` or `## vversion` up to the next level-1/level-2 heading, trims blank edges and bounds the result to 2000 characters (cut at a line or word boundary with an ellipsis).
-- `ReleaseNotes.plainText(fromMarkdown:)` drops heading marks, bullet and ordered-list markers, emphasis markers and inline code ticks; turns `[label](url)` into `label`; drops images and bare-URL labels/autolinks; joins non-empty lines and bounds the result to 600 characters.
+- `ReleaseNotes.plainText(fromMarkdown:)` drops heading marks, bullet and ordered-list markers, emphasis markers and inline code ticks; turns `[label](https://example.com)` into `label`; drops images and bare-URL labels/autolinks; joins non-empty lines and bounds the result to 600 characters.
 
 ## Required Info.plist keys
 
@@ -68,7 +48,7 @@ The bundle script (`scripts/bundle`, owned separately) must write these keys int
 
 | Key | Type | Value |
 |---|---|---|
-| `SUFeedURL` | String | HTTPS URL of the published appcast. Until one exists, use `https://example.invalid/mac/appcast.xml` as the placeholder — it passes HTTPS validation but is not a real host. Never commit a private or local feed URL. |
+| `SUFeedURL` | String | HTTPS URL of the published appcast. Omit this key until the feed is published. |
 | `SUPublicEDKey` | String | Base64 EdDSA public key printed by Sparkle's `generate_keys`. Public, not secret. |
 | `SUEnableAutomaticChecks` | Boolean | `YES`. Avoids Sparkle's second-launch permission prompt; the user's setting is still applied through `UpdaterController.automaticallyChecksForUpdates`. |
 
@@ -133,8 +113,7 @@ Release workflow secrets and settings:
 
 ## Limitations
 
-- No appcast feed is published yet. `SUFeedURL` is a placeholder (`https://example.invalid/mac/appcast.xml`), no key pair has been generated or stored, and no release workflow step signs or uploads an appcast.
-- This PR only adds the updater wrapper, pure parser/policy/notes helpers and checks. The app delegate does not call `start()`/`stop()`, no **Check for Updates…** menu item exists, `MacAppTest/Main.swift` does not call `UpdatesChecks.register()`, and `scripts/bundle` does not yet write the Info.plist keys or release workflow secrets.
+- The published appcast, release signing key and workflow steps to sign and publish the appcast are pending. `scripts/bundle` does not yet write the required update keys.
 - `UpdaterController` leaves feed fetching, signature verification and installation to Sparkle's standard driver; `AppcastParser`, `UpdatePolicy` and `ReleaseNotes` are pure helpers ready for a custom user driver, pre-flight validation or settings UI, but are not wired into the updater flow yet.
 - No custom update UI, delta updates, channels, phased rollout or settings toggle are included.
 - Package resolution requires network access on first fetch; `Package.resolved` pins Sparkle 2.11.2 for reproducible builds.

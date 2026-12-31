@@ -39,7 +39,10 @@ let package = Package(
         .executableTarget(
             name: "MacApp",
             dependencies: ["MacKit"],
-            path: "Sources/MacApp"
+            path: "Sources/MacApp",
+            linkerSettings: [
+                .unsafeFlags(["-Xlinker", "-rpath", "-Xlinker", "@executable_path/../Frameworks"]),
+            ]
         ),
         .executableTarget(
             name: "MacAppTest",

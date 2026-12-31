@@ -11,6 +11,8 @@ on:
     branches: [main]
     paths:
       - '.github/workflows/**'
+      - '.github/labeler.yml'
+      - '.github/labels.yml'
       - 'scripts/**'
 
 permissions:
@@ -21,11 +23,12 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - name: Validate workflow YAML
+      - name: Validate workflow and label YAML
         run: |
           python3 -m pip install --quiet pyyaml
           python3 - <<'PY'
           import glob
+          import re
           import sys
           import yaml
           bad = False
@@ -38,6 +41,13 @@ jobs:
                       bad = True
               except Exception as error:
                   print(f'{path}: {error}')
+                  bad = True
+          with open('.github/labels.yml', encoding='utf-8') as handle:
+              labels = yaml.safe_load(handle)
+          for label in labels:
+              color = label.get('color')
+              if not isinstance(color, str) or not re.fullmatch(r'[0-9a-fA-F]{6}', color):
+                  print(f".github/labels.yml: {label['name']} must have a quoted six-digit hex color")
                   bad = True
           sys.exit(1 if bad else 0)
           PY

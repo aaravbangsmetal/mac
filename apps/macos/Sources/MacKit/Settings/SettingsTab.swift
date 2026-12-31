@@ -20,6 +20,16 @@ public enum SettingsTab: String, CaseIterable, Identifiable, Sendable {
         }
     }
 
+    var titleKey: L10nKey {
+        switch self {
+        case .general: .settingsTabGeneral
+        case .brains: .settingsTabBrains
+        case .voice: .settingsTabVoice
+        case .permissions: .settingsTabPermissions
+        case .about: .settingsTabAbout
+        }
+    }
+
     public var systemImage: String {
         switch self {
         case .general: "gearshape"

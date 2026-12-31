@@ -25,7 +25,7 @@ struct SettingsView: View {
                 }
             }
             .listStyle(.sidebar)
-            .navigationTitle("Settings")
+            .navigationTitle(L10n.shared.t(.menuSettings))
             .navigationSplitViewColumnWidth(min: 180, ideal: 200, max: 240)
         } detail: {
             detailPane
@@ -69,7 +69,7 @@ private struct SidebarRow: View {
     var body: some View {
         HStack(spacing: DesignTokens.Spacing.sm) {
             SymbolTile(systemName: tab.systemImage, tint: tab.tint)
-            Text(tab.title)
+            Text(L10n.shared.t(tab.titleKey))
         }
         .padding(.vertical, 2)
         .accessibilityElement(children: .combine)

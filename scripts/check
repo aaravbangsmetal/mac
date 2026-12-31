@@ -32,6 +32,10 @@ echo "== engine"
   zig build test
   zig build
 )
+for suite in engine/session-ext engine/cli-routes; do
+  echo "== $suite"
+  (cd "$suite" && zig build test)
+done
 echo "ok"
 
 if [ "$mode" = "engine" ]; then

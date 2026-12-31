@@ -9,8 +9,13 @@ The engine talks to one provider at a time. A route is a provider kind plus an e
 | `openai` | Any OpenAI-compatible `/chat/completions` endpoint with SSE streaming | OpenAI, OpenRouter, Groq, DeepSeek, Ollama, LM Studio, vLLM, … Base URL defaults to `https://api.openai.com/v1`. Loopback HTTP is allowed; other remote endpoints must be HTTPS. |
 | `anthropic` | Anthropic Messages API with SSE streaming | Base URL defaults to `https://api.anthropic.com`. Header `anthropic-version: 2023-06-01`. |
 | `mock` | Deterministic in-engine provider | No network, no key. Used by tests and for trying the UI without an account. |
+| `codex` | The user's installed `codex` CLI (`codex app-server`, JSON-RPC) | No API key or model field is used; the CLI signs in with the user's own account. Each call starts the CLI and ends it when the turn finishes. |
+| `claude` | The user's installed `claude` CLI (`-p --input-format stream-json --output-format stream-json`) | No API key or model field. Streams text blocks until the result line. |
+| `opencode` | The user's installed `opencode` CLI (`opencode acp`) | ACP session with ACP prompt. Permission requests from the CLI are answered with decline. |
 
 The configuration comes from the app (`configure` message). Keys live in the Keychain and engine memory only.
+
+CLI routes run as the user's own child process with the inherited environment. Missing binary or spawn failure becomes a `notice` with code `provider_error` and the message `The configured CLI was not found.` Output and arguments are never logged.
 
 ## Request shape
 

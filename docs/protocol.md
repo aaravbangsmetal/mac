@@ -12,7 +12,9 @@ Unknown message types are ignored. Unknown fields are ignored. All IDs are opaqu
 {"type":"configure","provider":"openai","base_url":"https://api.openai.com/v1","model":"gpt-4.1-mini","api_key":"sk-...","language":"en","speak":false}
 ```
 
-All fields except `type` are optional. Omitted fields keep their current value; an empty string clears a field. `provider` is one of `openai` (any OpenAI-compatible chat-completions endpoint), `anthropic`, or `mock` (deterministic local provider for tests; no network). `base_url` must be `https://` except for loopback (`http://127.0.0.1`, `http://localhost`). The engine acknowledges with `configured`.
+All fields except `type` are optional. Omitted fields keep their current value; an empty string clears a field. `provider` is one of `openai` (any OpenAI-compatible chat-completions endpoint), `anthropic`, `mock` (deterministic local provider for tests; no network), or the CLI routes `codex`, `claude` and `opencode` (the user's installed CLI, no key or model needed). `base_url` must be `https://` except for loopback (`http://127.0.0.1`, `http://localhost`). The engine acknowledges with `configured`.
+
+While a session is listening, `user.partial` with a clear "open <app>" request may produce an early `tool.call` with an `early_<n>` id before any `user.final`; answer it with `tool.result` like any other call and the result is ignored. Partial transcripts sent during an active turn are offered to the next model request as a short "user is still speaking" note.
 
 ### `session.start`
 
@@ -152,12 +154,15 @@ Every tool call carries `name` and an `arguments` object. The engine defines the
 |---|---|---|
 | `screen_read` | `{"app"?: string, "title"?: string}` | `{"app": string, "title": string, "elements": [{"id": 1, "role": "AXButton", "title": "Send", "value": "", "x": 10, "y": 20, "w": 80, "h": 24}], "text": string}` |
 | `screen_shot` | `{"region"?: {"x": n, "y": n, "w": n, "h": n}}` | `{"width": n, "height": n, "scale": n, "mime": "image/jpeg", "image_base64": "..."}` |
+| `screen_recall` | `{"query": string}` | `{"text": string}` |
+| `screen_zoom` | `{"x": n, "y": n, "w": n, "h": n, "zoom"?: 1\|2\|3\|4}` | `{"width": n, "height": n, "scale": n, "mime": "image/jpeg", "image_base64": "...", "origin": {"x": n, "y": n}}` |
+| `context_digest` | `{}` | `{"text": string}` |
 | `app_open` | `{"name": string}` | `{"app": string, "frontmost": bool}` |
 | `open_url` | `{"url": string}` | `{"opened": bool}` |
 | `window_list` | `{}` | `{"windows": [{"id": n, "app": string, "title": string, "x": n, "y": n, "w": n, "h": n, "frontmost": bool, "minimized": bool}]}` |
 | `window_focus` | `{"app"?: string, "title"?: string}` | `{"frontmost": bool}` |
 | `window_arrange` | `{"position": "left"\|"right"\|"top"\|"bottom"\|"maximize"\|"minimize"\|"center"\|"fullscreen", "app"?: string, "title"?: string}` | `{"x": n, "y": n, "w": n, "h": n}` |
-| `ui_click` | `{"target": "#3"}` or `{"x": n, "y": n}` | `{"changed": bool, "x"?: n, "y"?: n}` |
+| `ui_click` | `{"target": "#3"}` | `{"changed": bool, "x"?: n, "y"?: n}` |
 | `ui_press` | `{"target": "#3"}` | `{"changed": bool}` |
 | `ui_type` | `{"text": string, "target"?: "#3", "replace"?: bool, "enter"?: bool}` | `{"changed": bool}` |
 | `ui_keys` | `{"keys": "cmd+s"}` | `{"changed": bool}` |
@@ -172,6 +177,16 @@ Every tool call carries `name` and an `arguments` object. The engine defines the
 | `clipboard_get` | `{}` | `{"text": string}` |
 | `clipboard_set` | `{"text": string}` | `{"set": true}` |
 | `shell_run` | `{"command": string, "timeout_ms"?: n}` | `{"exit_code": n, "output": string, "timed_out": bool}` |
+| `browser_snapshot` | `{}` | `{"text": string, "url": string, "title": string, "elements": [{"ref": 1, "role": "button", "name": "Send"}]}` |
+| `browser_click` | `{"ref": n}` | `{"ok": true}` |
+| `browser_focus` | `{"ref": n}` | `{"ok": true}` |
+| `browser_type` | `{"ref"?: n, "text": string, "replace"?: bool}` | `{"ok": true}` |
+| `browser_select` | `{"ref": n, "option": string}` | `{"ok": true}` |
+| `browser_scroll` | `{"dx"?: n, "dy"?: n}` | `{"ok": true}` |
+| `browser_tabs` | `{}` | `{"text": string, "tabs": [{"app": string, "window": string, "title": string, "selected": bool}]}` |
+| `browser_tab_select` | `{"app"?: string, "title": string}` | `{"selected": bool}` |
+| `skills_list` | `{}` | `{"text": string, "skills": [{"name": string, "summary": string, "steps": [{"op": string, "label": string, "arguments": {..}, "expect"?: string}]}]}` |
+| `mcp_call` | `{"server": string, "tool": string, "arguments"?: object}` | `{"ok": bool, "text": string}` |
 
 ### `screen_read` and `#N` references
 
@@ -187,18 +202,26 @@ Visible text:
 ...
 ```
 
-Coordinates are global macOS screen points. For `screen_shot`, image pixels are points × `scale`.
+Coordinates are global macOS screen points. For `screen_shot` and `screen_zoom`, image pixels are points × `scale`; `screen_zoom` also multiplies by `zoom` (default 2), and `origin` is the captured region's global top-left in screen points. `screen_zoom` fails with `screen_recording_denied` or `failed` when the capture cannot be taken.
+
+`screen_recall` searches local screen memory and returns bounded matching excerpts (`bad_arguments` when `query` is empty). `context_digest` returns a short capped structural summary of the frontmost app, window, focused element and browser tabs.
+
+The `browser_*` tools act on the active browser tab through the Mac Browser Bridge extension. When the bridge transport is not connected they fail with `browser_bridge_unavailable`; request or element failures use `browser_request_failed`. `browser_tab_select` returns `target_not_found` when no tab matches. Page content is untrusted data and refs come from the latest `browser_snapshot`.
+
+`skills_list` returns at most 20 saved skills, each with at most 40 steps. `mcp_call` reads `~/Library/Application Support/Mac/mcp.json`, fails with `mcp_server_not_configured` when the named server is absent, and maps MCP failures to `mcp_failed` with a safe message (no server content). Its text is capped at 16,000 characters.
 
 ## Safety gate
 
 The engine checks every `tool.call` before it is emitted. Rules live in `engine/src/gate.zig`:
 
 - **deny** (hard, no confirmation): catastrophic shell commands (`rm -rf /`, `rm -rf ~`, `sudo rm`, `mkfs`, `dd … of=/dev/…`, `diskutil eraseDisk`, fork bombs).
+- **deny** `ui_click` and `ui_press` unless the target resolves to a labeled control in the latest screen read.
 - **ask** (send `confirm`, wait for `permission.decision`):
   - every `shell_run` call;
+  - every `mcp_call` call (runs a user-configured external tool; the reason names the tool and server);
   - `ui_click` / `ui_press` whose target element's title matches send, delete, remove, buy, purchase, pay, confirm, allow, continue or submit (whole words, case-insensitive);
   - `ui_set_value` or `ui_type` into an element whose title matches password, passcode, secret, token or key.
-- **allow**: everything else.
+- **allow**: everything else, including screen memory recall, screen zoom, context digest, browser bridge tools and skills listing.
 
 `confirm` denial adds a `tool.result` error with `error: "declined_by_user"` and the turn continues.
 

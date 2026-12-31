@@ -40,6 +40,7 @@ public final class CheckRunner {
     }
 }
 
+@MainActor
 public func check(_ name: String, _ body: @escaping () async throws -> Void) {
     CheckRunner.shared.add(name, body)
 }
@@ -54,4 +55,11 @@ public func expectEqual<T: Equatable>(_ actual: T, _ expected: T, _ message: Str
     if actual != expected {
         throw CheckFailure("\(message): expected \(expected), got \(actual)")
     }
+}
+
+public func require<T>(_ value: T?, _ message: String) throws -> T {
+    guard let value else {
+        throw CheckFailure("missing \(message)")
+    }
+    return value
 }

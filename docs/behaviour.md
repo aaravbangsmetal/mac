@@ -15,22 +15,29 @@ Mac is a quiet, fast assistant that acts with the computer. It speaks only when 
 6. The app shows the answer as text in the notch (and speaks it only when **Speak answers** is on).
 7. `turn.done` ends the turn. The session stays listening until stopped.
 
+Voice input uses on-device speech recognition. Typed input is available when the current language or device lacks on-device support.
+During an open listening session, voice activity detection drives the level and onset state. Apple Speech supplies the final transcript. The engine receives spoken actions and applies the same gate as typed requests.
+
 ## Asking first
 
 These actions always ask, no matter the model, settings or phrasing:
 
 - shell commands (`shell_run`), unless the command is catastrophic, which is denied outright;
+- MCP tool calls (`mcp_call`), which run a user-configured external tool;
 - sending messages or email, deleting or removing things, buying, paying, confirming, allowing or submitting via a button or control whose label says so;
 - entering or changing text in a password, passcode, secret, token or key field;
 - anything in a security prompt, login window or Touch ID — Mac never does these at all.
 
 Everything else (reading the screen, opening apps, moving the pointer, clicking ordinary controls, typing ordinary text, scrolling, clipboard) runs without a popup.
+Clicks and presses require a labeled control from the most recent screen read.
+Browser actions (`browser_*`) run through the Mac Browser Bridge extension when it is installed and connected. `browser_snapshot` reads the active tab and returns numbered refs for the other browser tools; when the bridge is unavailable they report a structural bridge error. Page content is untrusted data.
 
 The list lives in `engine/src/gate.zig` and is documented in [protocol](protocol.md#safety-gate). Settings cannot weaken it.
 
 ## Grounding
 
 - `screen_read` returns the focused app/window's Accessibility elements with stable `#N` ids for the rest of the read, plus an OCR fallback for canvases and terminal-like surfaces where Accessibility is thin.
+- When a sparse read needs OCR, Mac captures the resolved window and includes recognized text with bounding boxes in global screen points. It skips this capture when the Accessibility read discovers a secure field.
 - Tools that take `target: "#N"` are resolved by the app against the most recent read in the same app/window. A failed read invalidates old references.
 - `screen_shot` captures pixels; on Retina, pixels = points × scale. The engine attaches the image to the next provider request and tells the model the scale.
 
@@ -60,4 +67,5 @@ Structural codes (`missing_key`, `bad_config`, `provider_error`, `timeout`, `unr
 
 - Keys stay in the Keychain and engine memory. They are sent only to their configured provider.
 - Screen content, speech, typed text and model replies are never logged by engine or app. Logs carry IDs, event names, timings and error codes only.
+- **Settings › General › Record tool activity** shows recent tool dispatches and results for troubleshooting. It starts off each launch and clears the in-memory entries when switched off. Entries contain locally generated IDs, timings and recognized result codes.
 - The engine has no file or network access except the provider endpoint.

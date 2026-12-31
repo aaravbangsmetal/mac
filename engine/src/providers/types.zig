@@ -71,6 +71,12 @@ pub const Message = struct {
 
 pub const DeltaFn = *const fn (ctx: ?*anyopaque, delta: []const u8) void;
 pub const CancelFn = *const fn (ctx: ?*anyopaque) bool;
+/// Progress hook for provider-side work (for example CLI tool activity). The
+/// id is stable across the running and finished events of one step.
+pub const StepFn = *const fn (ctx: ?*anyopaque, id: []const u8, label: []const u8, status: []const u8) void;
+/// Asks the engine to obtain the user's permission for a provider-side action.
+/// Blocks until the user decides or the turn is cancelled; false means no.
+pub const ConfirmFn = *const fn (ctx: ?*anyopaque, reason: []const u8) bool;
 
 pub const Context = struct {
     /// Arena allocator for the returned Response; all returned strings are
@@ -88,6 +94,16 @@ pub const Context = struct {
     cancel_ctx: ?*anyopaque,
     /// Plain allocator for transport bookkeeping (not the response arena).
     scratch: std.mem.Allocator = std.heap.page_allocator,
+    /// Optional progress callback; provider routes without progress ignore it.
+    on_step: ?StepFn = null,
+    on_step_ctx: ?*anyopaque = null,
+    /// Optional confirmation callback; null keeps the route's conservative
+    /// fallback (decline/cancel provider-side permission requests).
+    confirm: ?ConfirmFn = null,
+    confirm_ctx: ?*anyopaque = null,
+    /// Opaque per-engine warm CLI session store (`cli.Cache`). Null keeps the
+    /// process-per-call behaviour.
+    cli_cache: ?*anyopaque = null,
 };
 
 pub const Response = struct {

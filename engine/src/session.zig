@@ -277,6 +277,9 @@ pub const Engine = struct {
     early_emitted: std.ArrayList([]u8) = .empty,
     early_gen: u64 = 0,
     early_seq: u64 = 0,
+    /// Warm CLI child kept across CLI-route turns.
+    cli_cache: providers.cli.Cache,
+    cli_confirm_seq: u64 = 0,
     /// Mid-turn steering note waiting for the next provider request.
     steer_text: []u8 = &.{},
     steer_last_sent: []u8 = &.{},
@@ -292,6 +295,7 @@ pub const Engine = struct {
             .io = undefined,
             .http_client = undefined,
             .agenda = agenda_mod.TaskAgenda.init(alloc),
+            .cli_cache = undefined,
         };
         errdefer alloc.destroy(engine);
 
@@ -313,6 +317,7 @@ pub const Engine = struct {
         engine.threaded = std.Io.Threaded.init(alloc, .{ .environ = processEnviron() });
         errdefer engine.threaded.deinit();
         engine.io = engine.threaded.io();
+        engine.cli_cache = providers.cli.Cache.init(engine.io);
         engine.http_client = .{
             .allocator = alloc,
             .io = engine.io,
@@ -339,6 +344,7 @@ pub const Engine = struct {
         while (self.active_turns > 0) {
             self.cond.waitUncancelable(self.io, &self.mutex);
         }
+        self.cli_cache.deinit();
         for (self.inbox.items) |msg| self.alloc.free(msg.bytes);
         self.inbox.deinit(self.alloc);
         for (self.outbox.items) |ev| event_alloc.free(ev);
@@ -590,12 +596,17 @@ pub const Engine = struct {
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
         if (self.closed) return;
-        if (cfg.provider) |v| self.replaceOwned(&self.cfg_provider, v);
+        var provider_changed = false;
+        if (cfg.provider) |v| {
+            if (!std.mem.eql(u8, self.cfg_provider, v)) provider_changed = true;
+            self.replaceOwned(&self.cfg_provider, v);
+        }
         if (cfg.base_url) |v| self.replaceOwned(&self.cfg_base_url, v);
         if (cfg.model) |v| self.replaceOwned(&self.cfg_model, v);
         if (cfg.api_key) |v| self.replaceOwned(&self.cfg_api_key, v);
         if (cfg.language) |v| self.replaceOwned(&self.cfg_language, v);
         if (cfg.speak) |v| self.cfg_speak = v;
+        if (provider_changed) self.cli_cache.invalidate();
         const ev = protocol.encodeConfigured(
             event_alloc,
             self.cfg_provider,
@@ -618,6 +629,7 @@ pub const Engine = struct {
         defer self.mutex.unlock(self.io);
         if (self.closed) return;
         _ = self.interruptTurnLocked();
+        self.cli_cache.invalidate();
         self.agenda.clear();
         self.session_open = false;
         freeOwned(self.alloc, &self.last_partial);
@@ -808,6 +820,7 @@ pub const Engine = struct {
         self.clearSteerLocked();
         freeOwned(self.alloc, &self.last_partial);
         if (self.agenda.active() == null) return false;
+        self.cli_cache.invalidate();
         self.agenda.pauseActive();
         self.screen_map.clear();
         self.sendTurnDoneLocked(null, "cancelled");
@@ -1059,6 +1072,31 @@ fn providerShouldCancel(ctx: ?*anyopaque) bool {
     return isCancelled(job.engine, job.gen);
 }
 
+fn onProviderStep(ctx: ?*anyopaque, id: []const u8, label: []const u8, status: []const u8) void {
+    const job: *TurnJob = @ptrCast(@alignCast(ctx.?));
+    job.engine.sendStep(job.gen, id, label, status);
+}
+
+fn onProviderConfirm(ctx: ?*anyopaque, reason: []const u8) bool {
+    const job: *TurnJob = @ptrCast(@alignCast(ctx.?));
+    const engine = job.engine;
+    engine.mutex.lockUncancelable(engine.io);
+    if (engine.closed or !engine.generation.isCurrent(job.gen)) {
+        engine.mutex.unlock(engine.io);
+        return false;
+    }
+    engine.cli_confirm_seq +%= 1;
+    var id_buf: [48]u8 = undefined;
+    const id = std.fmt.bufPrint(&id_buf, "cli_confirm_{d}", .{engine.cli_confirm_seq}) catch {
+        engine.mutex.unlock(engine.io);
+        return false;
+    };
+    engine.mutex.unlock(engine.io);
+    if (!engine.beginPending(job.gen, .permission, id)) return false;
+    engine.sendConfirm(job.gen, id, "cli", "{}", reason);
+    return engine.waitPermission(job.gen) orelse false;
+}
+
 fn finishLocked(engine: *Engine, job: *TurnJob, status: []const u8, notice: ?Notice) void {
     if (engine.closed or !engine.generation.isCurrent(job.gen)) return;
     if (notice) |n| {
@@ -1263,6 +1301,11 @@ fn runTurn(job: *TurnJob) void {
             .should_cancel = providerShouldCancel,
             .cancel_ctx = @ptrCast(job),
             .scratch = engine.alloc,
+            .on_step = onProviderStep,
+            .on_step_ctx = @ptrCast(job),
+            .confirm = onProviderConfirm,
+            .confirm_ctx = @ptrCast(job),
+            .cli_cache = @ptrCast(&engine.cli_cache),
         };
         const response = providers.stream(&ctx) catch |err| {
             if (err == error.Cancelled) return;
@@ -1423,6 +1466,12 @@ fn runTurn(job: *TurnJob) void {
                         failTurn(job, oom_notice.code, oom_notice.message, null);
                         return;
                     }
+                } else if (std.mem.eql(u8, call.name, "screen_zoom")) {
+                    const zoom = parseScreenZoom(arena, outcome.output_json);
+                    if (!appendToolMessage(job, call.id, call.name, true, zoom.note, zoom.image)) {
+                        failTurn(job, oom_notice.code, oom_notice.message, null);
+                        return;
+                    }
                 } else {
                     if (!appendToolMessage(job, call.id, call.name, true, outcome.output_json, null)) {
                         failTurn(job, oom_notice.code, oom_notice.message, null);
@@ -1515,10 +1564,10 @@ fn formatNumber(arena: Allocator, value: f64, fallback: []const u8) []const u8 {
     return std.fmt.allocPrint(arena, "{d}", .{value}) catch fallback;
 }
 
-/// Turns a screen_shot result into a text note plus an image attachment. The
-/// raw base64 only lives in the image, never in text context.
-fn parseScreenShot(arena: Allocator, output_json: []const u8) ScreenShotData {
-    const generic = "Screenshot attached.";
+/// Turns a screen_shot or screen_zoom result into a text note plus an image
+/// attachment. The raw base64 only lives in the image, never in text context.
+fn parseScreenshot(arena: Allocator, output_json: []const u8, zoomed: bool) ScreenShotData {
+    const generic = if (zoomed) "Zoomed screenshot attached." else "Screenshot attached.";
     const value = std.json.parseFromSliceLeaky(std.json.Value, arena, output_json, .{}) catch {
         return .{ .note = generic, .image = null };
     };
@@ -1535,7 +1584,12 @@ fn parseScreenShot(arena: Allocator, output_json: []const u8) ScreenShotData {
     const w_str = formatNumber(arena, width, "0");
     const h_str = formatNumber(arena, height, "0");
     const s_str = formatNumber(arena, scale, "1");
-    const note = std.fmt.allocPrint(arena, "Screenshot attached ({s} x {s} px, scale {s}; divide pixels by scale for screen points.)", .{ w_str, h_str, s_str }) catch generic;
+    const note = if (!zoomed)
+        std.fmt.allocPrint(arena, "Screenshot attached ({s} x {s} px, scale {s}; divide pixels by scale for screen points.)", .{ w_str, h_str, s_str }) catch generic
+    else if (originPoint(arena, obj)) |origin|
+        std.fmt.allocPrint(arena, "Zoomed screenshot attached ({s} x {s} px, scale {s}, origin {s}; divide pixels by scale for screen points.)", .{ w_str, h_str, s_str, origin }) catch generic
+    else
+        std.fmt.allocPrint(arena, "Zoomed screenshot attached ({s} x {s} px, scale {s}; divide pixels by scale for screen points.)", .{ w_str, h_str, s_str }) catch generic;
     return .{
         .note = note,
         .image = .{
@@ -1546,6 +1600,25 @@ fn parseScreenShot(arena: Allocator, output_json: []const u8) ScreenShotData {
             .scale = scale,
         },
     };
+}
+
+fn originPoint(arena: Allocator, obj: std.json.ObjectMap) ?[]const u8 {
+    const origin = obj.get("origin") orelse return null;
+    const point = switch (origin) {
+        .object => |o| o,
+        else => return null,
+    };
+    const x = formatNumber(arena, jsonNumber(point.get("x")) orelse 0, "0");
+    const y = formatNumber(arena, jsonNumber(point.get("y")) orelse 0, "0");
+    return std.fmt.allocPrint(arena, "{s},{s}", .{ x, y }) catch null;
+}
+
+fn parseScreenShot(arena: Allocator, output_json: []const u8) ScreenShotData {
+    return parseScreenshot(arena, output_json, false);
+}
+
+fn parseScreenZoom(arena: Allocator, output_json: []const u8) ScreenShotData {
+    return parseScreenshot(arena, output_json, true);
 }
 
 fn appendEscapedText(list: *std.ArrayList(u8), arena: Allocator, text: []const u8, max_len: usize) void {
@@ -1708,6 +1781,32 @@ test "screen_shot parsing replaces base64 with a note and keeps image" {
     const missing = parseScreenShot(a, "{}");
     try std.testing.expect(missing.image == null);
     try std.testing.expectEqualStrings("Screenshot attached.", missing.note);
+}
+
+test "screen_zoom parsing replaces base64 with an origin note and keeps image" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const zoom = parseScreenZoom(a,
+        \\{"width":1200,"height":800,"scale":2,"mime":"image/jpeg","image_base64":"QUJD","origin":{"x":10,"y":20}}
+    );
+    try std.testing.expectEqualStrings("Zoomed screenshot attached (1200 x 800 px, scale 2, origin 10,20; divide pixels by scale for screen points.)", zoom.note);
+    try std.testing.expect(zoom.image != null);
+    try std.testing.expectEqualStrings("image/jpeg", zoom.image.?.mime);
+    try std.testing.expectEqualStrings("QUJD", zoom.image.?.base64);
+    try std.testing.expectEqual(@as(f64, 1200), zoom.image.?.width);
+    try std.testing.expectEqual(@as(f64, 800), zoom.image.?.height);
+    try std.testing.expect(std.mem.indexOf(u8, zoom.note, "QUJD") == null);
+
+    const no_origin = parseScreenZoom(a,
+        \\{"width":300,"height":200,"scale":1,"mime":"image/png","image_base64":"WllZ"}
+    );
+    try std.testing.expectEqualStrings("Zoomed screenshot attached (300 x 200 px, scale 1; divide pixels by scale for screen points.)", no_origin.note);
+    try std.testing.expect(no_origin.image != null);
+
+    const missing = parseScreenZoom(a, "{}");
+    try std.testing.expect(missing.image == null);
+    try std.testing.expectEqualStrings("Zoomed screenshot attached.", missing.note);
 }
 
 test "argument normalisation accepts objects and rejects other JSON" {
@@ -1945,6 +2044,20 @@ fn expectSessionEvent(engine: *Engine, event_type: []const u8, key: []const u8, 
     return error.MissingSessionEvent;
 }
 
+fn expectSessionStep(engine: *Engine, label: []const u8, status: []const u8) !void {
+    for (0..32) |_| {
+        const event = engine.waitEvent(2000) orelse return error.MissingSessionStep;
+        defer event_alloc.free(event);
+        const value = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, event, .{});
+        defer value.deinit();
+        const object = value.value.object;
+        if (!std.mem.eql(u8, object.get("type").?.string, "step")) continue;
+        if (std.mem.eql(u8, object.get("label").?.string, label) and
+            std.mem.eql(u8, object.get("status").?.string, status)) return;
+    }
+    return error.MissingSessionStep;
+}
+
 const SteerHook = struct {
     calls: std.atomic.Value(usize) = .init(0),
     saw_steer: std.atomic.Value(bool) = .init(false),
@@ -2098,6 +2211,263 @@ test "mid-turn partial steers the next provider request after tool results" {
     try expectSessionEvent(engine, "turn.done", "status", "ok");
     try testing.expect(steer_test_hook_state.saw_steer.load(.acquire));
     try testing.expectEqual(@as(usize, 2), steer_test_hook_state.calls.load(.monotonic));
+}
+
+const ZoomHookState = struct {
+    calls: std.atomic.Value(usize) = .init(0),
+    saw_image: std.atomic.Value(bool) = .init(false),
+};
+
+var zoom_test_hook_state: ZoomHookState = .{};
+
+fn zoomTestProviderHook(ctx: *const providers.Context) providers.Error!providers.Response {
+    const n = zoom_test_hook_state.calls.fetchAdd(1, .monotonic);
+    if (n == 0) {
+        const calls = ctx.alloc.alloc(providers.ToolCall, 1) catch return error.OutOfMemory;
+        calls[0] = .{
+            .id = ctx.alloc.dupe(u8, "zoom_tool_1") catch return error.OutOfMemory,
+            .name = ctx.alloc.dupe(u8, "screen_zoom") catch return error.OutOfMemory,
+            .arguments = ctx.alloc.dupe(u8, "{\"x\":10,\"y\":20,\"w\":30,\"h\":40}") catch return error.OutOfMemory,
+        };
+        return .{ .text = ctx.alloc.dupe(u8, "") catch return error.OutOfMemory, .tool_calls = calls };
+    }
+    for (ctx.messages) |m| {
+        if (m.role != .tool or !std.mem.eql(u8, m.tool_name, "screen_zoom")) continue;
+        if (std.mem.indexOf(u8, m.text, "QUJD") != null) return error.ProviderError;
+        if (std.mem.indexOf(u8, m.text, "Zoomed screenshot attached (1200 x 800 px, scale 2, origin 10,20") == null) return error.ProviderError;
+        const img = m.image orelse return error.ProviderError;
+        if (!std.mem.eql(u8, img.base64, "QUJD")) return error.ProviderError;
+        if (!std.mem.eql(u8, img.mime, "image/jpeg")) return error.ProviderError;
+        if (img.width != 1200 or img.height != 800 or img.scale != 2) return error.ProviderError;
+        const body = providers.openai.buildRequest(ctx.alloc, ctx.config, ctx.system_prompt, ctx.messages) catch return error.OutOfMemory;
+        if (std.mem.indexOf(u8, body, "data:image/jpeg;base64,QUJD") == null) return error.ProviderError;
+        zoom_test_hook_state.saw_image.store(true, .release);
+        return .{ .text = ctx.alloc.dupe(u8, "Zoomed.") catch return error.OutOfMemory, .tool_calls = &.{} };
+    }
+    return error.ProviderError;
+}
+
+test "screen_zoom results attach the image and keep base64 out of tool text" {
+    const testing = std.testing;
+    const gpa = testing.allocator;
+    zoom_test_hook_state = .{};
+    providers.test_hook = zoomTestProviderHook;
+    defer providers.test_hook = null;
+    const engine = try Engine.create(gpa);
+    defer engine.destroy();
+
+    try testing.expect(engine.enqueueInbox("{\"type\":\"configure\",\"provider\":\"mock\"}"));
+    try testing.expect(engine.enqueueInbox("{\"type\":\"session.start\"}"));
+    try expectSessionEvent(engine, "state", "state", "listening");
+    try testing.expect(engine.enqueueInbox("{\"type\":\"user.final\",\"text\":\"zoom the small text\"}"));
+
+    const wire_id = try expectSessionEventValue(engine, "tool.call", "id");
+    defer gpa.free(wire_id);
+    const result = try std.fmt.allocPrint(
+        gpa,
+        "{{\"type\":\"tool.result\",\"id\":\"{s}\",\"ok\":true,\"output\":{{\"width\":1200,\"height\":800,\"scale\":2,\"mime\":\"image/jpeg\",\"image_base64\":\"QUJD\",\"origin\":{{\"x\":10,\"y\":20}}}}}}",
+        .{wire_id},
+    );
+    defer gpa.free(result);
+    try testing.expect(engine.enqueueInbox(result));
+
+    try expectSessionEvent(engine, "say", "text", "Zoomed.");
+    try expectSessionEvent(engine, "turn.done", "status", "ok");
+    try testing.expect(zoom_test_hook_state.saw_image.load(.acquire));
+    try testing.expectEqual(@as(usize, 2), zoom_test_hook_state.calls.load(.monotonic));
+}
+
+const TestCliChild = struct {
+    queue: [16][]const u8 = undefined,
+    queue_len: usize = 0,
+    queue_pos: usize = 0,
+    stall_prompts: bool = false,
+    request_permission: bool = false,
+    close_calls: std.atomic.Value(usize) = .init(0),
+    initialize_calls: std.atomic.Value(usize) = .init(0),
+    prompt_calls: std.atomic.Value(usize) = .init(0),
+    saw_allow_response: std.atomic.Value(bool) = .init(false),
+    saw_deny_response: std.atomic.Value(bool) = .init(false),
+
+    fn pushLine(self: *TestCliChild, line: []const u8) void {
+        if (self.queue_len < self.queue.len) {
+            self.queue[self.queue_len] = line;
+            self.queue_len += 1;
+        }
+    }
+
+    fn write(ctx: *anyopaque, line: []const u8) anyerror!void {
+        const self: *TestCliChild = @ptrCast(@alignCast(ctx));
+        if (std.mem.indexOf(u8, line, "\"optionId\":\"opt_allow\"") != null) {
+            self.saw_allow_response.store(true, .release);
+        }
+        if (std.mem.indexOf(u8, line, "\"optionId\":\"opt_deny\"") != null) {
+            self.saw_deny_response.store(true, .release);
+        }
+        if (std.mem.indexOf(u8, line, "\"method\":\"initialize\"") != null) {
+            _ = self.initialize_calls.fetchAdd(1, .monotonic);
+            self.pushLine("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":1,\"agentCapabilities\":{}}}");
+        } else if (std.mem.indexOf(u8, line, "\"method\":\"session/new\"") != null) {
+            self.pushLine("{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"sessionId\":\"sess_1\"}}");
+        } else if (std.mem.indexOf(u8, line, "\"method\":\"session/prompt\"") != null) {
+            _ = self.prompt_calls.fetchAdd(1, .monotonic);
+            if (!self.stall_prompts) {
+                if (self.request_permission) {
+                    self.pushLine("{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"session/request_permission\",\"params\":{\"sessionId\":\"sess_1\",\"toolCall\":{\"toolCallId\":\"tc_1\",\"title\":\"Run shell\"},\"options\":[{\"optionId\":\"opt_allow\",\"kind\":\"allow_once\"},{\"optionId\":\"opt_deny\",\"kind\":\"reject_once\"}]}}");
+                }
+                self.pushLine("{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"sess_1\",\"update\":{\"sessionUpdate\":\"agent_message_chunk\",\"content\":{\"type\":\"text\",\"text\":\"Done.\"}}}}");
+                self.pushLine("{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{\"stopReason\":\"end_turn\"}}");
+            }
+        }
+    }
+
+    fn read(ctx: *anyopaque, alloc: Allocator, timeout_ms: u64) anyerror!?[]u8 {
+        _ = timeout_ms;
+        const self: *TestCliChild = @ptrCast(@alignCast(ctx));
+        if (self.queue_pos >= self.queue_len) return error.Timeout;
+        const line = self.queue[self.queue_pos];
+        self.queue_pos += 1;
+        return try alloc.dupe(u8, line);
+    }
+
+    fn close(ctx: *anyopaque) void {
+        const self: *TestCliChild = @ptrCast(@alignCast(ctx));
+        _ = self.close_calls.fetchAdd(1, .monotonic);
+    }
+
+    fn transport(self: *TestCliChild) providers.cli.Transport {
+        return .{
+            .ctx = @ptrCast(self),
+            .write_line = TestCliChild.write,
+            .read_line = TestCliChild.read,
+            .close = TestCliChild.close,
+        };
+    }
+};
+
+test "cli engine reuses one child across turns and session stop closes it" {
+    const testing = std.testing;
+    var child = TestCliChild{};
+    providers.cli.test_transport = child.transport();
+    defer providers.cli.test_transport = null;
+    const engine = try Engine.create(testing.allocator);
+    defer engine.destroy();
+
+    try testing.expect(engine.enqueueInbox("{\"type\":\"configure\",\"provider\":\"opencode\"}"));
+    try testing.expect(engine.enqueueInbox("{\"type\":\"session.start\"}"));
+    try expectSessionEvent(engine, "state", "state", "listening");
+
+    try testing.expect(engine.enqueueInbox("{\"type\":\"user.final\",\"text\":\"one\"}"));
+    try expectSessionStep(engine, "Working in the CLI", "running");
+    try expectSessionStep(engine, "Working in the CLI", "done");
+    try expectSessionEvent(engine, "say", "text", "Done.");
+    try expectSessionEvent(engine, "turn.done", "status", "ok");
+    try testing.expectEqual(@as(usize, 0), child.close_calls.load(.monotonic));
+
+    try testing.expect(engine.enqueueInbox("{\"type\":\"user.final\",\"text\":\"two\"}"));
+    try expectSessionEvent(engine, "say", "text", "Done.");
+    try expectSessionEvent(engine, "turn.done", "status", "ok");
+    try testing.expectEqual(@as(usize, 1), child.initialize_calls.load(.monotonic));
+    try testing.expectEqual(@as(usize, 2), child.prompt_calls.load(.monotonic));
+    try testing.expectEqual(@as(usize, 0), child.close_calls.load(.monotonic));
+    try expectSessionEvent(engine, "state", "state", "listening");
+
+    try testing.expect(engine.enqueueInbox("{\"type\":\"session.stop\"}"));
+    try expectSessionEvent(engine, "state", "state", "idle");
+    try testing.expectEqual(@as(usize, 1), child.close_calls.load(.monotonic));
+}
+
+test "cli permission requests reach the engine confirm event and honor the decision" {
+    const testing = std.testing;
+    for ([_]bool{ true, false }) |allow| {
+        var child = TestCliChild{ .request_permission = true };
+        providers.cli.test_transport = child.transport();
+        defer providers.cli.test_transport = null;
+        const engine = try Engine.create(testing.allocator);
+        defer engine.destroy();
+
+        try testing.expect(engine.enqueueInbox("{\"type\":\"configure\",\"provider\":\"opencode\"}"));
+        try testing.expect(engine.enqueueInbox("{\"type\":\"session.start\"}"));
+        try expectSessionEvent(engine, "state", "state", "listening");
+        try testing.expect(engine.enqueueInbox("{\"type\":\"user.final\",\"text\":\"run a command\"}"));
+
+        const confirm_id = try expectSessionEventValue(engine, "confirm", "id");
+        defer testing.allocator.free(confirm_id);
+        try testing.expect(std.mem.startsWith(u8, confirm_id, "cli_confirm_"));
+        const decision = try std.fmt.allocPrint(
+            testing.allocator,
+            "{{\"type\":\"permission.decision\",\"id\":\"{s}\",\"allow\":{s}}}",
+            .{ confirm_id, if (allow) "true" else "false" },
+        );
+        defer testing.allocator.free(decision);
+        try testing.expect(engine.enqueueInbox(decision));
+
+        try expectSessionEvent(engine, "say", "text", "Done.");
+        try expectSessionEvent(engine, "turn.done", "status", "ok");
+        if (allow) {
+            try testing.expect(child.saw_allow_response.load(.acquire));
+            try testing.expect(!child.saw_deny_response.load(.acquire));
+        } else {
+            try testing.expect(child.saw_deny_response.load(.acquire));
+            try testing.expect(!child.saw_allow_response.load(.acquire));
+        }
+    }
+}
+
+test "session stop cancels an active CLI turn and closes its child" {
+    const testing = std.testing;
+    var child = TestCliChild{ .stall_prompts = true };
+    providers.cli.test_transport = child.transport();
+    defer providers.cli.test_transport = null;
+    const engine = try Engine.create(testing.allocator);
+    defer engine.destroy();
+
+    try testing.expect(engine.enqueueInbox("{\"type\":\"configure\",\"provider\":\"opencode\"}"));
+    try testing.expect(engine.enqueueInbox("{\"type\":\"session.start\"}"));
+    try expectSessionEvent(engine, "state", "state", "listening");
+    try testing.expect(engine.enqueueInbox("{\"type\":\"user.final\",\"text\":\"wait\"}"));
+
+    var started = false;
+    for (0..200) |_| {
+        if (child.prompt_calls.load(.monotonic) > 0) {
+            started = true;
+            break;
+        }
+        std.Io.sleep(engine.io, .{ .nanoseconds = 10 * std.time.ns_per_ms }, .awake) catch {};
+    }
+    try testing.expect(started);
+
+    try testing.expect(engine.enqueueInbox("{\"type\":\"session.stop\"}"));
+    try expectSessionEvent(engine, "turn.done", "status", "cancelled");
+    try expectSessionEvent(engine, "state", "state", "idle");
+
+    var closed = false;
+    for (0..200) |_| {
+        if (child.close_calls.load(.monotonic) > 0) {
+            closed = true;
+            break;
+        }
+        std.Io.sleep(engine.io, .{ .nanoseconds = 10 * std.time.ns_per_ms }, .awake) catch {};
+    }
+    try testing.expect(closed);
+}
+
+test "engine destroy closes a warm CLI child" {
+    const testing = std.testing;
+    var child = TestCliChild{};
+    providers.cli.test_transport = child.transport();
+    defer providers.cli.test_transport = null;
+    {
+        const engine = try Engine.create(testing.allocator);
+        try testing.expect(engine.enqueueInbox("{\"type\":\"configure\",\"provider\":\"opencode\"}"));
+        try testing.expect(engine.enqueueInbox("{\"type\":\"session.start\"}"));
+        try expectSessionEvent(engine, "state", "state", "listening");
+        try testing.expect(engine.enqueueInbox("{\"type\":\"user.final\",\"text\":\"one\"}"));
+        try expectSessionEvent(engine, "turn.done", "status", "ok");
+        try testing.expectEqual(@as(usize, 0), child.close_calls.load(.monotonic));
+        engine.destroy();
+    }
+    try testing.expectEqual(@as(usize, 1), child.close_calls.load(.monotonic));
 }
 
 test "cli provider spawn failure reports provider_error notice" {

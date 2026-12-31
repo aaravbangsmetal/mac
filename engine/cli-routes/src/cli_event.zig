@@ -9,11 +9,16 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 
+/// Coarse tool category used for generic progress labels. Never contains
+/// arguments or command text.
+pub const ToolKind = enum { command, edit, tool };
+
 pub const ToolCall = struct {
     id: []const u8,
     name: []const u8,
     /// Always valid JSON; `{}` when the route omitted arguments.
     arguments_json: []const u8,
+    kind: ToolKind = .tool,
 };
 
 pub const ToolResult = struct {

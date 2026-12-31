@@ -1,0 +1,10 @@
+.DS_Store
+.build/
+.swiftpm/
+dist/
+engine/zig-out/
+engine/.zig-cache/
+engine/zig-cache/
+xcuserdata/
+*.xcodeproj
+*.xcworkspace

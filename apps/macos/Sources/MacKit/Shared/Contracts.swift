@@ -1,0 +1,89 @@
+import Foundation
+
+/// A JSON object crossing the engine boundary.
+public struct RawMessage: @unchecked Sendable {
+    public let dictionary: [String: Any]
+
+    public init(_ dictionary: [String: Any]) {
+        self.dictionary = dictionary
+    }
+
+    public var type: String {
+        dictionary["type"] as? String ?? ""
+    }
+}
+
+/// The outcome of one tool call executed by the Mac app.
+public struct ToolResult: @unchecked Sendable {
+    public var ok: Bool
+    public var output: [String: Any]
+    public var error: String?
+
+    public init(ok: Bool, output: [String: Any] = [:], error: String? = nil) {
+        self.ok = ok
+        self.output = output
+        self.error = error
+    }
+
+    public var dictionary: [String: Any] {
+        var result: [String: Any] = ["ok": ok, "output": output]
+        if let error {
+            result["error"] = error
+        }
+        return result
+    }
+}
+
+/// Executes engine-requested tools on the Mac.
+@MainActor
+public protocol ToolExecuting: AnyObject {
+    func execute(name: String, arguments: [String: Any]) async -> ToolResult
+}
+
+/// A gate request waiting for the user's Allow/Deny in the notch.
+public struct ConfirmationRequest: Equatable, Sendable, Identifiable {
+    public let id: String
+    public let name: String
+    public let reason: String
+    public let argumentsText: String
+
+    public init(id: String, name: String, reason: String, argumentsText: String) {
+        self.id = id
+        self.name = name
+        self.reason = reason
+        self.argumentsText = argumentsText
+    }
+}
+
+/// The five visible states of the notch plus failure.
+public enum NotchPhase: String, Sendable, Equatable {
+    case idle
+    case listening
+    case thinking
+    case acting
+    case speaking
+    case failed
+}
+
+/// Non-secret provider settings shared by settings UI and the engine bridge.
+public struct ProviderSettings: Equatable, Sendable {
+    public var provider: String
+    public var baseURL: String
+    public var model: String
+    public var language: String
+    public var speakAnswers: Bool
+
+    public init(
+        provider: String = "openai",
+        baseURL: String = "https://api.openai.com/v1",
+        model: String = "",
+        language: String = "en",
+        speakAnswers: Bool = false
+    ) {
+        self.provider = provider
+        self.baseURL = baseURL
+        self.model = model
+        self.language = language
+        self.speakAnswers = speakAnswers
+    }
+}

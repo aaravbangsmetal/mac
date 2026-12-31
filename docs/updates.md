@@ -44,7 +44,15 @@ Lifecycle:
 
 ## Required Info.plist keys
 
-The bundle script (`scripts/bundle`, owned separately) must write these keys into the release app's Info.plist. Development bundles should omit `SUFeedURL` and `SUPublicEDKey` so `UpdaterController.start()` stays off.
+`scripts/bundle` writes these keys into the release app's `Info.plist` only when both `MAC_FEED_URL` and `MAC_UPDATE_PUBLIC_KEY` are set and valid:
+
+- `MAC_FEED_URL` must be an absolute `https://` URL with a host and no user information or whitespace; the host may not end in `.invalid`.
+- `MAC_UPDATE_PUBLIC_KEY` must be canonical Base64 that decodes to exactly 32 bytes (an EdDSA public key).
+- Set both or neither. Setting only one, or either invalid value, makes `scripts/bundle` fail before changing the bundle.
+
+`scripts/package` passes both variables through to `scripts/bundle`; the release and package-dry-run workflows supply them from the non-secret repository variables `MAC_FEED_URL` and `MAC_UPDATE_PUBLIC_KEY`. If the variables are empty, release bundles omit the keys until a feed is published.
+
+Development bundles must omit `SUFeedURL` and `SUPublicEDKey` so `UpdaterController.start()` stays off. `scripts/dev` and `scripts/check` clear both variables before calling `scripts/bundle`, and `scripts/check-bundle-config` verifies the dummy-bundle cases (unset, valid, and rejected inputs). Development builds never inherit release update configuration from the shell.
 
 | Key | Type | Value |
 |---|---|---|
@@ -93,7 +101,7 @@ Example appcast:
 ## Release flow
 
 1. Bump the short version and build number; add a `## [version] - YYYY-MM-DD` section to `CHANGELOG.md` (release notes are extracted from this format).
-2. Run `scripts/package <version> <build>` to build the universal signed and notarized `dist/Mac.app`. The release workflow supplies signing and notarization secrets, and injects `SUFeedURL`, `SUPublicEDKey` and `SUEnableAutomaticChecks` into Info.plist through `scripts/bundle`.
+2. Set the repository variables `MAC_FEED_URL` and `MAC_UPDATE_PUBLIC_KEY` (both, non-secret), then run `scripts/package <version> <build>` to build `dist/Mac.app`. The release workflow supplies signing and optional notarization secrets, passes both variables through the environment to `scripts/bundle`, and `scripts/bundle` injects `SUFeedURL`, `SUPublicEDKey` and `SUEnableAutomaticChecks` when they validate. Verify the packaged `Info.plist` carries the intended values.
 3. Archive the app for the update feed (zip, keeping the bundle structure and signature intact), then run `generate_appcast` to sign the archive and update `appcast.xml`.
 4. Publish the archive and `appcast.xml` at the HTTPS locations in the feed, and verify the packaged app's Info.plist carries the matching `SUFeedURL` and `SUPublicEDKey`.
 5. Verify a previous release offers and installs the new one through **Check for Updates…**.
@@ -102,7 +110,7 @@ Release workflow secrets and settings:
 
 - signing certificate and its password, notarization credentials (packaging step);
 - update private key (`generate_keys -x` output) as an encrypted secret, fed to `generate_appcast --ed-key-file -` on stdin;
-- non-secret settings: the HTTPS feed URL and the base64 public key used for `SUFeedURL` and `SUPublicEDKey`.
+- non-secret repository variables: `MAC_FEED_URL` (HTTPS feed URL) and `MAC_UPDATE_PUBLIC_KEY` (base64 public key) used for `SUFeedURL` and `SUPublicEDKey`. Leave both unset to produce a bundle without update configuration.
 
 ## Security notes
 
@@ -113,7 +121,7 @@ Release workflow secrets and settings:
 
 ## Limitations
 
-- The published appcast, release signing key and workflow steps to sign and publish the appcast are pending. `scripts/bundle` does not yet write the required update keys.
+- The published appcast, release signing, notarisation, update-signing key and end-to-end upgrade rehearsal are pending owner setup. `scripts/bundle` now validates and writes the update keys when `MAC_FEED_URL` and `MAC_UPDATE_PUBLIC_KEY` are supplied, and `scripts/check-bundle-config` covers the configuration rules with a dummy bundle; this has not been verified against a real published feed or signed candidate.
 - `UpdaterController` leaves feed fetching, signature verification and installation to Sparkle's standard driver; `AppcastParser`, `UpdatePolicy` and `ReleaseNotes` are pure helpers ready for a custom user driver, pre-flight validation or settings UI, but are not wired into the updater flow yet.
 - No custom update UI, delta updates, channels, phased rollout or settings toggle are included.
 - Package resolution requires network access on first fetch; `Package.resolved` pins Sparkle 2.11.2 for reproducible builds.

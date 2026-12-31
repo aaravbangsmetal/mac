@@ -18,6 +18,8 @@ done
 scripts/build-engine
 swift build --package-path apps/macos
 bin="$(swift build --package-path apps/macos --show-bin-path)"
+# Development bundles never carry release update configuration.
+unset MAC_FEED_URL MAC_UPDATE_PUBLIC_KEY
 scripts/bundle "dist/Mac Dev.app" "$bin/MacApp" io.github.aaravbangsmetal.mac.dev 0.1.0 1
 
 if [ "$launch" -eq 1 ]; then

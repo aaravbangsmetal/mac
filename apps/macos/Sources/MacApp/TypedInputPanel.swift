@@ -34,21 +34,22 @@ struct TypedInputView: View {
     @FocusState private var fieldFocused: Bool
 
     var body: some View {
+        @Bindable var l10n = L10n.shared
         VStack(alignment: .leading, spacing: 10) {
-            TextField("Ask Mac to do something…", text: $model.draft)
+            TextField(l10n.t(.typedInputPlaceholder), text: $model.draft)
                 .textFieldStyle(.roundedBorder)
                 .font(.body)
                 .focused($fieldFocused)
                 .onSubmit { submit() }
-                .accessibilityLabel("Request")
+                .accessibilityLabel(l10n.t(.typedInputRequestLabel))
             HStack(spacing: 8) {
-                Text("Return to send · Esc to close")
+                Text(l10n.t(.typedInputHint))
                     .font(.caption)
                     .foregroundStyle(.secondary)
                 Spacer(minLength: 12)
-                Button("Cancel") { onCancel() }
+                Button(l10n.t(.actionCancel)) { onCancel() }
                     .keyboardShortcut(.cancelAction)
-                Button("Send") { submit() }
+                Button(l10n.t(.actionSend)) { submit() }
                     .buttonStyle(.borderedProminent)
                     .disabled(trimmed.isEmpty)
             }
@@ -92,6 +93,7 @@ final class TypedInputPanel: NSObject, NSWindowDelegate {
             buildPanel()
         }
         guard let panel else { return }
+        panel.title = L10n.shared.t(.typedInputTitle)
         if !NSApp.isActive {
             let front = NSWorkspace.shared.frontmostApplication
             if front?.processIdentifier != ProcessInfo.processInfo.processIdentifier {
@@ -122,7 +124,7 @@ final class TypedInputPanel: NSObject, NSWindowDelegate {
             backing: .buffered,
             defer: false
         )
-        window.title = "Type to Mac"
+        window.title = L10n.shared.t(.typedInputTitle)
         window.isReleasedWhenClosed = false
         window.isFloatingPanel = true
         window.level = .floating

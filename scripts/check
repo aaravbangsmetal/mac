@@ -43,14 +43,21 @@ if [ "$mode" = "engine" ]; then
   exit 0
 fi
 
+echo "== strings"
+scripts/check-strings
+echo "ok"
+
 echo "== app"
 swift build --package-path apps/macos
 swift run --package-path apps/macos mac-app-test
 
 echo "== bundle"
+# Development bundles never inherit release update credentials from the shell.
+unset MAC_FEED_URL MAC_UPDATE_PUBLIC_KEY
 bin="$(swift build --package-path apps/macos --show-bin-path)"
 scripts/bundle "dist/Mac Dev.app" "$bin/MacApp" io.github.aaravbangsmetal.mac.dev 0.1.0 1
 codesign --verify --deep --strict "dist/Mac Dev.app"
+scripts/check-bundle-config
 echo "ok"
 
 echo "check: ok"

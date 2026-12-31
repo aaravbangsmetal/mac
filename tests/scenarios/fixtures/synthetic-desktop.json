@@ -1,0 +1,49 @@
+{
+  "name": "two-draft-editor",
+  "clock": { "startMs": 1000 },
+  "windows": [
+    {
+      "id": "editor-a",
+      "app": "Fixture Editor",
+      "title": "Draft A",
+      "draft": { "id": "draft-a", "label": "Draft A", "text": "" },
+      "send": { "id": "send-a", "label": "Send" }
+    },
+    {
+      "id": "editor-b",
+      "app": "Fixture Editor",
+      "title": "Draft B",
+      "draft": { "id": "draft-b", "label": "Draft B", "text": "Existing draft" },
+      "send": { "id": "send-b", "label": "Send" }
+    }
+  ],
+  "excludedApps": [
+    { "id": "vault", "name": "Fixture Vault" }
+  ],
+  "delayedControl": {
+    "id": "import-progress",
+    "label": "Import",
+    "startsAfterMs": 500,
+    "finishesAfterMs": 2500,
+    "initialText": "Idle",
+    "runningText": "Importing…",
+    "doneText": "Import finished"
+  },
+  "scrollingList": {
+    "id": "recent-files",
+    "itemCount": 40,
+    "visibleRows": 8,
+    "scrollStepMs": 80
+  },
+  "changingLabel": {
+    "id": "sync-status",
+    "values": ["Idle", "Syncing", "Ready"],
+    "intervalMs": 500
+  },
+  "browserPage": {
+    "tabId": "tab-1",
+    "documentId": "doc-1",
+    "snapshotId": "snap-1",
+    "buttonLabel": "Submit request"
+  }
+}

@@ -1,6 +1,12 @@
 #!/bin/sh
 # Creates a .app bundle around an executable and signs it.
 # Usage: scripts/bundle <app> <executable> <bundle-id> <version> <build>
+#
+# Optional release update configuration, both or neither:
+#   MAC_FEED_URL            absolute HTTPS appcast URL (not a *.invalid host)
+#   MAC_UPDATE_PUBLIC_KEY   Base64 EdDSA public key that decodes to 32 bytes
+# When both are valid, SUFeedURL, SUPublicEDKey and SUEnableAutomaticChecks
+# are written into Info.plist. Development builds leave them unset.
 set -eu
 
 [ "$#" -eq 5 ] || {
@@ -25,6 +31,71 @@ sparkle="$(dirname "$executable")/Sparkle.framework"
 if [ ! -d "$sparkle" ]; then
   echo "bundle: Sparkle framework not found: $sparkle" >&2
   exit 1
+fi
+
+bundle_fail() {
+  echo "bundle: $*" >&2
+  exit 2
+}
+
+xml_escape() {
+  printf '%s' "$1" | sed \
+    -e 's/&/\&amp;/g' \
+    -e 's/</\&lt;/g' \
+    -e 's/>/\&gt;/g' \
+    -e 's/"/\&quot;/g' \
+    -e "s/'/\&apos;/g"
+}
+
+feed_url="${MAC_FEED_URL:-}"
+update_key="${MAC_UPDATE_PUBLIC_KEY:-}"
+update_keys=""
+
+if [ -n "$feed_url" ] || [ -n "$update_key" ]; then
+  [ -n "$feed_url" ] && [ -n "$update_key" ] || {
+    bundle_fail "set both MAC_FEED_URL and MAC_UPDATE_PUBLIC_KEY, or neither"
+  }
+
+  case "$feed_url" in
+    https://*) ;;
+    *) bundle_fail "MAC_FEED_URL must be an absolute https URL" ;;
+  esac
+  case "$feed_url" in
+    *[[:space:]]*) bundle_fail "MAC_FEED_URL must not contain whitespace" ;;
+    *'<'*|*'>'*|*'"'*|*"'"*) bundle_fail "MAC_FEED_URL contains invalid characters" ;;
+  esac
+  rest="${feed_url#https://}"
+  host="${rest%%/*}"
+  host="${host%%\?*}"
+  host="${host%%#*}"
+  [ -n "$host" ] || bundle_fail "MAC_FEED_URL needs a host"
+  case "$host" in
+    *@*) bundle_fail "MAC_FEED_URL must not contain user information" ;;
+  esac
+  host_only="${host%%:*}"
+  case "$host_only" in
+    ""|*[!A-Za-z0-9.-]*) bundle_fail "MAC_FEED_URL host is invalid" ;;
+  esac
+  lower_host="$(printf '%s' "$host_only" | tr 'A-Z' 'a-z')"
+  case "$lower_host" in
+    invalid|*.invalid) bundle_fail "MAC_FEED_URL must not use a reserved .invalid host" ;;
+  esac
+
+  case "$update_key" in
+    *=) key_body="${update_key%=}" ;;
+    *) bundle_fail "MAC_UPDATE_PUBLIC_KEY must be base64 that decodes to 32 bytes" ;;
+  esac
+  [ "${#key_body}" -eq 43 ] || bundle_fail "MAC_UPDATE_PUBLIC_KEY must be base64 that decodes to 32 bytes"
+  case "$key_body" in
+    *[!A-Za-z0-9+/]*) bundle_fail "MAC_UPDATE_PUBLIC_KEY must be base64 that decodes to 32 bytes" ;;
+  esac
+  decoded_len="$(printf '%s' "$update_key" | base64 -D 2>/dev/null | wc -c | tr -d ' ')"
+  [ "$decoded_len" = "32" ] || bundle_fail "MAC_UPDATE_PUBLIC_KEY must decode to 32 bytes"
+
+  escaped_feed="$(xml_escape "$feed_url")"
+  update_keys="  <key>SUFeedURL</key><string>${escaped_feed}</string>
+  <key>SUPublicEDKey</key><string>${update_key}</string>
+  <key>SUEnableAutomaticChecks</key><true/>"
 fi
 
 rm -rf "$app"
@@ -54,9 +125,15 @@ cat > "$app/Contents/Info.plist" <<EOF
   <key>NSMicrophoneUsageDescription</key><string>Mac listens for your request when you start a session.</string>
   <key>NSSpeechRecognitionUsageDescription</key><string>Mac transcribes what you say so it can act on your request.</string>
   <key>NSAppleEventsUsageDescription</key><string>Mac uses apps you choose when you ask it to act on your Mac.</string>
+${update_keys}
 </dict>
 </plist>
 EOF
+
+plutil -lint "$app/Contents/Info.plist" >/dev/null || {
+  echo "bundle: Info.plist is invalid" >&2
+  exit 1
+}
 
 identity="${MAC_SIGN_IDENTITY:-}"
 if [ -z "$identity" ] || [ "$identity" = "-" ]; then

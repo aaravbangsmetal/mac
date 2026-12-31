@@ -25,6 +25,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var updater: UpdaterController?
     private var statusItem: NSStatusItem?
     private var sessionMenuItem: NSMenuItem?
+    private var typedInputMenuItem: NSMenuItem?
+    private var settingsMenuItem: NSMenuItem?
+    private var welcomeMenuItem: NSMenuItem?
+    private var updatesMenuItem: NSMenuItem?
+    private var quitMenuItem: NSMenuItem?
     private let statusMenu = NSMenu()
     private var typedInput: TypedInputPanel?
     private var hotKeyRef: EventHotKeyRef?
@@ -53,6 +58,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if !UserDefaults.standard.bool(forKey: "didOnboard") {
             OnboardingController.show()
         }
+    }
+
+    func applicationDidBecomeActive(_ notification: Notification) {
+        guard coordinator != nil else { return }
+        refreshMenuTitles()
+        installMainMenu()
     }
 
     func applicationWillTerminate(_ notification: Notification) {
@@ -100,10 +111,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private func installStatusItem() {
         let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
         if let button = item.button {
-            let image = NSImage(systemSymbolName: "sparkles", accessibilityDescription: "Mac")
+            let productName = L10n.shared.t(.appName)
+            let image = NSImage(systemSymbolName: "sparkles", accessibilityDescription: productName)
             image?.isTemplate = true
             button.image = image
-            button.toolTip = "Mac"
+            button.toolTip = productName
             button.target = self
             button.action = #selector(statusItemClicked(_:))
             button.sendAction(on: [.leftMouseUp, .rightMouseUp])
@@ -117,7 +129,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         statusMenu.delegate = self
 
         let session = NSMenuItem(
-            title: "Start Session",
+            title: L10n.shared.t(.menuStartSession),
             action: #selector(toggleSessionFromMenu(_:)),
             keyEquivalent: ""
         )
@@ -128,62 +140,76 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         statusMenu.addItem(.separator())
 
         let type = NSMenuItem(
-            title: "Type to Mac…",
+            title: L10n.shared.t(.menuTypeToMac),
             action: #selector(showTypedInput(_:)),
             keyEquivalent: ""
         )
         type.target = self
         statusMenu.addItem(type)
+        typedInputMenuItem = type
 
         let settings = NSMenuItem(
-            title: "Settings…",
+            title: L10n.shared.t(.menuSettings),
             action: #selector(openSettings(_:)),
             keyEquivalent: ","
         )
         settings.keyEquivalentModifierMask = [.command]
         settings.target = self
         statusMenu.addItem(settings)
+        settingsMenuItem = settings
 
         let welcome = NSMenuItem(
-            title: "Welcome…",
+            title: L10n.shared.t(.menuWelcome),
             action: #selector(openWelcome(_:)),
             keyEquivalent: ""
         )
         welcome.target = self
         statusMenu.addItem(welcome)
+        welcomeMenuItem = welcome
 
         if updater != nil {
             let updates = NSMenuItem(
-                title: "Check for Updates…",
+                title: L10n.shared.t(.menuCheckForUpdates),
                 action: #selector(checkForUpdates(_:)),
                 keyEquivalent: ""
             )
             updates.target = self
             statusMenu.addItem(updates)
+            updatesMenuItem = updates
         }
 
         statusMenu.addItem(.separator())
 
         let quit = NSMenuItem(
-            title: "Quit Mac",
+            title: L10n.shared.t(.menuQuit),
             action: #selector(quitMac(_:)),
             keyEquivalent: "q"
         )
         quit.keyEquivalentModifierMask = [.command]
         quit.target = self
         statusMenu.addItem(quit)
+        quitMenuItem = quit
 
         updateSessionMenuItem()
     }
 
+    private func refreshMenuTitles() {
+        sessionMenuItem?.title = L10n.shared.t((coordinator?.isSessionOpen ?? false) ? .menuStopSession : .menuStartSession)
+        typedInputMenuItem?.title = L10n.shared.t(.menuTypeToMac)
+        settingsMenuItem?.title = L10n.shared.t(.menuSettings)
+        welcomeMenuItem?.title = L10n.shared.t(.menuWelcome)
+        updatesMenuItem?.title = L10n.shared.t(.menuCheckForUpdates)
+        quitMenuItem?.title = L10n.shared.t(.menuQuit)
+    }
+
     private func updateSessionMenuItem() {
         let open = coordinator?.isSessionOpen ?? false
-        sessionMenuItem?.title = open ? "Stop Session" : "Start Session"
+        sessionMenuItem?.title = L10n.shared.t(open ? .menuStopSession : .menuStartSession)
     }
 
     func menuWillOpen(_ menu: NSMenu) {
         if menu === statusMenu {
-            updateSessionMenuItem()
+            refreshMenuTitles()
         }
     }
 
@@ -246,9 +272,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
         let appItem = NSMenuItem()
         mainMenu.addItem(appItem)
-        let appMenu = NSMenu(title: "Mac")
+        let appMenu = NSMenu(title: L10n.shared.t(.appName))
         let settingsItem = NSMenuItem(
-            title: "Settings…",
+            title: L10n.shared.t(.menuSettings),
             action: #selector(openSettings(_:)),
             keyEquivalent: ","
         )
@@ -256,7 +282,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         appMenu.addItem(settingsItem)
         appMenu.addItem(.separator())
         let quitItem = NSMenuItem(
-            title: "Quit Mac",
+            title: L10n.shared.t(.menuQuit),
             action: #selector(NSApplication.terminate(_:)),
             keyEquivalent: "q"
         )
@@ -265,15 +291,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
         let editItem = NSMenuItem()
         mainMenu.addItem(editItem)
-        let editMenu = NSMenu(title: "Edit")
-        editMenu.addItem(withTitle: "Undo", action: Selector(("undo:")), keyEquivalent: "z")
-        let redo = editMenu.addItem(withTitle: "Redo", action: Selector(("redo:")), keyEquivalent: "z")
+        let editMenu = NSMenu(title: L10n.shared.t(.menuEdit))
+        editMenu.addItem(withTitle: L10n.shared.t(.menuUndo), action: Selector(("undo:")), keyEquivalent: "z")
+        let redo = editMenu.addItem(withTitle: L10n.shared.t(.menuRedo), action: Selector(("redo:")), keyEquivalent: "z")
         redo.keyEquivalentModifierMask = [.command, .shift]
         editMenu.addItem(.separator())
-        editMenu.addItem(withTitle: "Cut", action: #selector(NSText.cut(_:)), keyEquivalent: "x")
-        editMenu.addItem(withTitle: "Copy", action: #selector(NSText.copy(_:)), keyEquivalent: "c")
-        editMenu.addItem(withTitle: "Paste", action: #selector(NSText.paste(_:)), keyEquivalent: "v")
-        editMenu.addItem(withTitle: "Select All", action: #selector(NSText.selectAll(_:)), keyEquivalent: "a")
+        editMenu.addItem(withTitle: L10n.shared.t(.menuCut), action: #selector(NSText.cut(_:)), keyEquivalent: "x")
+        editMenu.addItem(withTitle: L10n.shared.t(.actionCopy), action: #selector(NSText.copy(_:)), keyEquivalent: "c")
+        editMenu.addItem(withTitle: L10n.shared.t(.menuPaste), action: #selector(NSText.paste(_:)), keyEquivalent: "v")
+        editMenu.addItem(withTitle: L10n.shared.t(.menuSelectAll), action: #selector(NSText.selectAll(_:)), keyEquivalent: "a")
         editItem.submenu = editMenu
 
         NSApp.mainMenu = mainMenu

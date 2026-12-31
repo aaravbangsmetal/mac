@@ -66,6 +66,19 @@ public enum L10nKey: String, CaseIterable, Sendable {
     case menuWelcome
     case menuCheckForUpdates
     case menuQuit
+    case menuEdit
+    case menuUndo
+    case menuRedo
+    case menuCut
+    case menuPaste
+    case menuSelectAll
+
+    // Typed input
+    case actionSend
+    case typedInputTitle
+    case typedInputPlaceholder
+    case typedInputRequestLabel
+    case typedInputHint
 
     // Settings tabs
     case settingsTabGeneral
@@ -599,6 +612,17 @@ enum L10nTables {
         .notchAccessibilityState: "Mac is %@",
         .notchStepAccessibility: "Step: %@",
         .notchPermissionAccessibility: "Permission needed: %@",
+        .menuEdit: "Edit",
+        .menuUndo: "Undo",
+        .menuRedo: "Redo",
+        .menuCut: "Cut",
+        .menuPaste: "Paste",
+        .menuSelectAll: "Select All",
+        .actionSend: "Send",
+        .typedInputTitle: "Type to Mac",
+        .typedInputPlaceholder: "Ask Mac to do something…",
+        .typedInputRequestLabel: "Request",
+        .typedInputHint: "Return to send · Esc to close",
     ]
 
     nonisolated static let hindi: [L10nKey: String] = [
@@ -871,6 +895,17 @@ enum L10nTables {
         .notchAccessibilityState: "Mac: %@",
         .notchStepAccessibility: "चरण: %@",
         .notchPermissionAccessibility: "अनुमति चाहिए: %@",
+        .menuEdit: "संपादन",
+        .menuUndo: "पूर्ववत करें",
+        .menuRedo: "फिर से करें",
+        .menuCut: "काटें",
+        .menuPaste: "पेस्ट करें",
+        .menuSelectAll: "सभी चुनें",
+        .actionSend: "भेजें",
+        .typedInputTitle: "Mac पर टाइप करें",
+        .typedInputPlaceholder: "Mac से कुछ करने के लिए कहें…",
+        .typedInputRequestLabel: "अनुरोध",
+        .typedInputHint: "भेजने के लिए Return · बंद करने के लिए Esc",
     ]
 
     nonisolated static let spanish: [L10nKey: String] = [
@@ -1143,6 +1178,17 @@ enum L10nTables {
         .notchAccessibilityState: "Mac está %@",
         .notchStepAccessibility: "Paso: %@",
         .notchPermissionAccessibility: "Permiso necesario: %@",
+        .menuEdit: "Edición",
+        .menuUndo: "Deshacer",
+        .menuRedo: "Rehacer",
+        .menuCut: "Cortar",
+        .menuPaste: "Pegar",
+        .menuSelectAll: "Seleccionar todo",
+        .actionSend: "Enviar",
+        .typedInputTitle: "Escribir a Mac",
+        .typedInputPlaceholder: "Pídele a Mac que haga algo…",
+        .typedInputRequestLabel: "Solicitud",
+        .typedInputHint: "Return para enviar · Esc para cerrar",
     ]
 
     nonisolated static let french: [L10nKey: String] = [
@@ -1415,6 +1461,17 @@ enum L10nTables {
         .notchAccessibilityState: "Mac est %@",
         .notchStepAccessibility: "Étape : %@",
         .notchPermissionAccessibility: "Autorisation requise : %@",
+        .menuEdit: "Édition",
+        .menuUndo: "Annuler",
+        .menuRedo: "Rétablir",
+        .menuCut: "Couper",
+        .menuPaste: "Coller",
+        .menuSelectAll: "Tout sélectionner",
+        .actionSend: "Envoyer",
+        .typedInputTitle: "Écrire à Mac",
+        .typedInputPlaceholder: "Demandez à Mac de faire quelque chose…",
+        .typedInputRequestLabel: "Demande",
+        .typedInputHint: "Return pour envoyer · Esc pour fermer",
     ]
 
     nonisolated static let german: [L10nKey: String] = [
@@ -1687,6 +1744,17 @@ enum L10nTables {
         .notchAccessibilityState: "Mac: %@",
         .notchStepAccessibility: "Schritt: %@",
         .notchPermissionAccessibility: "Berechtigung erforderlich: %@",
+        .menuEdit: "Bearbeiten",
+        .menuUndo: "Widerrufen",
+        .menuRedo: "Wiederholen",
+        .menuCut: "Ausschneiden",
+        .menuPaste: "Einsetzen",
+        .menuSelectAll: "Alles auswählen",
+        .actionSend: "Senden",
+        .typedInputTitle: "An Mac schreiben",
+        .typedInputPlaceholder: "Bitte Mac, etwas zu tun…",
+        .typedInputRequestLabel: "Anfrage",
+        .typedInputHint: "Return zum Senden · Esc zum Schließen",
     ]
 
     nonisolated static let japanese: [L10nKey: String] = [
@@ -1959,6 +2027,17 @@ enum L10nTables {
         .notchAccessibilityState: "Mac は%@",
         .notchStepAccessibility: "ステップ：%@",
         .notchPermissionAccessibility: "権限が必要です：%@",
+        .menuEdit: "編集",
+        .menuUndo: "取り消す",
+        .menuRedo: "やり直す",
+        .menuCut: "カット",
+        .menuPaste: "ペースト",
+        .menuSelectAll: "すべてを選択",
+        .actionSend: "送信",
+        .typedInputTitle: "Mac に入力",
+        .typedInputPlaceholder: "Mac にやってほしいことを入力…",
+        .typedInputRequestLabel: "リクエスト",
+        .typedInputHint: "Return で送信 · Esc で閉じる",
     ]
 
     nonisolated static let chineseSimplified: [L10nKey: String] = [
@@ -2231,6 +2310,17 @@ enum L10nTables {
         .notchAccessibilityState: "Mac：%@",
         .notchStepAccessibility: "步骤：%@",
         .notchPermissionAccessibility: "需要权限：%@",
+        .menuEdit: "编辑",
+        .menuUndo: "撤销",
+        .menuRedo: "重做",
+        .menuCut: "剪切",
+        .menuPaste: "粘贴",
+        .menuSelectAll: "全选",
+        .actionSend: "发送",
+        .typedInputTitle: "向 Mac 输入",
+        .typedInputPlaceholder: "让 Mac 做点什么…",
+        .typedInputRequestLabel: "请求",
+        .typedInputHint: "按 Return 发送 · 按 Esc 关闭",
     ]
 
     nonisolated static let portugueseBrazil: [L10nKey: String] = [
@@ -2503,5 +2593,16 @@ enum L10nTables {
         .notchAccessibilityState: "O Mac está %@",
         .notchStepAccessibility: "Etapa: %@",
         .notchPermissionAccessibility: "Permissão necessária: %@",
+        .menuEdit: "Editar",
+        .menuUndo: "Desfazer",
+        .menuRedo: "Refazer",
+        .menuCut: "Cortar",
+        .menuPaste: "Colar",
+        .menuSelectAll: "Selecionar tudo",
+        .actionSend: "Enviar",
+        .typedInputTitle: "Digitar para o Mac",
+        .typedInputPlaceholder: "Peça ao Mac para fazer algo…",
+        .typedInputRequestLabel: "Solicitação",
+        .typedInputHint: "Return para enviar · Esc para fechar",
     ]
 }

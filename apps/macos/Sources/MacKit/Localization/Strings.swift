@@ -35,6 +35,10 @@ public enum L10nKey: String, CaseIterable, Sendable {
     case actionSave
     case actionCopy
     case actionOK
+    case answerCopyLabel
+    case answerCloseLabel
+    case answerFromMac
+    case speechManifestPlaceholder
 
     // Step labels shown while acting
     case stepReadingScreen
@@ -551,6 +555,10 @@ enum L10nTables {
         .actionCancel: "Cancel",
         .actionSave: "Save",
         .actionCopy: "Copy",
+        .answerCopyLabel: "Copy answer",
+        .answerCloseLabel: "Close answer",
+        .answerFromMac: "Answer from Mac",
+        .speechManifestPlaceholder: "https://example.com/speech-packs.json",
         .actionOK: "OK",
 
         .stepReadingScreen: "Reading the screen",
@@ -1009,6 +1017,10 @@ enum L10nTables {
         .actionCancel: "रद्द करें",
         .actionSave: "सहेजें",
         .actionCopy: "कॉपी करें",
+        .answerCopyLabel: "उत्तर कॉपी करें",
+        .answerCloseLabel: "उत्तर बंद करें",
+        .answerFromMac: "Mac से उत्तर",
+        .speechManifestPlaceholder: "https://example.com/speech-packs.json",
         .actionOK: "ठीक है",
 
         .stepReadingScreen: "स्क्रीन पढ़ रहा है",
@@ -1467,6 +1479,10 @@ enum L10nTables {
         .actionCancel: "Cancelar",
         .actionSave: "Guardar",
         .actionCopy: "Copiar",
+        .answerCopyLabel: "Copiar respuesta",
+        .answerCloseLabel: "Cerrar respuesta",
+        .answerFromMac: "Respuesta de Mac",
+        .speechManifestPlaceholder: "https://example.com/speech-packs.json",
         .actionOK: "Aceptar",
 
         .stepReadingScreen: "Leyendo la pantalla",
@@ -1925,6 +1941,10 @@ enum L10nTables {
         .actionCancel: "Annuler",
         .actionSave: "Enregistrer",
         .actionCopy: "Copier",
+        .answerCopyLabel: "Copier la réponse",
+        .answerCloseLabel: "Fermer la réponse",
+        .answerFromMac: "Réponse de Mac",
+        .speechManifestPlaceholder: "https://example.com/speech-packs.json",
         .actionOK: "OK",
 
         .stepReadingScreen: "Lecture de l’écran",
@@ -2383,6 +2403,10 @@ enum L10nTables {
         .actionCancel: "Abbrechen",
         .actionSave: "Speichern",
         .actionCopy: "Kopieren",
+        .answerCopyLabel: "Antwort kopieren",
+        .answerCloseLabel: "Antwort schließen",
+        .answerFromMac: "Antwort von Mac",
+        .speechManifestPlaceholder: "https://example.com/speech-packs.json",
         .actionOK: "OK",
 
         .stepReadingScreen: "Bildschirm wird gelesen",
@@ -2841,6 +2865,10 @@ enum L10nTables {
         .actionCancel: "キャンセル",
         .actionSave: "保存",
         .actionCopy: "コピー",
+        .answerCopyLabel: "回答をコピー",
+        .answerCloseLabel: "回答を閉じる",
+        .answerFromMac: "Mac からの回答",
+        .speechManifestPlaceholder: "https://example.com/speech-packs.json",
         .actionOK: "OK",
 
         .stepReadingScreen: "画面を読み取り中",
@@ -3299,6 +3327,10 @@ enum L10nTables {
         .actionCancel: "取消",
         .actionSave: "保存",
         .actionCopy: "拷贝",
+        .answerCopyLabel: "拷贝回答",
+        .answerCloseLabel: "关闭回答",
+        .answerFromMac: "来自 Mac 的回答",
+        .speechManifestPlaceholder: "https://example.com/speech-packs.json",
         .actionOK: "好",
 
         .stepReadingScreen: "正在读取屏幕",
@@ -3757,6 +3789,10 @@ enum L10nTables {
         .actionCancel: "Cancelar",
         .actionSave: "Salvar",
         .actionCopy: "Copiar",
+        .answerCopyLabel: "Copiar resposta",
+        .answerCloseLabel: "Fechar resposta",
+        .answerFromMac: "Resposta do Mac",
+        .speechManifestPlaceholder: "https://example.com/speech-packs.json",
         .actionOK: "OK",
 
         .stepReadingScreen: "Lendo a tela",

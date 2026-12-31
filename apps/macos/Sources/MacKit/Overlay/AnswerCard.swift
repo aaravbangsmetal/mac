@@ -95,8 +95,8 @@ struct AnswerCardView: View {
                 }
                 .buttonStyle(.plain)
                 .foregroundStyle(.secondary)
-                .help("Copy")
-                .accessibilityLabel("Copy answer")
+                .help(L10n.shared.t(.actionCopy))
+                .accessibilityLabel(L10n.shared.t(.answerCopyLabel))
 
                 Button {
                     relay.onClose?()
@@ -105,8 +105,8 @@ struct AnswerCardView: View {
                 }
                 .buttonStyle(.plain)
                 .foregroundStyle(.secondary)
-                .help("Close")
-                .accessibilityLabel("Close answer")
+                .help(L10n.shared.t(.actionClose))
+                .accessibilityLabel(L10n.shared.t(.answerCloseLabel))
             }
             .font(.system(size: 11, weight: .semibold))
 
@@ -134,7 +134,7 @@ struct AnswerCardView: View {
             relay.onHover?(hovering)
         }
         .accessibilityElement(children: .contain)
-        .accessibilityLabel("Answer from Mac")
+        .accessibilityLabel(L10n.shared.t(.answerFromMac))
     }
 }
 

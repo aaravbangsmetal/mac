@@ -11,6 +11,7 @@ enum SettingsChecks {
         registerTabChecks()
         registerVoiceChecks()
         registerPermissionChecks()
+        registerValidationChecks()
     }
 
     // MARK: Settings
@@ -208,15 +209,22 @@ enum SettingsChecks {
         check("settings.tabs") {
             try expectEqual(
                 SettingsTab.allCases.map(\.title),
-                ["General", "Brains", "Voice", "Permissions", "About"],
+                ["General", "Brains", "Voice", "Memory", "Skills", "Connections", "Permissions", "About"],
                 "settings tab titles"
             )
             try expectEqual(
                 SettingsTab.allCases.map(\.systemImage),
-                ["gearshape", "brain", "waveform", "lock.shield", "info.circle"],
+                ["gearshape", "brain", "waveform", "clock.arrow.circlepath", "wand.and.stars", "link", "lock.shield", "info.circle"],
                 "settings tab symbols"
             )
-            try expectEqual(Set(SettingsTab.allCases.map(\.id)).count, 5, "settings tab ids are unique")
+            try expectEqual(Set(SettingsTab.allCases.map(\.id)).count, 8, "settings tab ids are unique")
+            for language in AppLanguage.allCases {
+                for tab in SettingsTab.allCases {
+                    let title = L10n.translation(for: tab.titleKey, language: language)
+                    try expect(!title.isEmpty, "\(language.rawValue).\(tab.rawValue) title is empty")
+                    try expect(title != tab.titleKey.rawValue, "\(language.rawValue).\(tab.rawValue) title falls back to key")
+                }
+            }
         }
     }
 
@@ -293,6 +301,58 @@ enum SettingsChecks {
                 try expect(!kind.summary.isEmpty, "\(kind.rawValue) has an explanation")
                 try expect(!kind.systemImage.isEmpty, "\(kind.rawValue) has a symbol")
             }
+        }
+    }
+
+    // MARK: Pure validation helpers
+
+    @MainActor
+    private static func registerValidationChecks() {
+        check("settings.retention-options") {
+            try expectEqual(
+                ScreenMemoryRetentionInterval.allCases.map(\.minutes),
+                [15, 60, 480, 0],
+                "retention options are minutes"
+            )
+            try expectEqual(ScreenMemoryRetentionInterval.matching(minutes: 15), .fifteenMinutes, "15 minutes")
+            try expectEqual(ScreenMemoryRetentionInterval.matching(minutes: 60), .oneHour, "1 hour")
+            try expectEqual(ScreenMemoryRetentionInterval.matching(minutes: 480), .eightHours, "8 hours")
+            try expectEqual(ScreenMemoryRetentionInterval.matching(minutes: 0), .untilCleared, "until cleared")
+            try expectEqual(ScreenMemoryRetentionInterval.matching(minutes: 999), .oneHour, "unknown falls back to one hour")
+            for option in ScreenMemoryRetentionInterval.allCases {
+                try expectEqual(option.id, option.minutes, "id equals minutes")
+                let key = option.titleKey
+                for language in AppLanguage.allCases {
+                    let value = L10n.translation(for: key, language: language)
+                    try expect(!value.isEmpty, "\(language.rawValue).\(key.rawValue) is empty")
+                }
+            }
+        }
+
+        check("settings.browser-bridge-validation") {
+            let validID = "abcdefghijklmnopabcdefghijklmnop"
+            try expectEqual(BrowserBridgeSetup.validation(for: ""), .empty, "empty id")
+            try expectEqual(BrowserBridgeSetup.validation(for: "   \n"), .empty, "whitespace id")
+            try expectEqual(BrowserBridgeSetup.validation(for: validID), .valid, "valid id")
+            try expectEqual(BrowserBridgeSetup.validation(for: "  \(validID)  "), .valid, "valid id with whitespace")
+            try expectEqual(BrowserBridgeSetup.validation(for: String(repeating: "a", count: 31)), .invalid, "short id")
+            try expectEqual(BrowserBridgeSetup.validation(for: String(repeating: "A", count: 32)), .invalid, "uppercase id")
+            try expectEqual(BrowserBridgeSetup.validation(for: String(repeating: "a", count: 31) + "q"), .invalid, "out of range letter")
+            try expectEqual(BrowserBridgeSetup.validExtensionID(from: "  \(validID)\n"), validID, "normalized valid id")
+            try expect(BrowserBridgeSetup.validExtensionID(from: "bad") == nil, "invalid id is nil")
+            try expectEqual(BrowserBridgeSetup.normalizedExtensionID("  abc  "), "abc", "trim helper")
+        }
+
+        check("settings.speech-manifest-url") {
+            try expectEqual(SpeechManifestURLValidator.validate("https://example.com/packs.json")?.absoluteString, "https://example.com/packs.json", "https url")
+            try expectEqual(SpeechManifestURLValidator.validate("  https://example.com/packs.json  ")?.absoluteString, "https://example.com/packs.json", "trimmed https url")
+            try expect(SpeechManifestURLValidator.validate("https://example.com:8443/a/b?x=1") != nil, "port, path and query")
+            try expect(SpeechManifestURLValidator.validate("http://example.com/packs.json") == nil, "http rejected")
+            try expect(SpeechManifestURLValidator.validate("file:///tmp/packs.json") == nil, "file url rejected")
+            try expect(SpeechManifestURLValidator.validate("https://") == nil, "missing host rejected")
+            try expect(SpeechManifestURLValidator.validate("https:///packs.json") == nil, "empty host rejected")
+            try expect(SpeechManifestURLValidator.validate("not a url") == nil, "garbage rejected")
+            try expect(SpeechManifestURLValidator.validate("") == nil, "empty rejected")
         }
     }
 

@@ -19,7 +19,7 @@ struct OnboardingView: View {
     @State private var step: Step = .welcome
     @State private var permissionStates: [PermissionsCenter.PermissionKind: PermissionsCenter.PermissionState] = [:]
     @State private var requestingKind: PermissionsCenter.PermissionKind?
-    @State private var keyError: String?
+    @State private var keyErrorKey: L10nKey?
     @State private var savedNotice = false
 
     init(store: SettingsStore = .shared, onFinish: @escaping () -> Void) {
@@ -28,19 +28,21 @@ struct OnboardingView: View {
     }
 
     var body: some View {
+        @Bindable var l10n = L10n.shared
+
         VStack(spacing: 0) {
-            progressDots
+            progressDots(l10n)
                 .padding(.top, DesignTokens.Spacing.lg)
                 .padding(.bottom, DesignTokens.Spacing.sm)
 
-            content
+            content(l10n)
                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
                 .padding(.horizontal, DesignTokens.Spacing.xl)
                 .padding(.vertical, DesignTokens.Spacing.md)
 
             Divider()
 
-            footer
+            footer(l10n)
                 .padding(.horizontal, DesignTokens.Spacing.xl)
                 .padding(.vertical, DesignTokens.Spacing.md)
         }
@@ -61,7 +63,7 @@ struct OnboardingView: View {
 
     // MARK: Chrome
 
-    private var progressDots: some View {
+    private func progressDots(_ l10n: L10n) -> some View {
         HStack(spacing: 6) {
             ForEach(Step.allCases) { item in
                 Capsule()
@@ -70,69 +72,67 @@ struct OnboardingView: View {
             }
         }
         .accessibilityElement(children: .ignore)
-        .accessibilityLabel("Step \(step.rawValue + 1) of \(Step.allCases.count)")
+        .accessibilityLabel(l10n.t(.onboardingStepOf, step.rawValue + 1, Step.allCases.count))
     }
 
-    private var footer: some View {
+    private func footer(_ l10n: L10n) -> some View {
         HStack(spacing: DesignTokens.Spacing.md) {
             if step != .welcome {
-                Button("Back") {
+                Button(l10n.t(.actionBack)) {
                     goBack()
                 }
             }
             Spacer()
-            Text("Step \(step.rawValue + 1) of \(Step.allCases.count)")
+            Text(l10n.t(.onboardingStepOf, step.rawValue + 1, Step.allCases.count))
                 .font(.caption)
                 .foregroundStyle(DesignTokens.Palette.secondaryLabel)
                 .monospacedDigit()
             Spacer()
-            Button(primaryButtonTitle) {
+            Button(primaryButtonTitle(l10n)) {
                 advance()
             }
             .keyboardShortcut(.defaultAction)
         }
     }
 
-    private var primaryButtonTitle: String {
+    private func primaryButtonTitle(_ l10n: L10n) -> String {
         switch step {
-        case .welcome: "Continue"
-        case .permissions: "Continue"
-        case .brain: "Continue"
-        case .done: "Start using Mac"
+        case .welcome, .permissions, .brain: l10n.t(.actionContinue)
+        case .done: l10n.t(.onboardingStart)
         }
     }
 
     @ViewBuilder
-    private var content: some View {
+    private func content(_ l10n: L10n) -> some View {
         switch step {
         case .welcome:
-            welcomeStep
+            welcomeStep(l10n)
         case .permissions:
             ScrollView {
-                permissionsStep
+                permissionsStep(l10n)
             }
         case .brain:
             ScrollView {
-                brainStep
+                brainStep(l10n)
             }
         case .done:
-            doneStep
+            doneStep(l10n)
         }
     }
 
     // MARK: Step 1 — Welcome
 
-    private var welcomeStep: some View {
+    private func welcomeStep(_ l10n: L10n) -> some View {
         VStack(spacing: DesignTokens.Spacing.lg) {
             Spacer(minLength: 0)
             SymbolTile(systemName: "sparkles", tint: .blue, size: 72)
             VStack(spacing: DesignTokens.Spacing.sm) {
-                Text("Mac")
+                Text(l10n.t(.appName))
                     .font(DesignTokens.Typography.title.weight(.semibold))
-                Text("A quiet assistant that uses your Mac for you.")
+                Text(l10n.t(.appTagline))
                     .font(.title3)
                     .multilineTextAlignment(.center)
-                Text("Ask once. Mac reads the screen, clicks, types and opens apps — then gets out of the way. It works silently unless you ask it to speak.")
+                Text(l10n.t(.onboardingWelcomeDetail))
                     .font(.callout)
                     .foregroundStyle(DesignTokens.Palette.secondaryLabel)
                     .multilineTextAlignment(.center)
@@ -145,12 +145,12 @@ struct OnboardingView: View {
 
     // MARK: Step 2 — Permissions
 
-    private var permissionsStep: some View {
+    private func permissionsStep(_ l10n: L10n) -> some View {
         VStack(alignment: .leading, spacing: DesignTokens.Spacing.md) {
             VStack(alignment: .leading, spacing: DesignTokens.Spacing.xs) {
-                Text("Let Mac use your Mac")
+                Text(l10n.t(.onboardingPermissionsHeading))
                     .font(.title2.weight(.semibold))
-                Text("Mac needs these to see the screen and hear you. You can grant them now or later in Settings › Permissions.")
+                Text(l10n.t(.onboardingPermissionsBody))
                     .font(.callout)
                     .foregroundStyle(DesignTokens.Palette.secondaryLabel)
                     .fixedSize(horizontal: false, vertical: true)
@@ -175,7 +175,7 @@ struct OnboardingView: View {
             }
 
             HStack {
-                Text("Not required to continue — you can grant each permission later.")
+                Text(l10n.t(.onboardingPermissionsOptional))
                     .font(.caption)
                     .foregroundStyle(DesignTokens.Palette.secondaryLabel)
                 Spacer()
@@ -184,7 +184,7 @@ struct OnboardingView: View {
                         await refreshPermissions()
                     }
                 } label: {
-                    Label("Refresh", systemImage: "arrow.clockwise")
+                    Label(l10n.t(.actionRefresh), systemImage: "arrow.clockwise")
                 }
                 .controlSize(.small)
             }
@@ -194,70 +194,74 @@ struct OnboardingView: View {
 
     // MARK: Step 3 — Brain
 
-    private var brainStep: some View {
+    private func brainStep(_ l10n: L10n) -> some View {
         VStack(alignment: .leading, spacing: DesignTokens.Spacing.md) {
             VStack(alignment: .leading, spacing: DesignTokens.Spacing.xs) {
-                Text("Choose a brain")
+                Text(l10n.t(.onboardingBrainTitle))
                     .font(.title2.weight(.semibold))
-                Text("Mac sends your request to this provider. Keys stay in your Keychain. Pick Mock to try Mac with no account or network.")
+                Text(l10n.t(.onboardingBrainBody))
                     .font(.callout)
                     .foregroundStyle(DesignTokens.Palette.secondaryLabel)
                     .fixedSize(horizontal: false, vertical: true)
             }
 
             VStack(alignment: .leading, spacing: DesignTokens.Spacing.md) {
-                Picker("Provider", selection: $store.provider) {
+                Picker(l10n.t(.settingsProvider), selection: $store.provider) {
                     ForEach(SettingsStore.Provider.allCases) { provider in
-                        Text(provider.title).tag(provider.rawValue)
+                        Text(l10n.t(provider.titleKey)).tag(provider.rawValue)
                     }
                 }
                 .pickerStyle(.menu)
                 .onChange(of: store.provider) { oldValue, newValue in
                     store.providerDidChange(from: oldValue, to: newValue)
-                    keyError = nil
+                    keyErrorKey = nil
                     savedNotice = false
                 }
 
                 if SettingsStore.Provider(rawValue: store.provider) == .mock {
-                    Label("Local test route — no key or network needed", systemImage: "bolt.horizontal.circle")
+                    Label(l10n.t(.settingsMockRoute), systemImage: "bolt.horizontal.circle")
                         .foregroundStyle(DesignTokens.Palette.secondaryLabel)
                 } else {
                     TextField(
-                        "Base URL",
+                        l10n.t(.settingsBaseURL),
                         text: $store.baseURL,
                         prompt: Text(SettingsStore.defaultBaseURL(for: store.provider))
                     )
                     TextField(
-                        "Model",
+                        l10n.t(.settingsModel),
                         text: $store.model,
-                        prompt: Text(SettingsStore.Provider(rawValue: store.provider)?.modelPlaceholder ?? "Model id")
+                        prompt: Text(SettingsStore.Provider(rawValue: store.provider)?.modelPlaceholder ?? "")
                     )
-                    SecureField("API key", text: $store.apiKey, prompt: Text("Paste API key"))
+                    SecureField(
+                        l10n.t(.settingsAPIKey),
+                        text: $store.apiKey,
+                        prompt: Text(l10n.t(.settingsAPIKeyPrompt))
+                    )
                     HStack(spacing: DesignTokens.Spacing.sm) {
-                        Button("Save Key") {
+                        Button(l10n.t(.settingsSaveKey)) {
                             if store.saveKey(store.apiKey) {
-                                keyError = nil
+                                keyErrorKey = nil
                                 savedNotice = false
                             } else {
-                                keyError = "Could not save the key to the Keychain."
+                                keyErrorKey = .settingsKeySaveFailed
                             }
                         }
-                        Text(keyStatusText)
+                        Text(keyStatusText(l10n))
                             .font(.caption)
                             .foregroundStyle(keyStatusColor)
                         Spacer()
                         if savedNotice {
-                            Label("Saved", systemImage: "checkmark.circle.fill")
+                            Label(l10n.t(.settingsSaved), systemImage: "checkmark.circle.fill")
                                 .font(.caption)
                                 .foregroundStyle(DesignTokens.Palette.secondaryLabel)
                         }
-                        Button("Save") {
+                        Button(l10n.t(.actionSave)) {
                             store.save()
-                            keyError = nil
+                            keyErrorKey = nil
                             savedNotice = true
                         }
                     }
-                    Text("Stored in your Keychain and sent only to the configured provider.")
+                    Text(l10n.t(.settingsKeyFooter))
                         .font(.caption)
                         .foregroundStyle(DesignTokens.Palette.secondaryLabel)
                 }
@@ -274,17 +278,17 @@ struct OnboardingView: View {
 
     // MARK: Step 4 — Done
 
-    private var doneStep: some View {
+    private func doneStep(_ l10n: L10n) -> some View {
         VStack(spacing: DesignTokens.Spacing.lg) {
             Spacer(minLength: 0)
             SymbolTile(systemName: "checkmark", tint: .green, size: 72)
             VStack(spacing: DesignTokens.Spacing.sm) {
-                Text("Mac is ready")
+                Text(l10n.t(.onboardingReadyTitle))
                     .font(DesignTokens.Typography.title.weight(.semibold))
-                Text("Press ⌃⌥Space to start or stop a session.")
+                Text(l10n.t(.onboardingReadyBody))
                     .font(.callout)
                     .multilineTextAlignment(.center)
-                Text("You can change the provider, voice and permissions any time in Settings.")
+                Text(l10n.t(.onboardingReadySettings))
                     .font(.callout)
                     .foregroundStyle(DesignTokens.Palette.secondaryLabel)
                     .multilineTextAlignment(.center)
@@ -297,15 +301,15 @@ struct OnboardingView: View {
 
     // MARK: Actions
 
-    private var keyStatusText: String {
-        if let keyError {
-            return keyError
+    private func keyStatusText(_ l10n: L10n) -> String {
+        if let keyErrorKey {
+            return l10n.t(keyErrorKey)
         }
-        return store.hasKey ? "Saved in Keychain" : "No key saved"
+        return l10n.t(store.hasKey ? .settingsKeySaved : .settingsNoKey)
     }
 
     private var keyStatusColor: Color {
-        if keyError != nil {
+        if keyErrorKey != nil {
             return DesignTokens.Palette.danger
         }
         return store.hasKey ? DesignTokens.Palette.success : DesignTokens.Palette.secondaryLabel
@@ -314,7 +318,7 @@ struct OnboardingView: View {
     private func goBack() {
         guard let previous = Step(rawValue: step.rawValue - 1) else { return }
         step = previous
-        keyError = nil
+        keyErrorKey = nil
         savedNotice = false
     }
 

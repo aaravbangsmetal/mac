@@ -38,17 +38,14 @@ struct GeneralSettingsPane: View {
             }
 
             Section(l10n.t(.settingsLanguage)) {
-                Picker(l10n.t(.settingsInterfaceLanguage), selection: $l10n.language) {
+                Picker(l10n.t(.settingsInterfaceLanguage), selection: interfaceLanguageBinding) {
                     ForEach(AppLanguage.allCases) { language in
                         Text(language.displayName).tag(language)
                     }
                 }
                 .pickerStyle(.menu)
 
-                LanguagePicker(language: $store.language, title: l10n.t(.settingsReplyLanguage))
-                    .onChange(of: store.language) { _, _ in
-                        store.save()
-                    }
+                LanguagePicker(language: replyLanguageBinding, title: l10n.t(.settingsReplyLanguage))
             }
 
             Section(l10n.t(.settingsShortcut)) {
@@ -85,7 +82,31 @@ struct GeneralSettingsPane: View {
         .contentMargins(.top, 8, for: .scrollContent)
         .task {
             refreshLoginItem()
+            L10n.shared.adoptLanguageIfUnset(fromReplyLanguage: store.language)
         }
+    }
+
+    private var interfaceLanguageBinding: Binding<AppLanguage> {
+        Binding(
+            get: { L10n.shared.language },
+            set: { newValue in
+                let matched = AppLanguage.matching(localeIdentifier: newValue.rawValue)
+                L10n.shared.setLanguage(matched)
+                store.language = matched.rawValue
+                store.save()
+            }
+        )
+    }
+
+    private var replyLanguageBinding: Binding<String> {
+        Binding(
+            get: { store.language },
+            set: { newValue in
+                store.language = newValue
+                L10n.shared.setLanguage(AppLanguage.matching(localeIdentifier: newValue))
+                store.save()
+            }
+        )
     }
 
     private var loginBinding: Binding<Bool> {

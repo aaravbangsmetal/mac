@@ -7,41 +7,43 @@ struct AboutSettingsPane: View {
     private static let licenseURLString = "https://github.com/aaravbangsmetal/mac/blob/main/LICENSE"
 
     var body: some View {
+        @Bindable var l10n = L10n.shared
+
         Form {
             Section {
                 HStack(spacing: DesignTokens.Spacing.lg) {
                     SymbolTile(systemName: "sparkles", tint: .blue, size: 56)
                     VStack(alignment: .leading, spacing: DesignTokens.Spacing.xs) {
-                        Text("Mac")
+                        Text(l10n.t(.appName))
                             .font(DesignTokens.Typography.title2.weight(.semibold))
-                        Text("Version \(appVersion)")
+                        Text(l10n.t(.aboutVersion, appVersion))
                             .font(.callout)
                             .foregroundStyle(DesignTokens.Palette.secondaryLabel)
                     }
                 }
                 .padding(.vertical, DesignTokens.Spacing.xs)
-                Text("A quiet, native assistant that uses your Mac for you.")
+                Text(l10n.t(.aboutTagline))
                     .font(.body)
                     .fixedSize(horizontal: false, vertical: true)
             }
 
-            Section("Privacy") {
-                Label("API keys live in the Keychain and are sent only to the provider you choose.", systemImage: "key")
-                Label("Screen contents, speech and replies are never logged.", systemImage: "eye.slash")
-                Label("The engine never touches your screen, microphone or keyboard.", systemImage: "lock.shield")
+            Section(l10n.t(.aboutPrivacyTitle)) {
+                Label(l10n.t(.aboutPrivacyKeys), systemImage: "key")
+                Label(l10n.t(.aboutPrivacyNeverLogged), systemImage: "eye.slash")
+                Label(l10n.t(.aboutPrivacyEngine), systemImage: "lock.shield")
             }
 
-            Section("Links") {
+            Section(l10n.t(.aboutLinks)) {
                 if let repositoryURL = URL(string: Self.repositoryURLString) {
-                    Link("GitHub repository", destination: repositoryURL)
+                    Link(l10n.t(.aboutGitHub), destination: repositoryURL)
                 }
                 if let licenseURL = URL(string: Self.licenseURLString) {
-                    Link("MIT License", destination: licenseURL)
+                    Link(l10n.t(.aboutLicense), destination: licenseURL)
                 }
             }
 
             Section {
-                Text("Open source under the MIT License.")
+                Text(l10n.t(.aboutLicenseNote))
                     .font(.caption)
                     .foregroundStyle(DesignTokens.Palette.secondaryLabel)
             }

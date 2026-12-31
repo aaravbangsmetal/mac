@@ -43,6 +43,18 @@ public final class L10n {
         self.language = language
     }
 
+    /// Adopts a saved reply-language identifier as the interface language the
+    /// first time Settings opens, before the user has picked an interface
+    /// language. An existing interface preference is never overwritten.
+    @discardableResult
+    public func adoptLanguageIfUnset(fromReplyLanguage identifier: String) -> Bool {
+        guard defaults.object(forKey: Self.defaultsKey) == nil else { return false }
+        let matched = AppLanguage.matching(localeIdentifier: identifier)
+        guard matched != language else { return false }
+        setLanguage(matched)
+        return true
+    }
+
     /// The plain string for `key` in the current language.
     public func t(_ key: L10nKey) -> String {
         L10n.translation(for: key, language: language)

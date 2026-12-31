@@ -3,7 +3,7 @@ import SwiftUI
 @MainActor
 struct BrainsSettingsPane: View {
     @Bindable private var store: SettingsStore
-    @State private var keyError: String?
+    @State private var keyErrorKey: L10nKey?
     @State private var savedNotice = false
 
     init(store: SettingsStore = .shared) {
@@ -15,38 +15,40 @@ struct BrainsSettingsPane: View {
     }
 
     var body: some View {
+        @Bindable var l10n = L10n.shared
+
         Form {
             Section {
-                Picker("Provider", selection: $store.provider) {
+                Picker(l10n.t(.settingsProvider), selection: $store.provider) {
                     ForEach(SettingsStore.Provider.allCases) { provider in
-                        Text(provider.title).tag(provider.rawValue)
+                        Text(l10n.t(provider.titleKey)).tag(provider.rawValue)
                     }
                 }
                 .pickerStyle(.menu)
                 .onChange(of: store.provider) { oldValue, newValue in
                     store.providerDidChange(from: oldValue, to: newValue)
-                    keyError = nil
+                    keyErrorKey = nil
                     savedNotice = false
                 }
             } header: {
-                Text("Provider")
+                Text(l10n.t(.settingsProvider))
             } footer: {
-                Text("Mac talks to one provider at a time. Your key is sent only to that provider.")
+                Text(l10n.t(.settingsProviderFooter))
             }
 
             if selectedProvider == .mock {
                 Section {
-                    Label("Local test route — no key or network needed", systemImage: "bolt.horizontal.circle")
+                    Label(l10n.t(.settingsMockRoute), systemImage: "bolt.horizontal.circle")
                         .foregroundStyle(DesignTokens.Palette.secondaryLabel)
                 } footer: {
-                    Text("Mock answers deterministically so you can try Mac without an account.")
+                    Text(l10n.t(.settingsMockRouteFooter))
                 }
             } else {
-                endpointSection
-                keySection
+                endpointSection(l10n)
+                keySection(l10n)
             }
 
-            saveSection
+            saveSection(l10n)
         }
         .formStyle(.grouped)
         .scrollContentBackground(.hidden)
@@ -54,66 +56,70 @@ struct BrainsSettingsPane: View {
     }
 
     @ViewBuilder
-    private var endpointSection: some View {
+    private func endpointSection(_ l10n: L10n) -> some View {
         Section {
             TextField(
-                "Base URL",
+                l10n.t(.settingsBaseURL),
                 text: $store.baseURL,
                 prompt: Text(SettingsStore.defaultBaseURL(for: store.provider))
             )
             TextField(
-                "Model",
+                l10n.t(.settingsModel),
                 text: $store.model,
                 prompt: Text(selectedProvider.modelPlaceholder)
             )
             if selectedProvider == .openai {
-                Text("For a local OpenAI-compatible server such as Ollama or LM Studio, enter its loopback address like http://127.0.0.1:<port>/v1 and the model name that server exposes.")
+                Text(l10n.t(.settingsLocalServerNote))
                     .font(.caption)
                     .foregroundStyle(DesignTokens.Palette.secondaryLabel)
                     .fixedSize(horizontal: false, vertical: true)
             }
         } header: {
-            Text("Endpoint")
+            Text(l10n.t(.settingsEndpoint))
         } footer: {
-            Text("Remote endpoints must use https. Loopback addresses may use http.")
+            Text(l10n.t(.settingsEndpointFooter))
         }
     }
 
-    private var keySection: some View {
+    private func keySection(_ l10n: L10n) -> some View {
         Section {
-            SecureField("API key", text: $store.apiKey, prompt: Text("Paste API key"))
+            SecureField(
+                l10n.t(.settingsAPIKey),
+                text: $store.apiKey,
+                prompt: Text(l10n.t(.settingsAPIKeyPrompt))
+            )
             HStack {
-                Button("Save Key") {
+                Button(l10n.t(.settingsSaveKey)) {
                     if store.saveKey(store.apiKey) {
-                        keyError = nil
+                        keyErrorKey = nil
                         savedNotice = false
                     } else {
-                        keyError = "Could not save the key to the Keychain."
+                        keyErrorKey = .settingsKeySaveFailed
                     }
                 }
                 Spacer()
-                Text(keyStatusText)
+                Text(keyStatusText(l10n))
                     .font(.caption)
                     .foregroundStyle(keyStatusColor)
             }
         } header: {
-            Text("API Key")
+            Text(l10n.t(.settingsAPIKey))
         } footer: {
-            Text("Stored in your Keychain and sent only to the configured provider. Never written to preferences or logs.")
+            Text(l10n.t(.settingsKeyFooter))
         }
     }
 
-    private var saveSection: some View {
+    private func saveSection(_ l10n: L10n) -> some View {
         Section {
             HStack {
-                Button("Save") {
+                Button(l10n.t(.actionSave)) {
                     store.save()
-                    keyError = nil
+                    keyErrorKey = nil
                     savedNotice = true
                 }
                 Spacer()
                 if savedNotice {
-                    Label("Saved", systemImage: "checkmark.circle.fill")
+                    Label(l10n.t(.settingsSaved), systemImage: "checkmark.circle.fill")
                         .font(.caption)
                         .foregroundStyle(DesignTokens.Palette.secondaryLabel)
                 }
@@ -121,15 +127,15 @@ struct BrainsSettingsPane: View {
         }
     }
 
-    private var keyStatusText: String {
-        if let keyError {
-            return keyError
+    private func keyStatusText(_ l10n: L10n) -> String {
+        if let keyErrorKey {
+            return l10n.t(keyErrorKey)
         }
-        return store.hasKey ? "Saved in Keychain" : "No key saved"
+        return l10n.t(store.hasKey ? .settingsKeySaved : .settingsNoKey)
     }
 
     private var keyStatusColor: Color {
-        if keyError != nil {
+        if keyErrorKey != nil {
             return DesignTokens.Palette.danger
         }
         return store.hasKey ? DesignTokens.Palette.success : DesignTokens.Palette.secondaryLabel

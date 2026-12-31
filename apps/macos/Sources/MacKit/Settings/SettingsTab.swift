@@ -5,6 +5,9 @@ public enum SettingsTab: String, CaseIterable, Identifiable, Sendable {
     case general
     case brains
     case voice
+    case memory
+    case skills
+    case connections
     case permissions
     case about
 
@@ -15,16 +18,22 @@ public enum SettingsTab: String, CaseIterable, Identifiable, Sendable {
         case .general: "General"
         case .brains: "Brains"
         case .voice: "Voice"
+        case .memory: "Memory"
+        case .skills: "Skills"
+        case .connections: "Connections"
         case .permissions: "Permissions"
         case .about: "About"
         }
     }
 
-    var titleKey: L10nKey {
+    public var titleKey: L10nKey {
         switch self {
         case .general: .settingsTabGeneral
         case .brains: .settingsTabBrains
         case .voice: .settingsTabVoice
+        case .memory: .settingsTabMemory
+        case .skills: .settingsTabSkills
+        case .connections: .settingsTabConnections
         case .permissions: .settingsTabPermissions
         case .about: .settingsTabAbout
         }
@@ -35,6 +44,9 @@ public enum SettingsTab: String, CaseIterable, Identifiable, Sendable {
         case .general: "gearshape"
         case .brains: "brain"
         case .voice: "waveform"
+        case .memory: "clock.arrow.circlepath"
+        case .skills: "wand.and.stars"
+        case .connections: "link"
         case .permissions: "lock.shield"
         case .about: "info.circle"
         }
@@ -47,6 +59,9 @@ public enum SettingsTab: String, CaseIterable, Identifiable, Sendable {
         case .general: .gray
         case .brains: .blue
         case .voice: .pink
+        case .memory: .teal
+        case .skills: .orange
+        case .connections: .cyan
         case .permissions: .green
         case .about: .indigo
         }

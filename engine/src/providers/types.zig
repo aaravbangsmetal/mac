@@ -7,12 +7,18 @@ pub const ProviderKind = enum {
     openai,
     anthropic,
     mock,
+    codex,
+    claude,
+    opencode,
 
     pub fn name(self: ProviderKind) []const u8 {
         return switch (self) {
             .openai => "openai",
             .anthropic => "anthropic",
             .mock => "mock",
+            .codex => "codex",
+            .claude => "claude",
+            .opencode => "opencode",
         };
     }
 
@@ -20,6 +26,9 @@ pub const ProviderKind = enum {
         if (std.mem.eql(u8, text, "openai")) return .openai;
         if (std.mem.eql(u8, text, "anthropic")) return .anthropic;
         if (std.mem.eql(u8, text, "mock")) return .mock;
+        if (std.mem.eql(u8, text, "codex")) return .codex;
+        if (std.mem.eql(u8, text, "claude")) return .claude;
+        if (std.mem.eql(u8, text, "opencode")) return .opencode;
         return null;
     }
 };
@@ -77,6 +86,8 @@ pub const Context = struct {
     on_delta_ctx: ?*anyopaque,
     should_cancel: CancelFn,
     cancel_ctx: ?*anyopaque,
+    /// Plain allocator for transport bookkeeping (not the response arena).
+    scratch: std.mem.Allocator = std.heap.page_allocator,
 };
 
 pub const Response = struct {
@@ -91,6 +102,7 @@ pub const Error = error{
     Timeout,
     Unreachable,
     Cancelled,
+    CliNotFound,
     OutOfMemory,
 };
 

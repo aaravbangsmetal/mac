@@ -5,11 +5,13 @@
     .minimum_zig_version = "0.17.1",
     .dependencies = .{
         .mac_session_ext = .{ .path = "session-ext" },
+        .cli_routes = .{ .path = "cli-routes" },
     },
     .paths = .{
         "build.zig",
         "build.zig.zon",
         "src",
         "session-ext",
+        "cli-routes",
     },
 }

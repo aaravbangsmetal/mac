@@ -1,10 +1,10 @@
 # mac_cli_routes
 
-Pure, transport-neutral Zig package behind Mac's CLI-provider routes: protocol
+Zig package behind Mac's CLI-provider routes: protocol
 codecs for the codex app-server, Claude stream-json and ACP (Agent Client
 Protocol) routes, provider model-list parsing, and routing/retry/fallback
-policy. It contains no process spawning, pipes, filesystem access or network
-code and has no dependencies beyond the Zig standard library.
+policy. It also provides a stdio transport for a user-selected Codex
+executable. The engine dispatcher does not start CLI routes yet.
 
 Minimum Zig version: 0.17.1. Module name: `cli_routes` (root `src/root.zig`).
 
@@ -22,6 +22,7 @@ zig fmt --check .
 | `routing.zig` | Pure policy: `onFailure` (retry/backoff, one fallback switch, protocol error codes), `selectModel` (fast/smart by request kind and failed tools), `shouldEscalate`, `effortFor`, `RetryPolicy`, `Route`, `Effort`, `RequestKind`, `FailureKind`, `Action`. |
 | `discovery.zig` | Parses OpenAI-compatible and Anthropic model lists into sorted, deduped, capped (500) `ModelInfo` arrays; `parseModels`, `findByPrefix`, `defaultSorted`, `freeModels`. |
 | `codex_protocol.zig` | JSON-RPC builders (`encodeRequest`, `encodeNotification`, `encodeInitialize`, `encodeThreadStart`, `encodeUserTurn`) and `normalizeLine` → `CliEvent`. |
+| `stdio_transport.zig` | Worker-owned child process and bounded line I/O with a supplied directory and environment. Runs the selected executable directly and discards stderr. |
 | `claude_stream.zig` | `encodeUserMessage`, `ClaudeEvent`, `parseLine`, `parseLineInto` (all blocks of a line), `toCliEvent`. |
 | `acp.zig` | `encodeInitialize`, `encodeSessionNew`, `encodeSessionPrompt`, `encodePermissionResponse`, `encodePermissionSelected`, `encodeCancel`; `AcpEvent`, `parseLine`, `toCliEvent`. |
 | `json_util.zig` | Internal JSON helpers shared by the codecs (not part of the public surface). |
@@ -80,10 +81,11 @@ while (lb.nextLine(alloc)) |maybe| {
      `parseModels(.openai_compatible, alloc, body)` or `.anthropic`, use
      `defaultSorted` to put the configured default first, and release with
      `freeModels`. Do not hardcode model names in the engine.
-3. **CLI transports** (integrator-written, using `std.Io` or equivalent)
-   - Spawn the user's installed CLI for the chosen route, wire stdin/stdout/
-     stderr pipes, feed stdout bytes into a `LineBuffer`, and write each builder
-     result plus `\n` to stdin.
+3. **CLI transports**
+   - After the user selects the Codex route, use
+     `StdioTransport.startCodex` with the absolute executable path and
+     route-specific environment. Use `send` and `receive` on the engine
+     worker. Cancel and join pending I/O before calling `deinit`.
    - **codex app-server route**: send `encodeInitialize(alloc, 1)`, wait
      for the matching successful response, and send
      `encodeNotification(alloc, "initialized", null)`. Start or resume a
@@ -104,8 +106,7 @@ while (lb.nextLine(alloc)) |maybe| {
      confirmation decides; `session/cancel` is sent with `encodeCancel`. Use
      `toCliEvent` for the final `tool_call_update` → `tool_result` mapping and
      stream `agent_text` as `say.delta`.
-   - **Still transport-side**: process spawn/lifecycle (kill, restart, exit
-     codes), pipe I/O threads or event loop, request timeouts and cancellation,
+   - **Still to connect**: route restart and exit handling, request deadlines,
      JSON-RPC request-id correlation, retry/backoff timers, key/environment
      handling (keys stay in engine memory and are passed only to the route that
      owns them), logging policy (IDs and error codes only), and mapping
@@ -124,4 +125,5 @@ while (lb.nextLine(alloc)) |maybe| {
   have helpers.
 - `LineBuffer` caps a single line at 4 MB; longer lines are dropped and
   reported as `error.LineTooLong` rather than buffered.
-- No process spawning, timers or HTTP is implemented in this package.
+- The transport has no request dispatcher or timeout policy. Its caller owns
+  turn correlation, cancellation deadlines and permission routing.

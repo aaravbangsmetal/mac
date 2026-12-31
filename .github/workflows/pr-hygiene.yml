@@ -1,0 +1,50 @@
+name: PR hygiene
+
+on:
+  pull_request_target:
+    types: [opened, edited, synchronize, reopened]
+
+permissions:
+  pull-requests: write
+  issues: write
+
+jobs:
+  description:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/github-script@v7
+        with:
+          script: |
+            const marker = '<!-- pr-hygiene -->';
+            const pr = context.payload.pull_request;
+            const title = pr.title || '';
+            const body = pr.body || '';
+            const titleOk = /^(feat|fix|docs|test|refactor|chore|perf|ci|build|style|revert)(\([a-z0-9._/-]+\))?: .+/.test(title);
+            const missing = ['## Summary', '## Testing'].filter((s) => !body.includes(s));
+            const problems = [];
+            if (!titleOk) problems.push('PR title should follow `<type>(<scope>): <summary>` (for example `feat(engine): stream provider responses`).');
+            if (missing.length) problems.push(`PR description is missing: ${missing.join(', ')}. Use the PR template.`);
+            const comments = await github.paginate(github.rest.issues.listComments, {
+              owner: context.repo.owner, repo: context.repo.repo, issue_number: pr.number, per_page: 100
+            });
+            const existing = comments.find((c) => c.user && c.user.type === 'Bot' && (c.body || '').includes(marker));
+            if (problems.length === 0) {
+              if (existing) {
+                await github.rest.issues.deleteComment({
+                  owner: context.repo.owner, repo: context.repo.repo, comment_id: existing.id
+                });
+              }
+              return;
+            }
+            const text = marker + '\n\nThanks for the PR! A couple of small things to fix:\n\n' +
+              problems.map((p) => `- ${p}`).join('\n') +
+              '\n\nSee [CONTRIBUTING.md](https://github.com/' + context.repo.owner + '/' + context.repo.repo + '/blob/main/CONTRIBUTING.md) for the conventions.';
+            if (existing) {
+              await github.rest.issues.updateComment({
+                owner: context.repo.owner, repo: context.repo.repo, comment_id: existing.id, body: text
+              });
+            } else {
+              await github.rest.issues.createComment({
+                owner: context.repo.owner, repo: context.repo.repo, issue_number: pr.number, body: text
+              });
+            }

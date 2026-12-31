@@ -1,0 +1,6 @@
+#!/bin/sh
+# Builds the Zig engine into engine/zig-out/lib/libmaccore.a.
+# Extra arguments go to `zig build` (for example -Doptimize=ReleaseSafe).
+set -eu
+cd "$(dirname "$0")/../engine"
+exec zig build "$@"

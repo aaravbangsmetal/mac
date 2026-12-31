@@ -1,0 +1,52 @@
+#!/bin/sh
+# Everything CI runs: header sync, Zig format/build/tests, Swift build and app checks,
+# bundle and signature. With --engine-only it runs the engine steps only (Linux job).
+set -eu
+cd "$(dirname "$0")/.."
+
+mode=full
+case "${1:-}" in
+  --engine-only) mode=engine ;;
+  "") ;;
+  *)
+    echo "usage: scripts/check [--engine-only]" >&2
+    exit 2
+    ;;
+esac
+
+echo "== docs"
+scripts/check-docs
+echo "ok"
+
+echo "== header sync"
+cmp -s include/mac_core.h apps/macos/Sources/CMacCore/include/mac_core.h || {
+  echo "check: include/mac_core.h and apps/macos/Sources/CMacCore/include/mac_core.h differ" >&2
+  exit 1
+}
+echo "ok"
+
+echo "== engine"
+(
+  cd engine
+  zig fmt --check .
+  zig build test
+  zig build
+)
+echo "ok"
+
+if [ "$mode" = "engine" ]; then
+  echo "check: ok"
+  exit 0
+fi
+
+echo "== app"
+swift build --package-path apps/macos
+swift run --package-path apps/macos mac-app-test
+
+echo "== bundle"
+bin="$(swift build --package-path apps/macos --show-bin-path)"
+scripts/bundle "dist/Mac Dev.app" "$bin/MacApp" io.github.aaravbangsmetal.mac.dev 0.1.0 1
+codesign --verify --deep --strict "dist/Mac Dev.app"
+echo "ok"
+
+echo "check: ok"

@@ -126,11 +126,7 @@ public enum PermissionsCenter {
     @discardableResult
     public static func requestMicrophone() async -> PermissionState {
         if AVCaptureDevice.authorizationStatus(for: .audio) == .notDetermined {
-            _ = await withCheckedContinuation { (continuation: CheckedContinuation<Bool, Never>) in
-                AVCaptureDevice.requestAccess(for: .audio) { granted in
-                    continuation.resume(returning: granted)
-                }
-            }
+            _ = await requestMicrophoneAccessGrant()
         }
         return await microphoneState()
     }
@@ -147,11 +143,8 @@ public enum PermissionsCenter {
         guard current == .notDetermined else {
             return Self.state(forSpeech: current)
         }
-        return await withCheckedContinuation { (continuation: CheckedContinuation<PermissionState, Never>) in
-            SFSpeechRecognizer.requestAuthorization { status in
-                continuation.resume(returning: Self.state(forSpeech: status))
-            }
-        }
+        let status = await requestSpeechAuthorizationGrant()
+        return Self.state(forSpeech: status)
     }
 
     // MARK: Combined helpers
@@ -212,6 +205,25 @@ public enum PermissionsCenter {
         case .restricted: .unavailable
         case .notDetermined: .notDetermined
         @unknown default: .unavailable
+        }
+    }
+}
+
+
+// Permission callbacks run on a TCC queue; forming them in nonisolated free
+// functions keeps them from inheriting main-actor isolation and trapping.
+private func requestMicrophoneAccessGrant() async -> Bool {
+    await withCheckedContinuation { (continuation: CheckedContinuation<Bool, Never>) in
+        AVCaptureDevice.requestAccess(for: .audio) { granted in
+            continuation.resume(returning: granted)
+        }
+    }
+}
+
+private func requestSpeechAuthorizationGrant() async -> SFSpeechRecognizerAuthorizationStatus {
+    await withCheckedContinuation { (continuation: CheckedContinuation<SFSpeechRecognizerAuthorizationStatus, Never>) in
+        SFSpeechRecognizer.requestAuthorization { status in
+            continuation.resume(returning: status)
         }
     }
 }

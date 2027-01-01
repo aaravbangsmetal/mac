@@ -209,10 +209,7 @@ public final class OnDeviceSpeechRecognizer {
         request.taskHint = .dictation
         self.request = request
 
-        let task = recognizer.recognitionTask(with: request) { [weak self] result, error in
-            let text = result?.bestTranscription.formattedString ?? ""
-            let isFinal = result?.isFinal ?? false
-            let errorCode: String? = error == nil ? nil : SpeechRecognitionErrorCode.recognitionFailed.rawValue
+        let task = startRecognitionTask(recognizer: recognizer, request: request) { [weak self] text, isFinal, errorCode in
             Task { @MainActor [weak self] in
                 self?.handleCallback(text: text, isFinal: isFinal, errorCode: errorCode, generation: activeGeneration)
             }
@@ -338,5 +335,22 @@ private func requestSpeechAuthorizationStatus() async -> SFSpeechRecognizerAutho
         SFSpeechRecognizer.requestAuthorization { status in
             continuation.resume(returning: status)
         }
+    }
+}
+
+
+// SFSpeechRecognizer calls its recognition handler on a framework queue; the
+// closure is formed in this nonisolated helper so it never inherits main-actor
+// isolation and traps when invoked off the main thread.
+private func startRecognitionTask(
+    recognizer: SFSpeechRecognizer,
+    request: SFSpeechAudioBufferRecognitionRequest,
+    handler: @escaping @Sendable (String, Bool, String?) -> Void
+) -> SFSpeechRecognitionTask {
+    recognizer.recognitionTask(with: request) { result, error in
+        let text = result?.bestTranscription.formattedString ?? ""
+        let isFinal = result?.isFinal ?? false
+        let errorCode: String? = error == nil ? nil : SpeechRecognitionErrorCode.recognitionFailed.rawValue
+        handler(text, isFinal, errorCode)
     }
 }

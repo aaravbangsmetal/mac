@@ -40,7 +40,9 @@ public final class MicrophoneCapture {
         }
 
         let boxedFormat = FormatBox(format)
-        input.installTap(onBus: 0, bufferSize: 1024, format: format) { [weak self] buffer, _ in
+        // The tap block is called on a realtime audio thread; register it
+        // through a nonisolated helper so it is not main-actor isolated.
+        let tapHandler: @Sendable (AVAudioPCMBuffer) -> Void = { [weak self] buffer in
             // The tap runs on a realtime audio thread and hands us a timestamp
             // instead of the format, so pair the buffer with the tap format.
             let captured = CapturedBuffer(buffer: buffer, format: boxedFormat.format)
@@ -49,6 +51,7 @@ public final class MicrophoneCapture {
                 self?.handleTap(captured, level: measuredLevel)
             }
         }
+        Self.installTap(on: input, format: format, handler: tapHandler)
         tapInstalled = true
         engine.prepare()
         do {
@@ -109,5 +112,18 @@ private struct FormatBox: @unchecked Sendable {
 
     init(_ format: AVAudioFormat) {
         self.format = format
+    }
+}
+
+
+private extension MicrophoneCapture {
+    nonisolated static func installTap(
+        on input: AVAudioInputNode,
+        format: AVAudioFormat,
+        handler: @escaping @Sendable (AVAudioPCMBuffer) -> Void
+    ) {
+        input.installTap(onBus: 0, bufferSize: 1024, format: format) { buffer, _ in
+            handler(buffer)
+        }
     }
 }

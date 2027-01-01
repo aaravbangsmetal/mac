@@ -344,15 +344,19 @@ public final class VoiceController {
             throw VoiceSetupError.backend(SpeechBackendErrorCode.recognitionFailed.rawValue)
         }
 
-        inputNode.installTap(onBus: 0, bufferSize: 1024, format: format) { [weak self] buffer, _ in
-            let samples = Self.samples(from: buffer)
-            let timeMs = Self.uptimeMs()
+        // AVAudioEngine invokes a tap block on its realtime messenger queue.
+        // Register it through a nonisolated helper so the block is not
+        // main-actor isolated and can safely hop back with a Task.
+        let tapHandler: @Sendable (AVAudioPCMBuffer) -> Void = { [weak self] buffer in
+            let samples = VoiceController.samples(from: buffer)
+            let timeMs = VoiceController.uptimeMs()
             Task { @MainActor [weak self] in
                 guard let self, token == self.generation, pipelineID == self.pipeline, self.isListening else { return }
                 self.backend?.append(samples: samples, sampleRate: sampleRate)
                 self.handleAudio(samples, sampleRate: sampleRate, at: timeMs, token: token, pipelineID: pipelineID)
             }
         }
+        Self.installTap(on: engine, format: format, handler: tapHandler)
 
         audioEngine = engine
         tapInstalled = true
@@ -711,6 +715,23 @@ private func requestMicrophoneAccess() async -> Bool {
     await withCheckedContinuation { (continuation: CheckedContinuation<Bool, Never>) in
         AVCaptureDevice.requestAccess(for: .audio) { granted in
             continuation.resume(returning: granted)
+        }
+    }
+}
+
+
+// AVAudioNode installTap accepts a non-Sendable block, so a closure literal
+// written inside the main actor would inherit main-actor isolation and trap
+// when the audio thread calls it. Passing a @Sendable handler through a
+// nonisolated function keeps the registered block free of actor isolation.
+private extension VoiceController {
+    nonisolated static func installTap(
+        on engine: AVAudioEngine,
+        format: AVAudioFormat,
+        handler: @escaping @Sendable (AVAudioPCMBuffer) -> Void
+    ) {
+        engine.inputNode.installTap(onBus: 0, bufferSize: 1024, format: format) { buffer, _ in
+            handler(buffer)
         }
     }
 }

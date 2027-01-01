@@ -119,11 +119,7 @@ public final class OnDeviceSpeechRecognizer {
     /// Asks the system for Speech permission. The system decides whether a
     /// prompt is shown; when a decision already exists this returns immediately.
     public func requestAuthorization() async -> SpeechAuthorizationState {
-        let status = await withCheckedContinuation { (continuation: CheckedContinuation<SFSpeechRecognizerAuthorizationStatus, Never>) in
-            SFSpeechRecognizer.requestAuthorization { status in
-                continuation.resume(returning: status)
-            }
-        }
+        let status = await requestSpeechAuthorizationStatus()
         let state = SpeechAuthorizationState(status: status)
         authorization = state
         return state
@@ -332,5 +328,15 @@ public final class OnDeviceSpeechRecognizer {
         onPartial = nil
         onFinal = nil
         onError = nil
+    }
+}
+
+
+// Formed outside the main actor so the TCC callback queue can resume safely.
+private func requestSpeechAuthorizationStatus() async -> SFSpeechRecognizerAuthorizationStatus {
+    await withCheckedContinuation { (continuation: CheckedContinuation<SFSpeechRecognizerAuthorizationStatus, Never>) in
+        SFSpeechRecognizer.requestAuthorization { status in
+            continuation.resume(returning: status)
+        }
     }
 }

@@ -668,11 +668,8 @@ public final class VoiceController {
         guard current == .notDetermined else {
             return Self.permissionOutcome(for: current)
         }
-        return await withCheckedContinuation { (continuation: CheckedContinuation<PermissionOutcome, Never>) in
-            SFSpeechRecognizer.requestAuthorization { status in
-                continuation.resume(returning: Self.permissionOutcome(for: status))
-            }
-        }
+        let status = await requestSpeechAuthorizationStatus()
+        return Self.permissionOutcome(for: status)
     }
 
     private static func requestSpeechIfNeeded() async -> PermissionOutcome {
@@ -686,11 +683,7 @@ public final class VoiceController {
         let status = AVCaptureDevice.authorizationStatus(for: .audio)
         if status == .authorized { return .granted }
         if status != .notDetermined { return .notGranted }
-        let granted: Bool = await withCheckedContinuation { (continuation: CheckedContinuation<Bool, Never>) in
-            AVCaptureDevice.requestAccess(for: .audio) { granted in
-                continuation.resume(returning: granted)
-            }
-        }
+        let granted = await requestMicrophoneAccess()
         return granted ? .granted : .notGranted
     }
 
@@ -699,5 +692,25 @@ public final class VoiceController {
         if status == .authorized { return .granted }
         if status != .notDetermined { return .notGranted }
         return await microphonePermission()
+    }
+}
+
+
+// Permission prompts invoke their completion on a TCC callback queue. Forming
+// those closures in a nonisolated free function avoids inheriting the main
+// actor isolation of the caller, which would trap at runtime when TCC replies.
+private func requestSpeechAuthorizationStatus() async -> SFSpeechRecognizerAuthorizationStatus {
+    await withCheckedContinuation { (continuation: CheckedContinuation<SFSpeechRecognizerAuthorizationStatus, Never>) in
+        SFSpeechRecognizer.requestAuthorization { status in
+            continuation.resume(returning: status)
+        }
+    }
+}
+
+private func requestMicrophoneAccess() async -> Bool {
+    await withCheckedContinuation { (continuation: CheckedContinuation<Bool, Never>) in
+        AVCaptureDevice.requestAccess(for: .audio) { granted in
+            continuation.resume(returning: granted)
+        }
     }
 }
